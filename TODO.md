@@ -2,12 +2,13 @@
 
 - [ ] TODO: Revisit headless session input when a concrete need arises [headless_session_input](#headless_session_input)
 - [ ] TODO: Add configurable per-window borders and gaps [window_borders](#window_borders)
+- [ ] TODO: Polish the rmux demo as features evolve [demo_polish](#demo_polish)
 
 ## headless_session_input
 
 - Scope: coordinated
 
-Deferred idea only: do not implement now. Revisit if a concrete workflow requires interacting with an existing buffer without an attached terminal. First investigate whether the agent harness or application provides a suitable native interface. Raw terminal input is not an agent API: the receiving program may be busy, may have exited, or may interpret text and Enter differently; if the shell is active, submitted text could execute as a command. It does not confirm that an agent accepted or completed a request. A separate exec operation would start another process, not send a message to an existing agent, and is not justified merely to run shell commands. If a real use case remains, explore target session and buffer selection, input and submission semantics, and feedback before deciding whether to implement.
+Deferred idea only; do not implement now. Revisit if a concrete workflow needs controlling a live rmux session without attaching. Investigate whether the agent harness or application offers a native interface, then define safe operations for a named session and target buffer: splitting or focusing windows, selecting buffers, and, if needed, delivering input or commands. Distinguish raw PTY input from starting a process: the active program or shell may consume input, and input does not prove completion; a separate exec starts a process rather than communicating with an existing agent. Specify target selection, submission, acknowledgement, and failure semantics before implementation.
 
 ## window_borders
 
@@ -15,6 +16,12 @@ Deferred idea only: do not implement now. Revisit if a concrete workflow require
 - Dependency: configuration
 
 Add optional individual borders around rmux windows, with configurable characters and distinct focused and unfocused colors, plus configurable gaps between adjacent borders or dividers. Preserve the existing single-divider layout as the default. Ensure borders and gaps are reflected consistently in rendering and shared buffer sizing, including small windows and multiple differently sized clients. Revisit and update border configuration when the implementation is designed.
+
+## demo_polish
+
+- Scope: local
+
+Revisit the embedded rmux GIF or video as the project grows. Improve pacing and narration, choose a clear feature order, make the presentation more colorful and engaging, remove redundant actions, and include useful new features as they arrive.
 
 # DONEs
 
