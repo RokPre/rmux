@@ -36,10 +36,10 @@
       - [x] TODO: Verify remote shared windows, Vim and local clipboard [remote_views_verify](#remote_views_verify)
       - [x] TODO: Verify remote failures never target local sessions [remote_failure_verify](#remote_failure_verify)
       - [x] TODO: Verify existing local session workflows [remote_local_verify](#remote_local_verify)
-  - [ ] TODO: Document and version remote session support [remote_release](#remote_release)
-    - [ ] TODO: Document and version the delivered feature [remote_release_work](#remote_release_work)
-      - [ ] TODO: Document remote session usage and prerequisites [remote_docs](#remote_docs)
-      - [ ] TODO: Update the package version for remote session support [remote_version](#remote_version)
+  - [x] TODO: Document and version remote session support [remote_release](#remote_release)
+    - [x] TODO: Document and version the delivered feature [remote_release_work](#remote_release_work)
+      - [x] TODO: Document remote session usage and prerequisites [remote_docs](#remote_docs)
+      - [x] TODO: Update the package version for remote session support [remote_version](#remote_version)
 - [ ] TODO: Predict remote client interactions [input_prediction](#input_prediction)
 
 ## headless_session_input

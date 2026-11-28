@@ -44,7 +44,14 @@ pub(crate) fn debug_log(message: std::fmt::Arguments<'_>) {
         );
     }
 }
-const USAGE: &str = "usage: rmux {new|up} NAME [--cwd DIRECTORY] [-- COMMAND [ARG...]] | rmux {attach|kill} NAME | rmux ls";
+const USAGE: &str = "usage:
+  rmux new|up SESSION|HOST:SESSION [--cwd DIRECTORY] [-- COMMAND [ARG...]]
+  rmux attach|kill SESSION|HOST:SESSION
+  rmux ls [HOST|local|localhost]
+  rmux --version
+  rmux -v
+
+HOST may be HOST or USER@HOST (via OpenSSH); ls defaults to local.";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Request {

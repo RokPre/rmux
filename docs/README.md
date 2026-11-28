@@ -6,6 +6,7 @@ rmux keeps named terminal sessions running independently of the terminal windows
 
 - [Terms](#terms)
 - [Install and start](#install-and-start)
+- [Remote sessions](#remote-sessions)
 - [Keyboard controls](#keyboard-controls)
 - [Vim navigation and selection](#vim-navigation-and-selection)
 - [Lifetimes](#lifetimes)
@@ -35,18 +36,43 @@ This builds the release binary and installs it as `~/.local/bin/rmux`. It replac
 The basic commands are:
 
 ```sh
-rmux new NAME [--cwd DIRECTORY] [-- COMMAND [ARG...]]
-rmux up NAME [--cwd DIRECTORY] [-- COMMAND [ARG...]]
-rmux attach NAME
-rmux ls
-rmux kill NAME
+rmux new SESSION [--cwd DIRECTORY] [-- COMMAND [ARG...]]
+rmux up SESSION [--cwd DIRECTORY] [-- COMMAND [ARG...]]
+rmux attach SESSION
+rmux kill SESSION
+rmux ls [HOST]
+rmux new HOST:SESSION [--cwd DIRECTORY] [-- COMMAND [ARG...]]
+rmux up HOST:SESSION [--cwd DIRECTORY] [-- COMMAND [ARG...]]
+rmux attach HOST:SESSION
+rmux kill HOST:SESSION
 rmux --version
 rmux -v
 ```
 
-`new` creates a session and attaches; it fails if the name already exists. `up` creates the session if needed, otherwise attaches to it. `attach` requires an existing session. Without a command, a new session starts the user's interactive shell. When creating a session, `--cwd` selects its working directory; `-- COMMAND ...` runs a specific program instead.
+For remote session commands, `HOST` may be `host` or `user@host`, as resolved by OpenSSH. `new` creates a session and attaches; it fails if the name already exists. `up` creates the session if needed, otherwise attaches to it. `attach` requires an existing session. Without a command, a new session starts the selected host user's interactive shell. When creating a session, `--cwd` selects its working directory on that host; `-- COMMAND ...` runs that argv there.
 
-`ls` lists live sessions. `kill` forcibly terminates a session and its child processes, so unsaved work can be lost; normally exit the buffers you want to close instead.
+Without a host prefix, session commands operate locally. `ls` without an argument, or with `local` or `localhost`, lists local sessions; `rmux ls HOST` lists sessions on that SSH host (optionally `user@host`).
+
+`ls` lists live sessions. `kill` forcibly terminates a session and its child processes on the selected host, so unsaved work can be lost; normally exit the buffers you want to close instead.
+
+## Remote sessions
+
+Remote sessions use the system `ssh` command and your OpenSSH configuration, identities/agent, authentication, port, and proxy or jump-host settings. Install a compatible `rmux` executable on both the local and remote hosts; the remote executable must be available as `rmux` in the SSH command's `PATH`. The SSH server must allow Unix-domain socket (StreamLocal) forwarding.
+
+The remote `rmux` server and its buffers run on the remote host. The local rmux client renders the terminal UI and handles local clipboard yanks (which require local `xclip` as described above). `--cwd` is a remote directory, and the command following `--` runs remotely with its arguments.
+
+The remote login environment must have a usable per-user runtime directory: rmux uses `XDG_RUNTIME_DIR` when set, otherwise `/run/user/UID`. It must exist, be a directory owned by the remote user, and not be a symlink. Socket paths used for forwarding cannot contain a colon, newline, or NUL; in particular, a colon in `XDG_RUNTIME_DIR` prevents the remote attach from working.
+
+Session names cannot be `.`, `..`, or contain `:`, `@`, `/`, or control characters; they are limited to 60 bytes. These delimiters keep `HOST:SESSION` unambiguous. Remote commands operate on sessions where they already live; rmux does not migrate local sessions to another host or move remote sessions between hosts.
+
+To build the local client and run the remote SSH acceptance suite:
+
+```sh
+cargo build
+bash scripts/test-remote-ssh.sh
+```
+
+The script uses `target/debug/rmux` by default and starts its SSH fixture inside isolated user, mount, network, and PID namespaces; it does not connect to a configured remote host. It requires the namespace and SSH test tools listed by the script. Use `RMUX_BIN` to select a different local test binary, or set `RMUX_REMOTE_PATH` to the directory containing the `rmux` executable visible inside the fixture, for example `RMUX_REMOTE_PATH=/path/to/bin bash scripts/test-remote-ssh.sh`.
 
 ## Keyboard controls
 
@@ -219,8 +245,7 @@ Buffer-line focused styling applies to the buffer in the focused rmux window; sh
 - Closing the last buffer ends the session. Exiting the last buffer's shell has the same effect.
 - The last rmux window stays open; `Alt-W` cannot close it. This keeps the session available while buffers remain.
 - Disconnecting or closing an outer terminal window detaches that client but leaves the session and buffers running. Reattach with `rmux attach NAME` or `rmux up NAME`.
-- Sessions are local processes and do not survive a system reboot.
-
+- Sessions are processes on the host that owns them and do not survive that host's reboot.
 ## Shared views and sizing
 
 All attached terminal windows show the same rmux split layout, focus, and buffer changes. Splitting copies the focused buffer into the new rmux window; switching a buffer in one rmux window does not change the buffer shown in other rmux windows.
