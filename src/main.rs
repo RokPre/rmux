@@ -14,6 +14,7 @@ use runtime::SessionPaths;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -97,7 +98,12 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
         let (mode, name, cwd, command) = parse_prepare_args(&args[1..])?;
         let paths = SessionPaths::new().map_err(|error| error.to_string())?;
         let socket = prepare_session(&mode, &name, &paths, cwd.as_deref(), &command)?;
-        println!("{}", socket.display());
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(socket.as_os_str().as_bytes())
+            .and_then(|()| stdout.write_all(b"\n"))
+            .map_err(|error| format!("could not report remote socket path: {error}"))?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -119,12 +125,29 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
 
     let (mode, name, remote, cwd, command) = parse_args(&args)?;
     if let Some(target) = remote {
-        if !matches!(mode.as_str(), "ls" | "kill") {
-            return Err(format!("remote {mode} is not implemented"));
+        let config = if matches!(mode.as_str(), "new" | "up" | "attach") {
+            Some(Config::load()?)
+        } else {
+            None
+        };
+        let cancellation = remote::Cancellation::install().map_err(|error| error.to_string())?;
+        let ssh = remote::RemoteSsh::connect(&target, &cancellation)?;
+        if matches!(mode.as_str(), "new" | "up" | "attach") {
+            let name = name.expect("remote session commands require a name");
+            let remote_socket =
+                ssh.prepare_session(&mode, &name, cwd.as_deref(), &command, &cancellation)?;
+            let _forward = ssh.forward(&remote_socket, &cancellation)?;
+            client::attach_socket_cancellable(
+                _forward.local_path(),
+                &name,
+                config.expect("attachment commands load config"),
+                &cancellation,
+            )
+            .map_err(|error| error.to_string())?;
+            return Ok(ExitCode::SUCCESS);
         }
-        let ssh = remote::RemoteSsh::new(&target);
         let remote_argv = remote::operation_argv(&mode, name.as_deref())?;
-        let status = ssh.run(&remote_argv)?;
+        let status = ssh.run(&remote_argv, &cancellation)?;
         return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
     }
     let paths = SessionPaths::new().map_err(|error| error.to_string())?;
@@ -411,9 +434,7 @@ fn start_server(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Response, parse_args, parse_prepare_args, run, session_creation_needed, validate_name,
-    };
+    use super::{Response, parse_args, parse_prepare_args, session_creation_needed, validate_name};
     use std::ffi::OsString;
     use std::path::PathBuf;
 
@@ -535,15 +556,6 @@ mod tests {
         ] {
             let args = ["attach", destination].map(OsString::from);
             assert!(parse_args(&args).is_err(), "accepted {destination:?}");
-        }
-    }
-
-    #[test]
-    fn remote_session_creation_remains_fail_closed_before_local_session_access() {
-        for mode in ["new", "up", "attach"] {
-            let args = [mode, "host:work"].map(OsString::from);
-            let error = run(args.into()).unwrap_err();
-            assert!(error.contains(&format!("remote {mode} is not implemented")));
         }
     }
 

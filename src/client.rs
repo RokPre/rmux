@@ -2,14 +2,13 @@ use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+
 use std::time::{Duration, Instant};
 
 use crate::Request;
 use crate::input::{InputAction, InputDecoder};
 use crate::render::{BUFFER_OUTPUT, BUFFER_SNAPSHOT, Renderer, VIM_STATE};
-use crate::runtime::{SessionPaths, read_response, write_request};
+use crate::runtime::{SessionPaths, write_request};
 use crate::server::{
     CLOSE, HISTORY_SNAPSHOT, HISTORY_VIEW, INPUT, INPUT_ACK, INPUT_SYNC, RENAME_BUFFER, RESIZE,
     VIM_FLUSH_SYNC, VIM_KEY, VIM_KEY_SYNC, WINDOW_STATE, YANK, read_frame, write_frame,
@@ -213,14 +212,86 @@ impl RenamePrompt {
     }
 }
 
+fn read_response_cancellable(
+    reader: &mut impl Read,
+    interrupted: impl Fn() -> bool,
+    timeout: Duration,
+) -> io::Result<crate::Response> {
+    let started = Instant::now();
+    let mut response_line = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    loop {
+        if interrupted() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+        }
+        if started.elapsed() >= timeout {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for session handshake",
+            ));
+        }
+        match reader.read(&mut byte) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "invalid response",
+                ));
+            }
+            Ok(_) if byte[0] == b'\n' => {
+                return serde_json::from_slice(&response_line).map_err(io::Error::other);
+            }
+            Ok(_) => {
+                response_line.push(byte[0]);
+                if response_line.len() > 4096 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid response",
+                    ));
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub(crate) fn attach(
     paths: &SessionPaths,
     name: &str,
     config: crate::config::Config,
 ) -> io::Result<()> {
+    attach_socket(&paths.socket_path(name), name, config)
+}
+
+pub(crate) fn attach_socket(
+    socket_path: &std::path::Path,
+    name: &str,
+    config: crate::config::Config,
+) -> io::Result<()> {
+    let cancellation = crate::remote::Cancellation::install()?;
+    match attach_socket_cancellable(socket_path, name, config, &cancellation) {
+        Err(error) if cancellation.is_interrupted() => Ok(()),
+        result => result,
+    }
+}
+pub(crate) fn attach_socket_cancellable(
+    socket_path: &std::path::Path,
+    name: &str,
+    config: crate::config::Config,
+    cancellation: &crate::remote::Cancellation,
+) -> io::Result<()> {
+    if cancellation.is_interrupted() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+    }
     let (cols, rows) = terminal_size();
-    let mut writer = UnixStream::connect(paths.socket_path(name))?;
-    writer.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let mut writer = UnixStream::connect(socket_path)?;
+    writer.set_read_timeout(Some(Duration::from_millis(100)))?;
     writer.set_write_timeout(Some(Duration::from_secs(5)))?;
     write_request(
         &mut writer,
@@ -233,7 +304,11 @@ pub(crate) fn attach(
         },
     )?;
     let mut reader = std::io::BufReader::new(writer.try_clone()?);
-    let response = read_response(&mut reader)?;
+    let response = read_response_cancellable(
+        &mut reader,
+        || cancellation.is_interrupted(),
+        Duration::from_secs(30),
+    )?;
     if !response.ok {
         return Err(io::Error::other(response.error));
     }
@@ -248,14 +323,6 @@ pub(crate) fn attach(
     ));
     writer.set_read_timeout(None)?;
     writer.set_write_timeout(None)?;
-    let interrupted = Arc::new(AtomicBool::new(false));
-    for signal in [
-        signal_hook::consts::SIGTERM,
-        signal_hook::consts::SIGHUP,
-        signal_hook::consts::SIGINT,
-    ] {
-        signal_hook::flag::register(signal, Arc::clone(&interrupted))?;
-    }
 
     let stdin = io::stdin();
     let stdin_fd = stdin.as_raw_fd();
@@ -273,7 +340,7 @@ pub(crate) fn attach(
     let mut input_sequence = InputSequence::default();
 
     loop {
-        if interrupted.load(Ordering::Acquire) {
+        if cancellation.is_interrupted() {
             crate::debug_log(format_args!("client interrupted session={name}"));
             let _ = write_frame(&mut writer, 3, &[]);
             break;
@@ -643,6 +710,7 @@ fn handle_input_action(
 #[cfg(test)]
 mod handshake_tests {
     use super::*;
+    use crate::runtime::read_response;
     use std::io::Write;
 
     #[test]
@@ -659,6 +727,20 @@ mod handshake_tests {
     #[test]
     fn accepts_servers_with_vim_protocol_support() {
         ensure_vim_protocol(true).unwrap();
+    }
+
+    #[test]
+    fn handshake_wait_has_an_overall_deadline() {
+        let (mut reader, _writer) = UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let started = Instant::now();
+        let error = read_response_cancellable(&mut reader, || false, Duration::from_millis(35))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= Duration::from_millis(35));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
