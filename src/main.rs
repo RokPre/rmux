@@ -102,9 +102,16 @@ fn main() -> ExitCode {
 
 fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
     if args.first().is_some_and(|arg| arg == "__prepare") {
-        let (mode, name, cwd, command) = parse_prepare_args(&args[1..])?;
+        let (mode, name, cwd, command, term) = parse_prepare_args(&args[1..])?;
         let paths = SessionPaths::new().map_err(|error| error.to_string())?;
-        let socket = prepare_session(&mode, &name, &paths, cwd.as_deref(), &command)?;
+        let socket = prepare_session(
+            &mode,
+            &name,
+            &paths,
+            cwd.as_deref(),
+            &command,
+            term.as_deref(),
+        )?;
         use std::io::Write;
         let mut stdout = std::io::stdout().lock();
         stdout
@@ -186,7 +193,7 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    prepare_session(&mode, &name, &paths, cwd.as_deref(), &command)?;
+    prepare_session(&mode, &name, &paths, cwd.as_deref(), &command, None)?;
     client::attach(
         &paths,
         &name,
@@ -198,8 +205,33 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
 
 fn parse_prepare_args(
     args: &[OsString],
-) -> Result<(String, String, Option<PathBuf>, Vec<OsString>), String> {
-    let (mode, name, remote, cwd, command) = parse_args(args)?;
+) -> Result<
+    (
+        String,
+        String,
+        Option<PathBuf>,
+        Vec<OsString>,
+        Option<OsString>,
+    ),
+    String,
+> {
+    let mut args = args.to_vec();
+    let mut term = None;
+    let mut index = 2;
+    while index < args.len() && args[index] != "--" {
+        match args[index].to_str() {
+            Some("--term") => {
+                if term.is_some() || index + 1 == args.len() {
+                    return Err("invalid remote prepare TERM".into());
+                }
+                term = Some(args.remove(index + 1));
+                args.remove(index);
+            }
+            Some("--cwd") => index += 2,
+            _ => index += 1,
+        }
+    }
+    let (mode, name, remote, cwd, command) = parse_args(&args)?;
     if remote.is_some() || !matches!(mode.as_str(), "new" | "up" | "attach") {
         return Err("invalid remote prepare operation".into());
     }
@@ -208,6 +240,7 @@ fn parse_prepare_args(
         name.expect("session commands require a name"),
         cwd,
         command,
+        term,
     ))
 }
 
@@ -217,6 +250,7 @@ fn prepare_session(
     paths: &SessionPaths,
     cwd: Option<&std::path::Path>,
     command: &[OsString],
+    term: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf, String> {
     let _lock = paths.lock(name).map_err(|error| error.to_string())?;
     let existing = paths.probe(name).map_err(|error| error.to_string())?;
@@ -224,7 +258,7 @@ fn prepare_session(
         paths
             .remove_stale(name)
             .map_err(|error| error.to_string())?;
-        start_server(name, paths, cwd, command)?;
+        start_server(name, paths, cwd, command, term)?;
     }
     Ok(paths.socket_path(name))
 }
@@ -367,6 +401,7 @@ fn start_server(
     paths: &SessionPaths,
     cwd: Option<&std::path::Path>,
     command: &[OsString],
+    term: Option<&std::ffi::OsStr>,
 ) -> Result<(), String> {
     if let Some(cwd) = cwd {
         let metadata = std::fs::metadata(cwd)
@@ -387,6 +422,9 @@ fn start_server(
         .arg(paths.socket_path(name))
         .arg(rows.to_string())
         .arg(cols.to_string());
+    if let Some(term) = term {
+        server.env("TERM", term);
+    }
     if let Some(cwd) = cwd {
         server.arg("--cwd").arg(cwd);
     }
@@ -446,32 +484,45 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn remote_prepare_accepts_all_modes_and_preserves_cwd_and_command() {
+    fn remote_prepare_accepts_all_modes_and_preserves_cwd_command_and_term() {
         for mode in ["new", "up"] {
             let args = [
                 mode,
                 "work",
+                "--term",
+                "xterm-256color",
                 "--cwd",
                 "/tmp/project",
                 "--",
                 "sh",
                 "-c",
-                "echo hello",
+                "echo --term",
             ]
             .map(OsString::from);
-            let (parsed_mode, name, cwd, command) = parse_prepare_args(&args).unwrap();
+            let (parsed_mode, name, cwd, command, term) = parse_prepare_args(&args).unwrap();
             assert_eq!(parsed_mode, mode);
             assert_eq!(name, "work");
             assert_eq!(cwd, Some(PathBuf::from("/tmp/project")));
-            assert_eq!(command, ["sh", "-c", "echo hello"].map(OsString::from));
+            assert_eq!(command, ["sh", "-c", "echo --term"].map(OsString::from));
+            assert_eq!(term, Some(OsString::from("xterm-256color")));
         }
 
         let args = ["attach", "work"].map(OsString::from);
-        let (mode, name, cwd, command) = parse_prepare_args(&args).unwrap();
+        let (mode, name, cwd, command, term) = parse_prepare_args(&args).unwrap();
         assert_eq!(mode, "attach");
         assert_eq!(name, "work");
         assert!(cwd.is_none());
         assert!(command.is_empty());
+        assert!(term.is_none());
+    }
+
+    #[test]
+    fn remote_prepare_does_not_parse_cwd_operand_as_term_option() {
+        let args =
+            ["new", "work", "--term", "xterm-256color", "--cwd", "--term"].map(OsString::from);
+        let (_, _, cwd, _, term) = parse_prepare_args(&args).unwrap();
+        assert_eq!(cwd, Some(PathBuf::from("--term")));
+        assert_eq!(term, Some(OsString::from("xterm-256color")));
     }
 
     #[test]

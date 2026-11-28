@@ -298,6 +298,21 @@ class RemoteSessions(unittest.TestCase):
         return name
 
 
+    def test_remote_new_passes_terminal_type_to_buffer(self):
+        name = self.session_name('remote-term')
+        self.assertNotIn(name, self.remote_ls())
+        env = dict(self.env, TERM='xterm-256color')
+        proc, terminal = self.start_pty(
+            'new', f'{TARGET}:{name}', '--', 'sh', '-c',
+            'clear || exit 42; printf "TERM=%s\\n" "$TERM"; while :; do sleep 1; done',
+            env=env,
+        )
+        self.wait_for(lambda: name in self.remote_ls(), 'remote session did not start')
+        self.remote_names.add(name)
+        self.wait_pty_output(terminal, b'TERM=xterm-256color')
+        self.assertIsNone(proc.poll(), 'remote session exited')
+        self.disconnect(proc)
+
     def test_remote_new_attach_persists_after_disconnect_and_kill(self):
         name = self.session_name('remote-persist')
         self.assertNotIn(name, self.remote_ls(), 'persistence test name already exists remotely')

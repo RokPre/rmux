@@ -3,43 +3,6 @@
 - [ ] TODO: Revisit headless session input when a concrete need arises [headless_session_input](#headless_session_input)
 - [ ] TODO: Add configurable per-window borders and gaps [window_borders](#window_borders)
 - [ ] TODO: Polish the rmux demo as features evolve [demo_polish](#demo_polish)
-- [ ] TODO: Manage remote rmux sessions over SSH [remote_sessions](#remote_sessions)
-  - [x] TODO: Parse local and remote session addresses [remote_addresses](#remote_addresses)
-    - [x] TODO: Implement and verify address parsing [address_work](#address_work)
-      - [x] TODO: Reject colon and at-sign in session names [remote_names](#remote_names)
-      - [x] TODO: Parse host and user-at-host session addresses [remote_parse](#remote_parse)
-      - [x] TODO: Parse local and remote list destinations [remote_list_parse](#remote_list_parse)
-      - [x] TODO: Test local and remote address parsing [remote_parse_tests](#remote_parse_tests)
-  - [x] TODO: Manage session lifecycle on the remote host [remote_control](#remote_control)
-    - [x] TODO: Prepare remote sessions and discover sockets [remote_prepare_work](#remote_prepare_work)
-      - [x] TODO: Add remote create and attach-or-create without attaching [remote_prepare](#remote_prepare)
-      - [x] TODO: Expose the remote session socket through existing runtime resolution [remote_socket_path](#remote_socket_path)
-    - [x] TODO: Run remote lifecycle commands safely [remote_command_work](#remote_command_work)
-      - [x] TODO: Safely transmit remote working directory and command arguments [remote_argv](#remote_argv)
-      - [x] TODO: Dispatch remote list and kill through remote rmux [remote_commands](#remote_commands)
-      - [x] TODO: Test remote lifecycle and argument handling [remote_control_tests](#remote_control_tests)
-  - [x] TODO: Attach the local client through SSH [remote_tunnel](#remote_tunnel)
-    - [x] TODO: Establish and reuse SSH connections [ssh_transport_work](#ssh_transport_work)
-      - [x] TODO: Establish an authenticated SSH connection [ssh_connection](#ssh_connection)
-      - [x] TODO: Reuse the authenticated SSH connection within an invocation [remote_connection_reuse](#remote_connection_reuse)
-    - [x] TODO: Attach through a managed SSH forward [forward_work](#forward_work)
-      - [x] TODO: Allow the local client to attach to a selected socket path [tunnel_client](#tunnel_client)
-      - [x] TODO: Forward a private local socket to the remote session socket [tunnel_forward](#tunnel_forward)
-      - [x] TODO: Determine when the SSH forward is usable [tunnel_ready](#tunnel_ready)
-      - [x] TODO: Clean up the SSH forward when attachment ends [tunnel_cleanup](#tunnel_cleanup)
-      - [x] TODO: Report SSH and forwarding failures without local fallback [tunnel_failures](#tunnel_failures)
-      - [x] TODO: Test forwarded attachment and cleanup [tunnel_tests](#tunnel_tests)
-  - [x] TODO: Verify the remote session workflow [remote_acceptance](#remote_acceptance)
-    - [x] TODO: Verify remote and local workflows [remote_e2e_work](#remote_e2e_work)
-      - [x] TODO: Verify remote new, up, attach, list and kill over SSH [remote_lifecycle_verify](#remote_lifecycle_verify)
-      - [x] TODO: Verify remote sessions survive SSH disconnection [remote_detach_verify](#remote_detach_verify)
-      - [x] TODO: Verify remote shared windows, Vim and local clipboard [remote_views_verify](#remote_views_verify)
-      - [x] TODO: Verify remote failures never target local sessions [remote_failure_verify](#remote_failure_verify)
-      - [x] TODO: Verify existing local session workflows [remote_local_verify](#remote_local_verify)
-  - [x] TODO: Document and version remote session support [remote_release](#remote_release)
-    - [x] TODO: Document and version the delivered feature [remote_release_work](#remote_release_work)
-      - [x] TODO: Document remote session usage and prerequisites [remote_docs](#remote_docs)
-      - [x] TODO: Update the package version for remote session support [remote_version](#remote_version)
 - [ ] TODO: Predict remote client interactions [input_prediction](#input_prediction)
 
 ## headless_session_input
@@ -61,280 +24,12 @@ Add optional individual borders around rmux windows, with configurable character
 
 Revisit the embedded rmux GIF or video as the project grows. Improve pacing and narration, choose a clear feature order, make the presentation more colorful and engaging, remove redundant actions, and include useful new features as they arrive.
 
-## remote_sessions
-
-- Scope: coordinated
-- Difficulty: 3 kyu
-- Children: remote_addresses & remote_control & remote_tunnel & remote_acceptance & remote_release
-- Role: material
-
-Add native remote session management using the system SSH client and a forwarded Unix socket. Support new, up, attach and kill with host:session or user@host:session, and ls with an optional host; ls, ls local and ls localhost list only local sessions. Disallow colon and at-sign in session names, including local names; existing sessions with such names need no migration or transitional support. Preserve other local behavior. Run the client and renderer locally and session processes remotely, reusing remote runtime path resolution and session lifecycle logic. SSH handles authentication and configuration; rmux must be installed remotely. Reuse an authenticated SSH connection within one invocation so discovery, lifecycle operations and forwarding do not unnecessarily prompt for authentication multiple times. Remote failures must never target a local session. Prediction and proactive history synchronization are separate work. The coordinated work is difficult because lifecycle, argument fidelity, SSH forwarding and failure cleanup must work together; it has no unfinished prerequisites.
-
 ## input_prediction
 
 - Scope: coordinated
 - Dependency: remote_sessions
 
 Reduce perceived remote latency by immediately displaying predicted results of rmux-controlled input, then confirming or correcting them against authoritative server state. On attachment, make the retained buffer history available to the client so Vim navigation, search, selection, and yank can respond locally; also cover split-window and other rmux controls. Keep clients synchronized when predictions differ or other clients change shared state, and preserve correct clipboard and application input behavior. Determine which actions can be predicted safely: arbitrary terminal applications control their own responses. Verify behavior under latency, conflicting updates, and reconnects.
-
-## remote_addresses
-
-- Scope: local
-- Difficulty: 5 kyu
-- Children: address_work
-- Role: composite
-
-Define the command-line boundary between local names and remote destinations. This local change requires care around the intentional name compatibility break and malformed addresses; it has no prerequisites.
-
-## remote_control
-
-- Scope: coordinated
-- Difficulty: 3 kyu
-- Children: remote_prepare_work & remote_command_work
-- Dependency: remote_addresses
-- Role: composite
-
-Reuse remote rmux runtime path resolution, locking and lifecycle operations for create, attach-or-create, socket discovery, listing and safe termination. Preserve remote cwd and argv without shell injection or lost argument boundaries. This coordinated work is difficult because SSH invokes a remote shell and lifecycle races must retain existing semantics; it depends on address parsing.
-
-## remote_tunnel
-
-- Scope: coordinated
-- Difficulty: 3 kyu
-- Children: ssh_transport_work & forward_work
-- Dependency: remote_control
-- Role: composite
-
-Keep the existing server protocol and local renderer, using a private forwarded Unix socket and the system SSH client. Reuse one authenticated connection for remote operations and forwarding within an invocation. The coordinated work is difficult because authentication prompts, forwarding readiness, cleanup and disconnects must be handled without affecting the remote session; it depends on remote lifecycle and socket discovery.
-
-## remote_acceptance
-
-- Scope: coordinated
-- Difficulty: 4 kyu
-- Children: remote_e2e_work
-- Dependency: remote_tunnel
-- Role: composite
-
-Exercise the full local-client and remote-server workflow over real SSH, including persistence, shared views and failure isolation. This coordinated verification is difficult because it spans both hosts and SSH lifecycle behavior; it depends on the remote control and tunnel work.
-
-## remote_release
-
-- Scope: coordinated
-- Difficulty: 5 kyu
-- Children: remote_release_work
-- Dependency: remote_acceptance
-- Role: composite
-
-Describe the user-facing syntax, SSH and remote-install prerequisites, lifecycle and compatibility break. This coordinated release work requires care because local session names change; it follows successful remote verification.
-
-## address_work
-
-- Role: molecule
-- Scope: local
-- Difficulty: 4 kyu
-- Children: remote_names & remote_parse & remote_list_parse & remote_parse_tests
-
-Parse supported local and remote destinations and test the name restriction. Until remote dispatch is implemented, reject remote operations rather than target local sessions. This local work has no prerequisites.
-
-## remote_names
-
-- Role: atomic
-
-
-## remote_parse
-
-- Role: atomic
-
-
-## remote_list_parse
-
-- Role: atomic
-
-Treat ls without a target, ls local and ls localhost as local; other host and user-at-host targets are remote.
-
-## remote_parse_tests
-
-- Role: atomic
-
-Cover valid addresses, SSH aliases, reserved local list targets, invalid names and malformed destinations.
-
-## remote_prepare_work
-
-- Role: molecule
-- Scope: coordinated
-- Difficulty: 4 kyu
-- Children: remote_prepare & remote_socket_path
-- Dependency: remote_addresses
-
-Reuse remote session lifecycle and runtime path resolution, preserving process and SSH stream lifetimes. This coordinated work follows address parsing.
-
-## remote_prepare
-
-- Role: atomic
-
-Reuse existing remote lifecycle checks and locking; preserve new and up semantics and initialize the remote session without starting a remote interactive client. Ensure the new server does not retain the SSH subprocess standard input, output or error streams, so the remote creation command can finish while the session stays running.
-
-## remote_socket_path
-
-- Role: atomic
-
-
-## remote_command_work
-
-- Role: molecule
-- Scope: coordinated
-- Difficulty: 4 kyu
-- Children: remote_argv & remote_commands & remote_control_tests
-- Dependency: remote_addresses
-
-Preserve remote command arguments and reuse remote list and kill operations; test the lifecycle and argument handling. This coordinated work follows address parsing.
-
-## remote_argv
-
-- Role: atomic
-
-Preserve argument boundaries and shell escaping, including spaces, quotes and shell metacharacters; paths and commands refer to the remote host.
-
-## remote_commands
-
-- Role: atomic
-
-Reuse remote listing and safe kill checks, with no local session fallback.
-
-## remote_control_tests
-
-- Role: atomic
-
-Cover existing and missing sessions, new and up semantics, custom cwd and command arguments, shell metacharacters, and concurrent creation. Verify remote creation returns without waiting for the running server to close SSH standard streams.
-
-## ssh_transport_work
-
-- Role: molecule
-- Scope: coordinated
-- Difficulty: 4 kyu
-- Children: ssh_connection & remote_connection_reuse
-- Dependency: remote_control
-
-Authenticate before raw mode and reuse the connection for remote operations and forwarding. This coordinated work follows remote lifecycle support.
-
-## ssh_connection
-
-- Role: atomic
-
-Use system SSH configuration and allow interactive authentication to complete before the local rmux client enters terminal raw mode.
-
-## remote_connection_reuse
-
-- Role: atomic
-
-Share the connection across remote session preparation, socket discovery and forwarding so the user is not unnecessarily asked to authenticate multiple times. OpenSSH multiplexing is one possible approach.
-
-## forward_work
-
-- Role: molecule
-- Scope: coordinated
-- Difficulty: 4 kyu
-- Children: tunnel_client & tunnel_forward & tunnel_ready & tunnel_cleanup & tunnel_failures & tunnel_tests
-- Dependency: ssh_transport_work
-
-Connect the local client through a private forward, confirm readiness with the attach handshake, and handle cleanup and failure without local fallback. This coordinated work follows remote lifecycle support.
-
-## tunnel_client
-
-- Role: atomic
-
-Preserve the session name in the handshake and existing capability checks.
-
-## tunnel_forward
-
-- Role: atomic
-
-Establish a private local Unix socket forward to the remote session socket over the authenticated SSH connection, without colliding with local session sockets.
-
-## tunnel_ready
-
-- Role: atomic
-
-Wait for the local forward to become ready, then use the existing attachment handshake as the final remote connectivity check: a local socket alone does not prove that the remote session socket is reachable.
-
-## tunnel_cleanup
-
-- Role: atomic
-
-Handle normal detach, connection failure and interruption without terminating the remote session, affecting another forward or closing an independently owned SSH connection.
-
-## tunnel_failures
-
-- Role: atomic
-
-Keep remote failures separate from local create, attach and kill operations.
-
-## tunnel_tests
-
-- Role: atomic
-
-Cover authentication and forwarding failures, interrupted and repeated attachments, socket isolation, incompatible capabilities and session survival. Verify authentication completes before raw mode, one invocation does not unnecessarily authenticate multiple times, and an available local forward with an unreachable remote socket fails the attach handshake.
-
-## remote_e2e_work
-
-- Role: molecule
-- Scope: coordinated
-- Difficulty: 4 kyu
-- Children: remote_lifecycle_verify & remote_detach_verify & remote_views_verify & remote_failure_verify & remote_local_verify
-- Dependency: remote_tunnel
-
-Exercise SSH lifecycle, persistence, shared views, failures and existing local workflows. This coordinated verification follows SSH forwarding.
-
-## remote_lifecycle_verify
-
-- Role: atomic
-
-Check local-only listing variants, an SSH alias, remote cwd and command execution, and isolation from similarly named local sessions.
-
-## remote_detach_verify
-
-- Role: atomic
-
-Reconnect after disconnect and confirm remote processes and session state remain available.
-
-## remote_views_verify
-
-- Role: atomic
-
-Check local and remote attachments share layout and buffer state; exercise resizing, Vim navigation and yank to the local clipboard.
-
-## remote_failure_verify
-
-- Role: atomic
-
-Exercise unreachable hosts, authentication and forwarding failures, missing remote rmux and missing sessions while checking local session isolation.
-
-## remote_local_verify
-
-- Role: atomic
-
-Check local CLI and launcher behavior apart from the intentional session-name restriction.
-
-## remote_release_work
-
-- Role: molecule
-- Scope: coordinated
-- Difficulty: 4 kyu
-- Children: remote_docs & remote_version
-- Dependency: remote_acceptance
-
-Document the remote workflow and apply the repository versioning policy after acceptance. This coordinated release work follows remote verification.
-
-## remote_docs
-
-- Role: atomic
-
-Document SSH configuration, remote installation, list targets, remote cwd and commands, local clipboard behavior, and the colon and at-sign naming restriction.
-
-## remote_version
-
-- Role: atomic
-
-Apply the repository semantic-versioning policy for the added functionality and name compatibility break.
 
 # DONEs
 
@@ -569,6 +264,43 @@ Apply the repository semantic-versioning policy for the added functionality and 
       - [x] DONE: Define Vim binding configuration [vim_config_design](#vim_config_design)
       - [x] DONE: Implement configurable Vim bindings [vim_config_impl](#vim_config_impl)
       - [x] DONE: Verify configurable Vim bindings [vim_config_verify](#vim_config_verify)
+- [x] DONE: Manage remote rmux sessions over SSH [remote_sessions](#remote_sessions)
+  - [x] DONE: Parse local and remote session addresses [remote_addresses](#remote_addresses)
+    - [x] DONE: Implement and verify address parsing [address_work](#address_work)
+      - [x] DONE: Reject colon and at-sign in session names [remote_names](#remote_names)
+      - [x] DONE: Parse host and user-at-host session addresses [remote_parse](#remote_parse)
+      - [x] DONE: Parse local and remote list destinations [remote_list_parse](#remote_list_parse)
+      - [x] DONE: Test local and remote address parsing [remote_parse_tests](#remote_parse_tests)
+  - [x] DONE: Manage session lifecycle on the remote host [remote_control](#remote_control)
+    - [x] DONE: Prepare remote sessions and discover sockets [remote_prepare_work](#remote_prepare_work)
+      - [x] DONE: Add remote create and attach-or-create without attaching [remote_prepare](#remote_prepare)
+      - [x] DONE: Expose the remote session socket through existing runtime resolution [remote_socket_path](#remote_socket_path)
+    - [x] DONE: Run remote lifecycle commands safely [remote_command_work](#remote_command_work)
+      - [x] DONE: Safely transmit remote working directory and command arguments [remote_argv](#remote_argv)
+      - [x] DONE: Dispatch remote list and kill through remote rmux [remote_commands](#remote_commands)
+      - [x] DONE: Test remote lifecycle and argument handling [remote_control_tests](#remote_control_tests)
+  - [x] DONE: Attach the local client through SSH [remote_tunnel](#remote_tunnel)
+    - [x] DONE: Establish and reuse SSH connections [ssh_transport_work](#ssh_transport_work)
+      - [x] DONE: Establish an authenticated SSH connection [ssh_connection](#ssh_connection)
+      - [x] DONE: Reuse the authenticated SSH connection within an invocation [remote_connection_reuse](#remote_connection_reuse)
+    - [x] DONE: Attach through a managed SSH forward [forward_work](#forward_work)
+      - [x] DONE: Allow the local client to attach to a selected socket path [tunnel_client](#tunnel_client)
+      - [x] DONE: Forward a private local socket to the remote session socket [tunnel_forward](#tunnel_forward)
+      - [x] DONE: Determine when the SSH forward is usable [tunnel_ready](#tunnel_ready)
+      - [x] DONE: Clean up the SSH forward when attachment ends [tunnel_cleanup](#tunnel_cleanup)
+      - [x] DONE: Report SSH and forwarding failures without local fallback [tunnel_failures](#tunnel_failures)
+      - [x] DONE: Test forwarded attachment and cleanup [tunnel_tests](#tunnel_tests)
+  - [x] DONE: Verify the remote session workflow [remote_acceptance](#remote_acceptance)
+    - [x] DONE: Verify remote and local workflows [remote_e2e_work](#remote_e2e_work)
+      - [x] DONE: Verify remote new, up, attach, list and kill over SSH [remote_lifecycle_verify](#remote_lifecycle_verify)
+      - [x] DONE: Verify remote sessions survive SSH disconnection [remote_detach_verify](#remote_detach_verify)
+      - [x] DONE: Verify remote shared windows, Vim and local clipboard [remote_views_verify](#remote_views_verify)
+      - [x] DONE: Verify remote failures never target local sessions [remote_failure_verify](#remote_failure_verify)
+      - [x] DONE: Verify existing local session workflows [remote_local_verify](#remote_local_verify)
+  - [x] DONE: Document and version remote session support [remote_release](#remote_release)
+    - [x] DONE: Document and version the delivered feature [remote_release_work](#remote_release_work)
+      - [x] DONE: Document remote session usage and prerequisites [remote_docs](#remote_docs)
+      - [x] DONE: Update the package version for remote session support [remote_version](#remote_version)
 ## rmux
 
 - Role: material
@@ -2104,4 +1836,272 @@ Document Vim mode in the repository docs, including default and configurable bin
 - Dependency: vim_docs
 
 After implementation, verification and documentation, update the package version in Cargo.toml and affected lockfile metadata according to the repository Semantic Versioning policy; verify the resulting package version.
+
+## remote_sessions
+
+- Scope: coordinated
+- Difficulty: 3 kyu
+- Children: remote_addresses & remote_control & remote_tunnel & remote_acceptance & remote_release
+- Role: material
+
+Add native remote session management using the system SSH client and a forwarded Unix socket. Support new, up, attach and kill with host:session or user@host:session, and ls with an optional host; ls, ls local and ls localhost list only local sessions. Disallow colon and at-sign in session names, including local names; existing sessions with such names need no migration or transitional support. Preserve other local behavior. Run the client and renderer locally and session processes remotely, reusing remote runtime path resolution and session lifecycle logic. SSH handles authentication and configuration; rmux must be installed remotely. Reuse an authenticated SSH connection within one invocation so discovery, lifecycle operations and forwarding do not unnecessarily prompt for authentication multiple times. Remote failures must never target a local session. Prediction and proactive history synchronization are separate work. The coordinated work is difficult because lifecycle, argument fidelity, SSH forwarding and failure cleanup must work together; it has no unfinished prerequisites.
+
+## remote_addresses
+
+- Scope: local
+- Difficulty: 5 kyu
+- Children: address_work
+- Role: composite
+
+Define the command-line boundary between local names and remote destinations. This local change requires care around the intentional name compatibility break and malformed addresses; it has no prerequisites.
+
+## remote_control
+
+- Scope: coordinated
+- Difficulty: 3 kyu
+- Children: remote_prepare_work & remote_command_work
+- Dependency: remote_addresses
+- Role: composite
+
+Reuse remote rmux runtime path resolution, locking and lifecycle operations for create, attach-or-create, socket discovery, listing and safe termination. Preserve remote cwd and argv without shell injection or lost argument boundaries. This coordinated work is difficult because SSH invokes a remote shell and lifecycle races must retain existing semantics; it depends on address parsing.
+
+## remote_tunnel
+
+- Scope: coordinated
+- Difficulty: 3 kyu
+- Children: ssh_transport_work & forward_work
+- Dependency: remote_control
+- Role: composite
+
+Keep the existing server protocol and local renderer, using a private forwarded Unix socket and the system SSH client. Reuse one authenticated connection for remote operations and forwarding within an invocation. The coordinated work is difficult because authentication prompts, forwarding readiness, cleanup and disconnects must be handled without affecting the remote session; it depends on remote lifecycle and socket discovery.
+
+## remote_acceptance
+
+- Scope: coordinated
+- Difficulty: 4 kyu
+- Children: remote_e2e_work
+- Dependency: remote_tunnel
+- Role: composite
+
+Exercise the full local-client and remote-server workflow over real SSH, including persistence, shared views and failure isolation. This coordinated verification is difficult because it spans both hosts and SSH lifecycle behavior; it depends on the remote control and tunnel work.
+
+## remote_release
+
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Children: remote_release_work
+- Dependency: remote_acceptance
+- Role: composite
+
+Describe the user-facing syntax, SSH and remote-install prerequisites, lifecycle and compatibility break. This coordinated release work requires care because local session names change; it follows successful remote verification.
+
+## address_work
+
+- Role: molecule
+- Scope: local
+- Difficulty: 4 kyu
+- Children: remote_names & remote_parse & remote_list_parse & remote_parse_tests
+
+Parse supported local and remote destinations and test the name restriction. Until remote dispatch is implemented, reject remote operations rather than target local sessions. This local work has no prerequisites.
+
+## remote_names
+
+- Role: atomic
+
+
+## remote_parse
+
+- Role: atomic
+
+
+## remote_list_parse
+
+- Role: atomic
+
+Treat ls without a target, ls local and ls localhost as local; other host and user-at-host targets are remote.
+
+## remote_parse_tests
+
+- Role: atomic
+
+Cover valid addresses, SSH aliases, reserved local list targets, invalid names and malformed destinations.
+
+## remote_prepare_work
+
+- Role: molecule
+- Scope: coordinated
+- Difficulty: 4 kyu
+- Children: remote_prepare & remote_socket_path
+- Dependency: remote_addresses
+
+Reuse remote session lifecycle and runtime path resolution, preserving process and SSH stream lifetimes. This coordinated work follows address parsing.
+
+## remote_prepare
+
+- Role: atomic
+
+Reuse existing remote lifecycle checks and locking; preserve new and up semantics and initialize the remote session without starting a remote interactive client. Ensure the new server does not retain the SSH subprocess standard input, output or error streams, so the remote creation command can finish while the session stays running.
+
+## remote_socket_path
+
+- Role: atomic
+
+
+## remote_command_work
+
+- Role: molecule
+- Scope: coordinated
+- Difficulty: 4 kyu
+- Children: remote_argv & remote_commands & remote_control_tests
+- Dependency: remote_addresses
+
+Preserve remote command arguments and reuse remote list and kill operations; test the lifecycle and argument handling. This coordinated work follows address parsing.
+
+## remote_argv
+
+- Role: atomic
+
+Preserve argument boundaries and shell escaping, including spaces, quotes and shell metacharacters; paths and commands refer to the remote host.
+
+## remote_commands
+
+- Role: atomic
+
+Reuse remote listing and safe kill checks, with no local session fallback.
+
+## remote_control_tests
+
+- Role: atomic
+
+Cover existing and missing sessions, new and up semantics, custom cwd and command arguments, shell metacharacters, and concurrent creation. Verify remote creation returns without waiting for the running server to close SSH standard streams.
+
+## ssh_transport_work
+
+- Role: molecule
+- Scope: coordinated
+- Difficulty: 4 kyu
+- Children: ssh_connection & remote_connection_reuse
+- Dependency: remote_control
+
+Authenticate before raw mode and reuse the connection for remote operations and forwarding. This coordinated work follows remote lifecycle support.
+
+## ssh_connection
+
+- Role: atomic
+
+Use system SSH configuration and allow interactive authentication to complete before the local rmux client enters terminal raw mode.
+
+## remote_connection_reuse
+
+- Role: atomic
+
+Share the connection across remote session preparation, socket discovery and forwarding so the user is not unnecessarily asked to authenticate multiple times. OpenSSH multiplexing is one possible approach.
+
+## forward_work
+
+- Role: molecule
+- Scope: coordinated
+- Difficulty: 4 kyu
+- Children: tunnel_client & tunnel_forward & tunnel_ready & tunnel_cleanup & tunnel_failures & tunnel_tests
+- Dependency: ssh_transport_work
+
+Connect the local client through a private forward, confirm readiness with the attach handshake, and handle cleanup and failure without local fallback. This coordinated work follows remote lifecycle support.
+
+## tunnel_client
+
+- Role: atomic
+
+Preserve the session name in the handshake and existing capability checks.
+
+## tunnel_forward
+
+- Role: atomic
+
+Establish a private local Unix socket forward to the remote session socket over the authenticated SSH connection, without colliding with local session sockets.
+
+## tunnel_ready
+
+- Role: atomic
+
+Wait for the local forward to become ready, then use the existing attachment handshake as the final remote connectivity check: a local socket alone does not prove that the remote session socket is reachable.
+
+## tunnel_cleanup
+
+- Role: atomic
+
+Handle normal detach, connection failure and interruption without terminating the remote session, affecting another forward or closing an independently owned SSH connection.
+
+## tunnel_failures
+
+- Role: atomic
+
+Keep remote failures separate from local create, attach and kill operations.
+
+## tunnel_tests
+
+- Role: atomic
+
+Cover authentication and forwarding failures, interrupted and repeated attachments, socket isolation, incompatible capabilities and session survival. Verify authentication completes before raw mode, one invocation does not unnecessarily authenticate multiple times, and an available local forward with an unreachable remote socket fails the attach handshake.
+
+## remote_e2e_work
+
+- Role: molecule
+- Scope: coordinated
+- Difficulty: 4 kyu
+- Children: remote_lifecycle_verify & remote_detach_verify & remote_views_verify & remote_failure_verify & remote_local_verify
+- Dependency: remote_tunnel
+
+Exercise SSH lifecycle, persistence, shared views, failures and existing local workflows. This coordinated verification follows SSH forwarding.
+
+## remote_lifecycle_verify
+
+- Role: atomic
+
+Check local-only listing variants, an SSH alias, remote cwd and command execution, and isolation from similarly named local sessions.
+
+## remote_detach_verify
+
+- Role: atomic
+
+Reconnect after disconnect and confirm remote processes and session state remain available.
+
+## remote_views_verify
+
+- Role: atomic
+
+Check local and remote attachments share layout and buffer state; exercise resizing, Vim navigation and yank to the local clipboard.
+
+## remote_failure_verify
+
+- Role: atomic
+
+Exercise unreachable hosts, authentication and forwarding failures, missing remote rmux and missing sessions while checking local session isolation.
+
+## remote_local_verify
+
+- Role: atomic
+
+Check local CLI and launcher behavior apart from the intentional session-name restriction.
+
+## remote_release_work
+
+- Role: molecule
+- Scope: coordinated
+- Difficulty: 4 kyu
+- Children: remote_docs & remote_version
+- Dependency: remote_acceptance
+
+Document the remote workflow and apply the repository versioning policy after acceptance. This coordinated release work follows remote verification.
+
+## remote_docs
+
+- Role: atomic
+
+Document SSH configuration, remote installation, list targets, remote cwd and commands, local clipboard behavior, and the colon and at-sign naming restriction.
+
+## remote_version
+
+- Role: atomic
+
+Apply the repository semantic-versioning policy for the added functionality and name compatibility break.
 

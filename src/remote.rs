@@ -27,11 +27,16 @@ pub(crate) fn prepare_argv(
     name: &str,
     cwd: Option<&std::path::Path>,
     command: &[OsString],
+    term: Option<&OsStr>,
 ) -> Result<Vec<OsString>, String> {
     if !matches!(mode, "new" | "up" | "attach") {
         return Err(format!("remote {mode} is not implemented"));
     }
     let mut argv = vec!["rmux".into(), "__prepare".into(), mode.into(), name.into()];
+    if let Some(term) = term.filter(|term| !term.is_empty()) {
+        argv.push("--term".into());
+        argv.push(term.to_owned());
+    }
     if let Some(cwd) = cwd {
         argv.push("--cwd".into());
         argv.push(cwd.as_os_str().to_owned());
@@ -278,7 +283,8 @@ impl RemoteSsh {
         cancellation: &Cancellation,
     ) -> Result<PathBuf, String> {
         cancellation.check()?;
-        let argv = prepare_argv(mode, name, cwd, command)?;
+        let term = std::env::var_os("TERM").filter(|term| !term.is_empty());
+        let argv = prepare_argv(mode, name, cwd, command, term.as_deref())?;
         let output = cancelled_output(&mut self.command(&argv)?, cancellation)
             .map_err(|error| format!("could not run remote prepare: {error}"))?;
         if !output.status.success() {
@@ -634,27 +640,55 @@ mod tests {
     }
 
     #[test]
-    fn prepare_arguments_preserve_path_and_command_bytes() {
+    fn prepare_arguments_preserve_path_command_and_term_arguments() {
         let command = vec![OsString::from_vec(vec![b'a', 0x80, b'\''])];
+        let term = OsStr::new("xterm; $(touch /tmp/not-created)");
+        let argv = super::prepare_argv(
+            "new",
+            "a name",
+            Some(std::path::Path::new("/tmp/a b")),
+            &command,
+            Some(term),
+        )
+        .unwrap();
         assert_eq!(
-            super::prepare_argv(
-                "new",
-                "a name",
-                Some(std::path::Path::new("/tmp/a b")),
-                &command,
-            )
-            .unwrap(),
+            argv,
             vec![
                 "rmux".into(),
                 "__prepare".into(),
                 "new".into(),
                 "a name".into(),
+                "--term".into(),
+                term.to_owned(),
                 "--cwd".into(),
                 "/tmp/a b".into(),
                 "--".into(),
                 command[0].clone(),
             ]
         );
+        assert!(
+            !super::prepare_argv("up", "work", None, &[], None)
+                .unwrap()
+                .contains(&OsString::from("--term"))
+        );
+        assert!(
+            !super::prepare_argv("up", "work", None, &[], Some(OsStr::new("")))
+                .unwrap()
+                .contains(&OsString::from("--term"))
+        );
+        let encoded = encode_shell_command(&[
+            OsString::from("printf"),
+            OsString::from("%s"),
+            term.to_owned(),
+        ])
+        .unwrap();
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(encoded)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.as_slice(), term.as_encoded_bytes());
     }
 
     #[test]
