@@ -103,7 +103,10 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
         return Ok(());
     }
 
-    let (mode, name, cwd, command) = parse_args(&args)?;
+    let (mode, name, remote, cwd, command) = parse_args(&args)?;
+    if let Some(target) = remote {
+        return Err(format!("remote sessions are not implemented: {target}"));
+    }
     let paths = SessionPaths::new().map_err(|error| error.to_string())?;
 
     if mode == "ls" {
@@ -157,25 +160,43 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
 
 fn parse_args(
     args: &[OsString],
-) -> Result<(String, Option<String>, Option<PathBuf>, Vec<OsString>), String> {
+) -> Result<
+    (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<PathBuf>,
+        Vec<OsString>,
+    ),
+    String,
+> {
     let usage = || format!("invalid arguments\n{USAGE}");
     let Some(mode) = args.first().and_then(|arg| arg.to_str()) else {
         return Err(usage());
     };
 
     if mode == "ls" {
-        return (args.len() == 1)
-            .then(|| ("ls".into(), None, None, Vec::new()))
-            .ok_or_else(usage);
+        if args.len() > 2 {
+            return Err(usage());
+        }
+        let remote = args
+            .get(1)
+            .map(|arg| arg.to_str().ok_or_else(usage))
+            .transpose()?
+            .and_then(|host| (!matches!(host, "local" | "localhost")).then(|| host.to_owned()));
+        if let Some(target) = remote.as_deref() {
+            validate_remote_target(target)?;
+        }
+        return Ok(("ls".into(), None, remote, None, Vec::new()));
     }
     if !matches!(mode, "new" | "up" | "attach" | "kill") || args.len() < 2 {
         return Err(usage());
     }
 
-    let Some(name) = args[1].to_str() else {
-        return Err("session name must be valid UTF-8".into());
+    let Some(destination) = args[1].to_str() else {
+        return Err("session destination must be valid UTF-8".into());
     };
-    validate_name(name)?;
+    let (name, remote) = parse_destination(destination)?;
 
     let mut index = 2;
     let mut cwd = None;
@@ -197,7 +218,52 @@ fn parse_args(
         _ => {}
     }
 
-    Ok((mode.into(), Some(name.into()), cwd, command))
+    Ok((mode.into(), Some(name), remote, cwd, command))
+}
+
+fn parse_destination(destination: &str) -> Result<(String, Option<String>), String> {
+    if !destination.contains(':') {
+        validate_name(destination)?;
+        return Ok((destination.into(), None));
+    }
+
+    let invalid = || format!("invalid remote destination: {destination:?}");
+    let (target, name) = destination.split_once(':').ok_or_else(invalid)?;
+    if name.contains(':') {
+        return Err(invalid());
+    }
+    validate_name(name).map_err(|_| invalid())?;
+
+    validate_remote_target(target).map_err(|_| invalid())?;
+    Ok((name.into(), Some(target.into())))
+}
+fn validate_remote_target(target: &str) -> Result<(), String> {
+    let (user, host) = match target.split_once('@') {
+        Some((user, host)) if !user.is_empty() => (Some(user), host),
+        Some(_) => return Err(format!("invalid remote target: {target:?}")),
+        None => (None, target),
+    };
+    if target.matches('@').count() > 1 {
+        return Err(format!("invalid remote target: {target:?}"));
+    }
+    if let Some(user) = user {
+        validate_remote_part(user, "user")?;
+    }
+    validate_remote_part(host, "host")
+}
+
+fn validate_remote_part(value: &str, kind: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.chars().any(|character| {
+            character.is_control()
+                || character.is_whitespace()
+                || matches!(character, '/' | ':' | '@')
+        })
+    {
+        return Err(format!("invalid remote {kind}: {value:?}"));
+    }
+    Ok(())
 }
 
 fn validate_name(name: &str) -> Result<(), String> {
@@ -205,6 +271,8 @@ fn validate_name(name: &str) -> Result<(), String> {
         || name == "."
         || name == ".."
         || name.contains('/')
+        || name.contains(':')
+        || name.contains('@')
         || name.chars().any(char::is_control)
         || name.len() > 60
     {
@@ -292,7 +360,7 @@ fn start_server(
 
 #[cfg(test)]
 mod tests {
-    use super::{Response, parse_args, validate_name};
+    use super::{Response, parse_args, run, validate_name};
     use std::ffi::OsString;
     use std::path::PathBuf;
 
@@ -309,16 +377,77 @@ mod tests {
             "echo hello",
         ]
         .map(OsString::from);
-        let (mode, name, cwd, command) = parse_args(&args).unwrap();
+        let (mode, name, remote, cwd, command) = parse_args(&args).unwrap();
         assert_eq!(mode, "new");
         assert_eq!(name.as_deref(), Some("work"));
+        assert_eq!(remote, None);
         assert_eq!(cwd.unwrap(), PathBuf::from("/tmp/project"));
         assert_eq!(command, ["sh", "-c", "echo hello"].map(OsString::from));
     }
 
     #[test]
+    fn parses_remote_session_destinations() {
+        for (destination, expected_target) in
+            [("host:work", "host"), ("user@host:work", "user@host")]
+        {
+            let args = ["attach", destination].map(OsString::from);
+            let (mode, name, remote, cwd, command) = parse_args(&args).unwrap();
+            assert_eq!(mode, "attach");
+            assert_eq!(name.as_deref(), Some("work"));
+            assert_eq!(remote.as_deref(), Some(expected_target));
+            assert!(cwd.is_none());
+            assert!(command.is_empty());
+        }
+    }
+
+    #[test]
+    fn parses_local_and_remote_ls_targets() {
+        for target in ["local", "localhost"] {
+            let args = ["ls", target].map(OsString::from);
+            assert_eq!(parse_args(&args).unwrap().2, None);
+        }
+        for target in ["host", "user@host"] {
+            let args = ["ls", target].map(OsString::from);
+            assert_eq!(parse_args(&args).unwrap().2.as_deref(), Some(target));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_and_option_like_remote_destinations() {
+        for destination in [
+            ":work",
+            "host:",
+            "user@@host:work",
+            "user@:work",
+            "-oProxyCommand=bad:work",
+            "user@-host:work",
+            "host:bad:name",
+            "host:bad@name",
+        ] {
+            let args = ["attach", destination].map(OsString::from);
+            assert!(parse_args(&args).is_err(), "accepted {destination:?}");
+        }
+    }
+
+    #[test]
+    fn remote_operations_fail_closed_before_local_session_access() {
+        let args = ["attach", "host:work"].map(OsString::from);
+        let error = run(args.into()).unwrap_err();
+        assert!(error.contains("remote sessions are not implemented"));
+    }
+
+    #[test]
     fn rejects_unsafe_session_names() {
-        for name in ["", ".", "..", "../bad", "bad\nname", "bad\u{1b}name"] {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../bad",
+            "bad:name",
+            "bad@host",
+            "bad\nname",
+            "bad\u{1b}name",
+        ] {
             assert!(validate_name(name).is_err(), "accepted {name:?}");
         }
     }
