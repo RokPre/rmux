@@ -2,6 +2,7 @@ mod client;
 mod config;
 mod input;
 mod layout;
+mod remote;
 mod render;
 mod runtime;
 mod server;
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 pub(crate) fn debug_log(message: std::fmt::Arguments<'_>) {
@@ -80,32 +81,51 @@ pub(crate) struct Response {
     pub supports_input_ack: bool,
 }
 
-fn main() {
-    if let Err(error) = run(env::args_os().skip(1).collect()) {
-        debug_log(format_args!("process error: {error}"));
-        eprintln!("rmux: {error}");
-        std::process::exit(1);
+fn main() -> ExitCode {
+    match run(env::args_os().skip(1).collect()) {
+        Ok(status) => status,
+        Err(error) => {
+            debug_log(format_args!("process error: {error}"));
+            eprintln!("rmux: {error}");
+            ExitCode::FAILURE
+        }
     }
 }
 
-fn run(args: Vec<OsString>) -> Result<(), String> {
+fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
+    if args.first().is_some_and(|arg| arg == "__prepare") {
+        let (mode, name, cwd, command) = parse_prepare_args(&args[1..])?;
+        let paths = SessionPaths::new().map_err(|error| error.to_string())?;
+        let socket = prepare_session(&mode, &name, &paths, cwd.as_deref(), &command)?;
+        println!("{}", socket.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+
     if args.first().is_some_and(|arg| arg == "__serve") {
-        return server::run_server(&args[1..]).map_err(|error| error.to_string());
+        return server::run_server(&args[1..])
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(|error| error.to_string());
     }
 
     if args.len() == 1 && args[0] == "--help" {
         println!("{USAGE}");
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     if args.len() == 1 && (args[0] == "--version" || args[0] == "-v") {
         println!("rmux {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     let (mode, name, remote, cwd, command) = parse_args(&args)?;
     if let Some(target) = remote {
-        return Err(format!("remote sessions are not implemented: {target}"));
+        if !matches!(mode.as_str(), "ls" | "kill") {
+            return Err(format!("remote {mode} is not implemented"));
+        }
+        let ssh = remote::RemoteSsh::new(&target);
+        let remote_argv = remote::operation_argv(&mode, name.as_deref())?;
+        let status = ssh.run(&remote_argv)?;
+        return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
     }
     let paths = SessionPaths::new().map_err(|error| error.to_string())?;
 
@@ -113,7 +133,7 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
         for name in paths.live_sessions().map_err(|error| error.to_string())? {
             println!("{name}");
         }
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     let config = if mode == "kill" {
@@ -123,39 +143,70 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
     };
 
     let name = name.expect("session commands require a name");
-    let lock = paths.lock(&name).map_err(|error| error.to_string())?;
-    let existing = paths.probe(&name).map_err(|error| error.to_string())?;
-
-    match mode.as_str() {
-        "new" if existing => return Err(format!("session already exists: {name}")),
-        "attach" if !existing => return Err(format!("session does not exist: {name}")),
-        "kill" if !existing => {
+    if mode == "kill" {
+        let lock = paths.lock(&name).map_err(|error| error.to_string())?;
+        let existing = paths.probe(&name).map_err(|error| error.to_string())?;
+        if !existing {
             return Err(format!(
                 "session does not exist or cannot be reached: {name}"
             ));
         }
-        "new" | "up" if !existing => {
-            paths
-                .remove_stale(&name)
-                .map_err(|error| error.to_string())?;
-            start_server(&name, &paths, cwd.as_deref(), &command)?;
-        }
-        _ => {}
-    }
-
-    if mode == "kill" {
         paths.kill(&name).map_err(|error| error.to_string())?;
         drop(lock);
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
-    drop(lock);
+    prepare_session(&mode, &name, &paths, cwd.as_deref(), &command)?;
     client::attach(
         &paths,
         &name,
         config.expect("non-kill commands load config"),
     )
+    .map(|()| ExitCode::SUCCESS)
     .map_err(|error| error.to_string())
+}
+
+fn parse_prepare_args(
+    args: &[OsString],
+) -> Result<(String, String, Option<PathBuf>, Vec<OsString>), String> {
+    let (mode, name, remote, cwd, command) = parse_args(args)?;
+    if remote.is_some() || !matches!(mode.as_str(), "new" | "up" | "attach") {
+        return Err("invalid remote prepare operation".into());
+    }
+    Ok((
+        mode,
+        name.expect("session commands require a name"),
+        cwd,
+        command,
+    ))
+}
+
+fn prepare_session(
+    mode: &str,
+    name: &str,
+    paths: &SessionPaths,
+    cwd: Option<&std::path::Path>,
+    command: &[OsString],
+) -> Result<PathBuf, String> {
+    let _lock = paths.lock(name).map_err(|error| error.to_string())?;
+    let existing = paths.probe(name).map_err(|error| error.to_string())?;
+    if session_creation_needed(mode, name, existing)? {
+        paths
+            .remove_stale(name)
+            .map_err(|error| error.to_string())?;
+        start_server(name, paths, cwd, command)?;
+    }
+    Ok(paths.socket_path(name))
+}
+
+fn session_creation_needed(mode: &str, name: &str, existing: bool) -> Result<bool, String> {
+    match mode {
+        "new" if existing => Err(format!("session already exists: {name}")),
+        "attach" if !existing => Err(format!("session does not exist: {name}")),
+        "new" | "up" if !existing => Ok(true),
+        "new" | "up" | "attach" => Ok(false),
+        _ => Err("invalid remote prepare operation".into()),
+    }
 }
 
 fn parse_args(
@@ -360,9 +411,67 @@ fn start_server(
 
 #[cfg(test)]
 mod tests {
-    use super::{Response, parse_args, run, validate_name};
+    use super::{
+        Response, parse_args, parse_prepare_args, run, session_creation_needed, validate_name,
+    };
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    #[test]
+    fn remote_prepare_accepts_all_modes_and_preserves_cwd_and_command() {
+        for mode in ["new", "up"] {
+            let args = [
+                mode,
+                "work",
+                "--cwd",
+                "/tmp/project",
+                "--",
+                "sh",
+                "-c",
+                "echo hello",
+            ]
+            .map(OsString::from);
+            let (parsed_mode, name, cwd, command) = parse_prepare_args(&args).unwrap();
+            assert_eq!(parsed_mode, mode);
+            assert_eq!(name, "work");
+            assert_eq!(cwd, Some(PathBuf::from("/tmp/project")));
+            assert_eq!(command, ["sh", "-c", "echo hello"].map(OsString::from));
+        }
+
+        let args = ["attach", "work"].map(OsString::from);
+        let (mode, name, cwd, command) = parse_prepare_args(&args).unwrap();
+        assert_eq!(mode, "attach");
+        assert_eq!(name, "work");
+        assert!(cwd.is_none());
+        assert!(command.is_empty());
+    }
+
+    #[test]
+    fn remote_prepare_rejects_remote_destinations_and_non_session_operations() {
+        for args in [
+            vec!["attach", "host:work"],
+            vec!["kill", "work"],
+            vec!["ls"],
+        ] {
+            let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
+            assert!(parse_prepare_args(&args).is_err());
+        }
+    }
+    #[test]
+    fn remote_prepare_preserves_new_up_and_attach_state_semantics() {
+        assert!(session_creation_needed("new", "work", false).unwrap());
+        assert!(session_creation_needed("up", "work", false).unwrap());
+        assert!(!session_creation_needed("up", "work", true).unwrap());
+        assert!(!session_creation_needed("attach", "work", true).unwrap());
+        assert_eq!(
+            session_creation_needed("new", "work", true).unwrap_err(),
+            "session already exists: work"
+        );
+        assert_eq!(
+            session_creation_needed("attach", "work", false).unwrap_err(),
+            "session does not exist: work"
+        );
+    }
 
     #[test]
     fn parses_session_creation_and_preserves_command_arguments() {
@@ -430,10 +539,12 @@ mod tests {
     }
 
     #[test]
-    fn remote_operations_fail_closed_before_local_session_access() {
-        let args = ["attach", "host:work"].map(OsString::from);
-        let error = run(args.into()).unwrap_err();
-        assert!(error.contains("remote sessions are not implemented"));
+    fn remote_session_creation_remains_fail_closed_before_local_session_access() {
+        for mode in ["new", "up", "attach"] {
+            let args = [mode, "host:work"].map(OsString::from);
+            let error = run(args.into()).unwrap_err();
+            assert!(error.contains(&format!("remote {mode} is not implemented")));
+        }
     }
 
     #[test]
