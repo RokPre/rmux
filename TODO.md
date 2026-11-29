@@ -4,13 +4,13 @@
 - [ ] TODO: Add configurable per-window borders and gaps [window_borders](#window_borders)
 - [ ] TODO: Polish the rmux demo as features evolve [demo_polish](#demo_polish)
 - [ ] TODO: Predict Vim interactions on rmux clients [input_prediction](#input_prediction)
-  - [ ] TODO: Define the safe prediction model [prediction_design](#prediction_design)
-    - [ ] TODO: Set prediction constraints [prediction_constraints](#prediction_constraints)
-      - [ ] TODO: Define prediction state and revision rules [prediction_invariants](#prediction_invariants)
-      - [ ] TODO: Define prediction side-effect boundaries [prediction_side_effects](#prediction_side_effects)
-      - [ ] TODO: Choose a shared prediction toggle [prediction_controls](#prediction_controls)
-      - [ ] TODO: Define capability compatibility [prediction_protocol](#prediction_protocol)
-      - [ ] TODO: Investigate a minimal safe history representation [history_representation](#history_representation)
+  - [x] TODO: Define the safe prediction model [prediction_design](#prediction_design)
+    - [x] TODO: Set prediction constraints [prediction_constraints](#prediction_constraints)
+      - [x] TODO: Define prediction state and revision rules [prediction_invariants](#prediction_invariants)
+      - [x] TODO: Define prediction side-effect boundaries [prediction_side_effects](#prediction_side_effects)
+      - [x] TODO: Choose a shared prediction toggle [prediction_controls](#prediction_controls)
+      - [x] TODO: Define capability compatibility [prediction_protocol](#prediction_protocol)
+      - [x] TODO: Investigate a minimal safe history representation [history_representation](#history_representation)
   - [ ] TODO: Build a nonblocking latency relay [latency_infrastructure](#latency_infrastructure)
     - [ ] TODO: Implement isolated relay and traffic control [relay_core](#relay_core)
       - [ ] TODO: Relay Unix sockets through isolated paths [latency_relay](#latency_relay)
@@ -214,35 +214,35 @@ Resolve state invariants, effect ownership, protocol compatibility, controls, an
 - Role: atomic
 - Dependency: remote_sessions
 
-Define coherent screen/history/Vim snapshots, input and output ordering, revision-to-acknowledgement correspondence, recovery, shared focus and replay across clients.
+Maintain a coherent server checkpoint with a monotonic state revision and the originating client input sequence it includes. An input acknowledgement alone does not confirm that matching state has arrived: retire a pending input only when its authoritative effect is included in the installed checkpoint. Keep bounded, ordered pending inputs with buffer and focus context. Apply each new checkpoint atomically, then replay only still-pending safe inputs in their original order. Server-side ordering must include competing clients, terminal output, resize and shared focus changes. On gaps, snapshot recovery, stale context or reconnect, invalidate unsafe predictions until a coherent base is available; never replay input from a previous connection.
 
 ## prediction_side_effects
 
 - Role: atomic
 - Dependency: remote_sessions
 
-Define safe visual prediction, server-only PTY and clipboard effects, duplicate prevention, application-controlled bindings and fallback for uncertain state or ownership.
+Send each original input to the server once. Prediction, reconciliation, history fetch and replay are visual/state computations only: they must not send input again, write to the PTY or update the clipboard. Application-controlled bindings and uncertain modes or targets use server-authoritative behavior. The server computes yank text; only the initiating client writes its clipboard after receiving the authoritative yank. Do not duplicate that write.
 
 ## prediction_controls
 
 - Role: atomic
 - Dependency: remote_sessions
 
-Define one simple enable/disable control usable in local and remote sessions and suitable for controlled comparison.
+Use one client-side prediction toggle for local and remote attachments and for the latency comparison. Prediction remains disabled for ordinary use until cursor prediction and reconciliation have been verified together. Disabling it preserves existing authoritative behavior.
 
 ## prediction_protocol
 
 - Role: atomic
 - Dependency: remote_sessions
 
-Specify negotiation and server-authoritative fallback when either peer lacks required prediction capability.
+Negotiate an explicit prediction protocol capability on attachment. Use revised state only when both peers support its ordering and checkpoint semantics. If either peer lacks support or synchronization becomes invalid, retain server-authoritative behavior; do not interpret an acknowledgement as a complete state checkpoint.
 
 ## history_representation
 
 - Role: atomic
 - Dependency: remote_sessions
 
-The vt100 parser cannot prepend rows. Compare minimal safe alternatives and define preservation of terminal row identity, wrapping, cells, and cursor/screen metadata without lossy reconstruction.
+Keep the current live parser and accumulate history from incremental output. Fetch older rows only when needed, preserving row identity, wrapped boundaries, cells and attributes. vt100 does not expose a way to prepend fetched rows to a live parser; evaluate a small row-backed interface for the existing Vim engine against demonstrably lossless reconstruction before selecting an implementation. Invalidate or rebase cached ranges on eviction, reset, alternate-screen transitions, resize and recovery. Fall back to the server when required history is unavailable. Bound cached rows, outstanding requests and pending input; fetching history must never resubmit the original action.
 
 ## relay_core
 
