@@ -265,6 +265,7 @@ dependencies = [
  "toml",
  "unicode-width",
  "vt100",
+ "vte",
 ]
 
 [[package]]

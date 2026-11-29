@@ -7,11 +7,13 @@ use std::time::{Duration, Instant};
 
 use crate::Request;
 use crate::input::{InputAction, InputDecoder};
-use crate::render::{BUFFER_OUTPUT, BUFFER_SNAPSHOT, Renderer, VIM_STATE};
+use crate::render::{BUFFER_OUTPUT, BUFFER_SNAPSHOT, Renderer, VIM_CURSOR_STATE, VIM_STATE};
 use crate::runtime::{SessionPaths, write_request};
 use crate::server::{
     CLOSE, HISTORY_SNAPSHOT, HISTORY_VIEW, INPUT, INPUT_ACK, INPUT_SYNC, RENAME_BUFFER, RESIZE,
     VIM_FLUSH_SYNC, VIM_KEY, VIM_KEY_SYNC, WINDOW_STATE, YANK, read_frame, write_frame,
+    INITIAL_CHECKPOINT, STATE_CHECKPOINT_END, STATE_CHECKPOINT_START, STATE_EVENT_END, STATE_RESYNC,
+    STATE_REVISION,
 };
 
 const PROMPT_ESCAPE_TIMEOUT: Duration = Duration::from_millis(40);
@@ -69,6 +71,8 @@ struct RenamePrompt {
 struct InputSequence {
     sent: u64,
     acknowledged: u64,
+    acknowledged_revision: Option<u64>,
+    state_revision: StateRevision,
 }
 
 impl InputSequence {
@@ -85,14 +89,155 @@ impl InputSequence {
         Ok(())
     }
 
-    fn acknowledge(&mut self, sequence: u64) {
+    fn acknowledge(&mut self, sequence: u64, revision: Option<u64>) {
         self.acknowledged = self.acknowledged.max(sequence.min(self.sent));
+        if let Some(revision) = revision {
+            self.acknowledged_revision = Some(self.acknowledged_revision.unwrap_or(0).max(revision));
+        }
     }
 
     fn settled(&self) -> bool {
         self.acknowledged == self.sent
+            && (!self.state_revision.enabled
+                || (self.state_revision.initial_ready
+                    && self.state_revision.is_installed(
+                        self.acknowledged_revision.unwrap_or(0),
+                    )))
+    }
+
+}
+#[derive(Default)]
+struct StateRevision {
+    enabled: bool,
+    initial_ready: bool,
+    installed: u64,
+    pending: Option<u64>,
+    gap: bool,
+    checkpoint_active: bool,
+}
+
+
+impl StateRevision {
+    fn checkpoint_start(&mut self) {
+        self.checkpoint_active = true;
+        self.pending = None;
+    }
+    fn receive(&mut self, revision: u64) -> bool {
+        let newly_gapped = self.initial_ready
+            && revision > self.installed.saturating_add(1)
+            && !self.gap;
+        self.gap |= newly_gapped;
+        self.pending = Some(revision);
+        newly_gapped
+    }
+
+    fn event_end(&mut self, revision: u64) -> bool {
+        if self.pending != Some(revision) {
+            let newly_gapped = !self.gap;
+            self.gap = true;
+            return newly_gapped;
+        }
+        self.installed = self.installed.max(revision);
+        self.pending = None;
+        false
+    }
+
+    fn checkpoint_end(&mut self, revision: u64) {
+        if revision >= self.installed {
+            self.installed = revision;
+            self.pending = None;
+            self.gap = false;
+            self.initial_ready = true;
+            self.checkpoint_active = false;
+        }
+    }
+
+    fn is_installed(&self, revision: u64) -> bool {
+        !self.gap
+            && !self.checkpoint_active
+            && self.pending.is_none()
+            && self.installed >= revision
+    }
+    fn suspends_state_frames(&self) -> bool {
+        self.enabled && self.gap && !self.checkpoint_active
     }
 }
+impl StateRevision {
+    fn matches_event(&self, revision: u64) -> bool {
+        !self.gap && self.pending == Some(revision)
+    }
+    fn matches_checkpoint(&self, revision: u64) -> bool {
+        (self.checkpoint_active || !self.initial_ready) && revision >= self.installed
+    }
+    fn reject_uncommitted_event(&mut self) {
+        self.gap = true;
+        self.pending = None;
+    }
+}
+const MAX_PENDING_STATE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_PENDING_STATE_FRAMES: usize = 8192;
+
+fn queue_state_frame(
+    frames: &mut Vec<(u8, Vec<u8>)>,
+    total_bytes: &mut usize,
+    kind: u8,
+    payload: Vec<u8>,
+) -> bool {
+    let Some(total) = total_bytes.checked_add(payload.len()) else {
+        return false;
+    };
+    if total > MAX_PENDING_STATE_BYTES || frames.len() >= MAX_PENDING_STATE_FRAMES {
+        return false;
+    }
+    *total_bytes = total;
+    frames.push((kind, payload));
+    true
+}
+
+fn commit_state_frames(
+    renderer: &mut Renderer,
+    frames: &mut Vec<(u8, Vec<u8>)>,
+    total_bytes: &mut usize,
+) -> io::Result<bool> {
+    if frames.is_empty() {
+        *total_bytes = 0;
+        return Ok(false);
+    }
+    renderer.validate_row_parts(frames)?;
+    for (kind, payload) in frames.drain(..) {
+        if kind == WINDOW_STATE {
+            let snapshot = serde_json::from_slice(&payload)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            renderer.set_layout(snapshot);
+        } else {
+            renderer.apply_frame(kind, &payload)?;
+        }
+    }
+    *total_bytes = 0;
+    Ok(true)
+}
+
+fn stage_state_frame(
+    renderer: &mut Renderer,
+    frames: &mut Vec<(u8, Vec<u8>)>,
+    total_bytes: &mut usize,
+    transactional: bool,
+    kind: u8,
+    payload: Vec<u8>,
+) -> io::Result<bool> {
+    if transactional {
+        Ok(queue_state_frame(frames, total_bytes, kind, payload))
+    } else if kind == WINDOW_STATE {
+        let snapshot = serde_json::from_slice(&payload)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        renderer.set_layout(snapshot);
+        Ok(true)
+    } else {
+        renderer.apply_frame(kind, &payload)?;
+        Ok(true)
+}
+}
+
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PromptResult {
@@ -301,6 +446,8 @@ pub(crate) fn attach_socket_cancellable(
             rows: rows.max(1),
             cols: cols.max(1),
             resize_step: config.resize.step_percent,
+            initial_attach_version: Some(2),
+            state_revision_version: Some(2),
         },
     )?;
     let mut reader = std::io::BufReader::new(writer.try_clone()?);
@@ -315,6 +462,9 @@ pub(crate) fn attach_socket_cancellable(
     ensure_vim_protocol(response.supports_vim_protocol)?;
     ensure_input_ack_support(response.supports_input_ack)?;
     ensure_resize_support(config.resize.step_percent, response.supports_resize_step)?;
+    let initial_attach_supported = matches!(response.initial_attach_version, Some(1 | 2));
+    let initial_attach_negotiated = response.initial_attach_version == Some(2);
+    let state_revision_negotiated = response.state_revision_version == Some(2);
 
     let _raw_mode = RawMode::enable()?;
     let _terminal_screen = TerminalScreen::enter()?;
@@ -334,10 +484,16 @@ pub(crate) fn attach_socket_cancellable(
     let mut last_resize_check = Instant::now();
     let mut input_buffer = [0u8; 16 * 1024];
     let mut renderer = Renderer::with_config(config.clone());
+    let mut pending_state_frames = Vec::new();
+    let mut pending_state_bytes = 0;
     let mut input_decoder = InputDecoder::configured(&config);
     let mut rename_prompt = None;
     let mut vim_escape_started = None;
     let mut input_sequence = InputSequence::default();
+    input_sequence.state_revision.enabled = state_revision_negotiated;
+    let mut row_render_pending = initial_attach_supported;
+    let mut state_checkpoint_pending = initial_attach_supported;
+    let mut checkpoint_failures = 0;
 
     loop {
         if cancellation.is_interrupted() {
@@ -442,40 +598,188 @@ pub(crate) fn attach_socket_cancellable(
                 .then(Instant::now);
         }
         if descriptors[1].revents & libc::POLLIN != 0 || !reader.buffer().is_empty() {
+            let suspend_state_frames = input_sequence.state_revision.suspends_state_frames();
             match read_frame(&mut reader)? {
-                Some((BUFFER_SNAPSHOT, bytes)) => {
-                    renderer.apply_frame(BUFFER_SNAPSHOT, &bytes)?;
-                    renderer.draw(&mut output, last_size.0, last_size.1)?;
+                Some((
+                    BUFFER_SNAPSHOT
+                    | BUFFER_OUTPUT
+                    | HISTORY_SNAPSHOT
+                    | VIM_STATE
+                    | VIM_CURSOR_STATE
+                    | INITIAL_CHECKPOINT
+                    | crate::server::ROW_CHECKPOINT
+                    | crate::server::ROW_UPDATE
+                    | WINDOW_STATE,
+                    _,
+                )) if suspend_state_frames => {}
+                Some((STATE_CHECKPOINT_START, bytes))
+                    if state_revision_negotiated && bytes.is_empty() =>
+                {
+                    pending_state_frames.clear();
+                    pending_state_bytes = 0;
+                    renderer.clear_pending_row_frames();
+                    state_checkpoint_pending = true;
+                    row_render_pending |= initial_attach_supported;
+                    input_sequence.state_revision.checkpoint_start();
                 }
-                Some((BUFFER_OUTPUT, bytes)) => {
-                    renderer.apply_frame(BUFFER_OUTPUT, &bytes)?;
-                    renderer.draw(&mut output, last_size.0, last_size.1)?;
-                }
-                Some((HISTORY_SNAPSHOT, bytes)) => {
-                    renderer.apply_frame(HISTORY_SNAPSHOT, &bytes)?;
-                    renderer.draw(&mut output, last_size.0, last_size.1)?;
+                Some((
+                    kind @ (BUFFER_SNAPSHOT
+                    | BUFFER_OUTPUT
+                    | HISTORY_SNAPSHOT
+                    | VIM_STATE
+                    | VIM_CURSOR_STATE
+                    | INITIAL_CHECKPOINT
+                    | crate::server::ROW_CHECKPOINT
+                    | crate::server::ROW_UPDATE
+                    | WINDOW_STATE),
+                    bytes,
+                )) if (!matches!(
+                    kind,
+                    crate::server::ROW_CHECKPOINT | crate::server::ROW_UPDATE
+                ) || initial_attach_negotiated) =>
+                {
+                    if !stage_state_frame(
+                        &mut renderer,
+                        &mut pending_state_frames,
+                        &mut pending_state_bytes,
+                        state_revision_negotiated,
+                        kind,
+                        bytes,
+                    )? {
+                        let checkpoint_overflow = state_checkpoint_pending;
+                        pending_state_frames.clear();
+                        pending_state_bytes = 0;
+                        renderer.clear_pending_row_frames();
+                        if checkpoint_overflow {
+                            return Err(io::Error::other(
+                                "authoritative checkpoint exceeds 128 MiB client staging limit",
+                            ));
+                        }
+                        input_sequence.state_revision.reject_uncommitted_event();
+                        state_checkpoint_pending = false;
+                        write_frame(&mut writer, STATE_RESYNC, &[])?;
+                    } else if state_revision_negotiated {
+                        row_render_pending = true;
+                    } else {
+                        renderer.draw(&mut output, last_size.0, last_size.1)?;
+                    }
                 }
                 Some((YANK, bytes)) => report_yank(&bytes, &mut output, last_size),
-                Some((INPUT_ACK, bytes)) if bytes.len() == 8 => {
+                Some((INPUT_ACK, bytes)) if state_revision_negotiated && bytes.len() == 16 => {
                     let sequence = u64::from_be_bytes(bytes[..8].try_into().unwrap());
-                    input_sequence.acknowledge(sequence);
+                    let revision = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
+                    input_sequence.acknowledge(sequence, Some(revision));
                 }
-                Some((VIM_STATE, bytes)) => {
-                    renderer.apply_frame(VIM_STATE, &bytes)?;
-                    renderer.draw(&mut output, last_size.0, last_size.1)?;
+                Some((INPUT_ACK, bytes)) if !state_revision_negotiated && bytes.len() == 8 => {
+                    let sequence = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+                    input_sequence.acknowledge(sequence, None);
                 }
-                Some((WINDOW_STATE, bytes)) => {
-                    let snapshot = serde_json::from_slice(&bytes)
-                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                    renderer.set_layout(snapshot);
-                    if rename_prompt
-                        .as_ref()
-                        .is_some_and(|prompt: &RenamePrompt| !renderer.has_buffer(prompt.buffer))
+                Some((STATE_REVISION, bytes)) if state_revision_negotiated && bytes.len() == 8 => {
+                    if input_sequence
+                        .state_revision
+                        .receive(u64::from_be_bytes(bytes[..8].try_into().unwrap()))
                     {
-                        rename_prompt = None;
-                        renderer.set_prompt(None);
+                        pending_state_frames.clear();
+                        pending_state_bytes = 0;
+                        state_checkpoint_pending = false;
+                        input_sequence.state_revision.reject_uncommitted_event();
+                        renderer.clear_pending_row_frames();
+                        write_frame(&mut writer, STATE_RESYNC, &[])?;
                     }
-                    renderer.draw(&mut output, last_size.0, last_size.1)?;
+                }
+                Some((STATE_EVENT_END, bytes))
+                    if state_revision_negotiated && bytes.len() == 8 =>
+                {
+                    let revision = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+                    if renderer.validate_row_parts(&pending_state_frames).is_err() {
+                        if state_checkpoint_pending {
+                            checkpoint_failures += 1;
+                            if checkpoint_failures >= 2 {
+                                return Err(io::Error::other(
+                                    "repeated incomplete authoritative checkpoint",
+                                ));
+                            }
+                        }
+                        pending_state_frames.clear();
+                        pending_state_bytes = 0;
+                        input_sequence.state_revision.reject_uncommitted_event();
+                        state_checkpoint_pending = false;
+                        write_frame(&mut writer, STATE_RESYNC, &[])?;
+                    } else if state_checkpoint_pending {
+                        // Keep the whole checkpoint staged until its end fence.
+                    } else if !input_sequence.state_revision.matches_event(revision) {
+                        pending_state_frames.clear();
+                        pending_state_bytes = 0;
+                        input_sequence.state_revision.reject_uncommitted_event();
+                        write_frame(&mut writer, STATE_RESYNC, &[])?;
+                    } else {
+                        let changed = commit_state_frames(
+                            &mut renderer,
+                            &mut pending_state_frames,
+                            &mut pending_state_bytes,
+                        )?;
+                        if input_sequence.state_revision.event_end(revision) {
+                            input_sequence.state_revision.reject_uncommitted_event();
+                            write_frame(&mut writer, STATE_RESYNC, &[])?;
+                        } else if changed || row_render_pending {
+                            if rename_prompt
+                                .as_ref()
+                                .is_some_and(|prompt: &RenamePrompt| !renderer.has_buffer(prompt.buffer))
+                            {
+                                rename_prompt = None;
+                                renderer.set_prompt(None);
+                            }
+                            renderer.draw(&mut output, last_size.0, last_size.1)?;
+                            row_render_pending = false;
+                        }
+                    }
+                }
+                Some((STATE_CHECKPOINT_END, bytes))
+                    if state_revision_negotiated && bytes.len() == 8 =>
+                {
+                    let revision = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+                    if !state_checkpoint_pending {
+                        // Ignore the end marker for a checkpoint already rejected at its event fence.
+                    } else if !input_sequence.state_revision.matches_checkpoint(revision)
+                        || renderer.validate_row_parts(&pending_state_frames).is_err()
+                    {
+                        checkpoint_failures += 1;
+                        if checkpoint_failures >= 2 {
+                            return Err(io::Error::other(
+                                "repeated invalid authoritative checkpoint",
+                            ));
+                        }
+                        pending_state_frames.clear();
+                        pending_state_bytes = 0;
+                        input_sequence.state_revision.reject_uncommitted_event();
+                        state_checkpoint_pending = false;
+                        write_frame(&mut writer, STATE_RESYNC, &[])?;
+                    } else {
+                        commit_state_frames(
+                            &mut renderer,
+                            &mut pending_state_frames,
+                            &mut pending_state_bytes,
+                        )?;
+                        input_sequence.state_revision.checkpoint_end(revision);
+                        checkpoint_failures = 0;
+                        state_checkpoint_pending = false;
+                        if row_render_pending {
+                            renderer.draw(&mut output, last_size.0, last_size.1)?;
+                            row_render_pending = false;
+                        }
+                        if rename_prompt
+                            .as_ref()
+                            .is_some_and(|prompt: &RenamePrompt| !renderer.has_buffer(prompt.buffer))
+                        {
+                            rename_prompt = None;
+                            renderer.set_prompt(None);
+                        }
+                    }
+                }
+                Some((crate::server::ROW_ATTACH_ERROR, bytes)) => {
+                    return Err(io::Error::other(
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                    ));
                 }
                 Some((CLOSE, _)) => {
                     crate::debug_log(format_args!("client received close session={name}"));
@@ -574,14 +878,190 @@ mod input_ack_tests {
         let mut input = InputSequence {
             sent: 2,
             acknowledged: 0,
+            acknowledged_revision: None,
+            state_revision: StateRevision::default(),
         };
         assert!(!input.settled());
-        input.acknowledge(1);
+        input.acknowledge(1, None);
         assert!(!input.settled());
-        input.acknowledge(2);
+        input.acknowledge(2, None);
         assert!(input.settled());
-        input.acknowledge(9);
+        input.acknowledge(9, None);
         assert!(input.settled());
+    }
+
+    #[test]
+    fn input_ack_requires_its_revision_and_gap_recovery_boundary() {
+        let mut input = InputSequence {
+            sent: 1,
+            acknowledged: 0,
+            acknowledged_revision: None,
+            state_revision: StateRevision {
+                enabled: true,
+                ..StateRevision::default()
+            },
+        };
+        input.acknowledge(1, Some(4));
+        input.state_revision.receive(2);
+        assert!(!input.settled());
+        input.state_revision.event_end(2);
+        assert!(!input.settled());
+        input.state_revision.checkpoint_end(2);
+        input.state_revision.receive(4);
+        input.state_revision.checkpoint_end(4);
+        assert!(input.settled());
+    }
+
+    #[test]
+    fn multi_frame_transaction_installs_only_its_end_boundary() {
+        let mut revision = StateRevision {
+            enabled: true,
+            initial_ready: true,
+            installed: 5,
+            ..StateRevision::default()
+        };
+        assert!(!revision.receive(6));
+        assert!(!revision.receive(6));
+        assert_eq!(revision.installed, 5);
+        assert!(!revision.event_end(6));
+        assert_eq!(revision.installed, 6);
+        assert!(revision.receive(8));
+        assert!(revision.gap);
+    }
+
+    #[test]
+    fn unsettled_state_without_ack_stays_blocked_until_recovery_checkpoint() {
+        let mut input = InputSequence {
+            state_revision: StateRevision {
+                enabled: true,
+                initial_ready: true,
+                installed: 5,
+                ..StateRevision::default()
+            },
+            ..InputSequence::default()
+        };
+        assert!(input.settled());
+        assert!(input.state_revision.receive(7));
+        assert!(!input.settled());
+        assert!(input.state_revision.suspends_state_frames());
+        input.state_revision.checkpoint_start();
+        assert!(!input.state_revision.suspends_state_frames());
+        assert!(!input.settled());
+        input.state_revision.checkpoint_end(7);
+        assert!(input.settled());
+    }
+
+    #[test]
+    fn checkpoint_start_invalidates_an_installed_readiness_base() {
+        let mut input = InputSequence {
+            state_revision: StateRevision {
+                enabled: true,
+                initial_ready: true,
+                installed: 9,
+                ..StateRevision::default()
+            },
+            ..InputSequence::default()
+        };
+        assert!(input.settled());
+        input.state_revision.checkpoint_start();
+        assert!(!input.settled());
+        input.state_revision.checkpoint_end(9);
+        assert!(input.settled());
+    }
+
+    #[test]
+    fn queued_state_keeps_input_context_and_installed_revision_committed() {
+        let mut renderer = Renderer::default();
+        renderer.set_layout(crate::layout::LayoutSnapshot {
+            tree: crate::layout::WindowNode::Window { id: 1, buffer: 1 },
+            focused_window: 1,
+            active_buffer: Some(1),
+            buffers: vec![1],
+            buffer_names: std::collections::HashMap::new(),
+        });
+        let view = serde_json::json!({
+            "buffer": 1,
+            "mode": "normal",
+            "cursor_row": 0,
+            "cursor_col": 0,
+            "selection": null,
+            "matches": [],
+            "active_match": null,
+            "prompt": null,
+            "app_control": false,
+            "history_len": 0,
+            "scrollback": 0
+        });
+        let mut frames = Vec::new();
+        let mut total_bytes = 0;
+        assert!(
+            stage_state_frame(
+                &mut renderer,
+                &mut frames,
+                &mut total_bytes,
+                true,
+                VIM_STATE,
+                serde_json::to_vec(&view).unwrap(),
+            )
+            .unwrap()
+        );
+        assert_eq!(renderer.input_context(), crate::input::InputContext::AppDisabled);
+
+        let mut revision = StateRevision {
+            enabled: true,
+            initial_ready: true,
+            installed: 5,
+            ..StateRevision::default()
+        };
+        assert!(!revision.receive(6));
+        assert_eq!(revision.installed, 5);
+        assert!(revision.matches_event(6));
+        commit_state_frames(&mut renderer, &mut frames, &mut total_bytes).unwrap();
+        assert_eq!(renderer.input_context(), crate::input::InputContext::Normal);
+        assert!(!revision.event_end(6));
+        assert_eq!(revision.installed, 6);
+
+        assert!(!revision.receive(7));
+        revision.reject_uncommitted_event();
+        assert_eq!(revision.installed, 6);
+        assert!(!revision.is_installed(7));
+    }
+
+    #[test]
+    fn state_event_queue_rejects_frames_over_its_bound() {
+        let mut frames = Vec::new();
+        let mut total_bytes = MAX_PENDING_STATE_BYTES;
+        assert!(!queue_state_frame(
+            &mut frames,
+            &mut total_bytes,
+            VIM_STATE,
+            vec![0],
+        ));
+        assert!(frames.is_empty());
+        assert_eq!(total_bytes, MAX_PENDING_STATE_BYTES);
+    }
+
+    #[test]
+    fn state_event_queue_bounds_zero_length_frames() {
+        let mut frames = Vec::new();
+        let mut total_bytes = 0;
+        for _ in 0..MAX_PENDING_STATE_FRAMES {
+            assert!(queue_state_frame(
+                &mut frames,
+                &mut total_bytes,
+                VIM_STATE,
+                Vec::new(),
+            ));
+        }
+        assert_eq!(frames.len(), MAX_PENDING_STATE_FRAMES);
+        assert!(!queue_state_frame(
+            &mut frames,
+            &mut total_bytes,
+            VIM_STATE,
+            Vec::new(),
+        ));
+        assert_eq!(frames.len(), MAX_PENDING_STATE_FRAMES);
+        assert_eq!(total_bytes, 0);
     }
 }
 
@@ -923,7 +1403,7 @@ mod tests {
         renderer
             .apply_frame(VIM_STATE, &serde_json::to_vec(&intermediate_state).unwrap())
             .unwrap();
-        input_sequence.acknowledge(1);
+        input_sequence.acknowledge(1, None);
         assert!(!input_sequence.settled());
 
         send_input(

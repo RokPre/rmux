@@ -12,6 +12,85 @@ import unittest
 from pathlib import Path
 
 RMUX = Path(__file__).with_name('rmux')
+ROW_CHECKPOINT = 31
+ROW_UPDATE = 32
+STATE_CHECKPOINT_START = 30
+ROW_ATTACH_ERROR = 33
+STATE_REVISION = 25
+STATE_CHECKPOINT_END = 26
+STATE_EVENT_END = 28
+STATE_RESYNC = 29
+def decode_row_frame(data):
+    pos = 0
+
+    def take(size):
+        nonlocal pos
+        value = data[pos:pos + size]
+        if len(value) != size:
+            raise AssertionError('truncated row frame')
+        pos += size
+        return value
+
+    def uint(size):
+        return int.from_bytes(take(size), 'big')
+
+    if take(3) != b'RW\x02':
+        raise AssertionError('invalid row frame header')
+    frame = {
+        'buffer': uint(8), 'epoch': uint(8), 'origin': uint(8),
+        'rows': uint(2), 'cols': uint(2),
+        'cursor_row': uint(2), 'cursor_col': uint(2),
+    }
+    flags = uint(1)
+    frame.update(alternate=bool(flags & 1), cursor_visible=bool(flags & 2),
+                 bracketed_paste=bool(flags & 4), checkpoint=bool(flags & 8))
+    row_count = uint(4)
+    frame['cells'] = [None] * frame['rows']
+    for _ in range(row_count):
+        row_id, index, start, wrapped = uint(8), uint(2), uint(2), bool(uint(1))
+        cell_count, run_count = uint(2), uint(2)
+        if index >= frame['rows'] or row_id != frame['origin'] + index:
+            raise AssertionError('invalid row identity or index')
+        cells = []
+        for _ in range(run_count):
+            repeat, cell_flags = uint(2), uint(1)
+
+            def color():
+                kind = uint(1)
+                if kind == 0:
+                    return ('default',)
+                if kind == 1:
+                    return ('indexed', uint(1))
+                if kind == 2:
+                    return ('rgb', uint(1), uint(1), uint(1))
+                raise AssertionError('invalid row color')
+
+            fg, bg = color(), color()
+            content = take(uint(4)).decode('utf-8')
+            cell = (content, cell_flags, fg, bg)
+            cells.extend([cell] * repeat)
+        if len(cells) != cell_count:
+            raise AssertionError('invalid row cell count')
+        previous = frame['cells'][index]
+        if previous is None:
+            frame['cells'][index] = (row_id, wrapped, start, cells)
+        else:
+            old_id, old_wrapped, old_start, old_cells = previous
+            if old_id != row_id:
+                raise AssertionError('duplicate row records have different identities')
+            base = min(old_start, start)
+            end = max(old_start + len(old_cells), start + len(cells))
+            merged = [None] * (end - base)
+            merged[old_start - base:old_start - base + len(old_cells)] = old_cells
+            merged[start - base:start - base + len(cells)] = cells
+            frame['cells'][index] = (row_id, wrapped or old_wrapped, base, merged)
+    if pos != len(data):
+        raise AssertionError('trailing row frame data')
+    return frame
+
+
+
+
 INPUT = 1
 CLOSE = 2
 WINDOW_STATE = 3
@@ -45,6 +124,9 @@ class Sessions(unittest.TestCase):
                         XDG_CONFIG_HOME=str(self.config_dir), HOME=self.tmp.name,
                         TERM='xterm')
         self.clients = []
+        self.vim_states = []
+        self.state_revisions = []
+        self.state_event_revisions = []
 
     def tearDown(self):
         for name in self.run_rmux('ls').stdout.splitlines():
@@ -168,17 +250,33 @@ class Sessions(unittest.TestCase):
             while self.read_layout(healthy)['buffer_names']['1'] != 'responsive':
                 pass
 
-            while True:
+            saw_resized_snapshot = False
+            recovered = False
+            incremental = bytearray()
+            while not recovered:
                 kind, payload = self.read_frame(slow)
                 self.assertNotEqual(kind, CLOSE)
                 self.assertIn(
                     kind,
                     (WINDOW_STATE, BUFFER_SNAPSHOT, BUFFER_OUTPUT, HISTORY_SNAPSHOT, VIM_STATE),
                 )
-                if kind == BUFFER_SNAPSHOT and b'RECOVEREDMARK' in payload[12:]:
-                    self.assertEqual(int.from_bytes(payload[8:10], 'big'), 19)
-                    self.assertEqual(int.from_bytes(payload[10:12], 'big'), 70)
-                    break
+                if kind == BUFFER_SNAPSHOT and len(payload) >= 12:
+                    if int.from_bytes(payload[:8], 'big') == 1:
+                        rows = int.from_bytes(payload[8:10], 'big')
+                        cols = int.from_bytes(payload[10:12], 'big')
+                        if (rows, cols) == (19, 70):
+                            saw_resized_snapshot = True
+                            incremental.clear()
+                            incremental.extend(payload[12:])
+                            recovered = b'RECOVEREDMARK' in incremental
+                elif (
+                    kind == BUFFER_OUTPUT
+                    and saw_resized_snapshot
+                    and len(payload) >= 8
+                    and int.from_bytes(payload[:8], 'big') == 1
+                ):
+                    incremental.extend(payload[8:])
+                    recovered = b'RECOVEREDMARK' in incremental
             self.send_frame(healthy, RENAME_BUFFER, (1).to_bytes(8, 'big') + b'after-recovery')
             while True:
                 kind, payload = self.read_frame(slow)
@@ -241,13 +339,302 @@ class Sessions(unittest.TestCase):
         self.assertTrue(received.exists(), 'application did not receive the entire paste')
         self.assertEqual(received.read_bytes(), payload)
 
-    def attach_control(self, name, rows=24, cols=80, resize_step=5):
+    def test_negotiated_row_v2_attach_updates_resync_resize_and_alternate_screen(self):
+        command = (
+            'import os,tty\n'
+            'tty.setraw(0)\n'
+            'while True:\n'
+            ' c=os.read(0,1)\n'
+            ' if not c: break\n'
+            ' if c==b"1": os.write(1,b"\\x1b[1;31mHELLO\\x1b[0m")\n'
+            ' elif c==b"2": os.write(1,b"\\x1b[2;32")\n'
+            ' elif c==b"3": os.write(1,b"mSPLIT\\x1b[0m")\n'
+            ' elif c==b"4": os.write(1,b"\\x1b[?1049h\\x1b[1;34mALT\\x1b[?2004h\\x1b[?25l")\n'
+            ' elif c==b"5": os.write(1,b"\\x1b[?1049l")\n'
+            ' elif c==b"6": os.write(1,b"".join((f"SCROLL-{i:02d}\\r\\n".encode() for i in range(30)))+b"\\x1b[33mHISTORY-END\\x1b[0m")\n'
+            ' elif c==b"7": os.write(1,b"\\x1b[1;1HROW-A\\x1b[2;1HROW-B\\x1b[3;1HROW-C\\x1b[4;1HROW-D")\n'
+            ' elif c==b"8": os.write(1,b"\\x1b[16;1HTAIL\\r\\n")\n'
+            ' elif c==b"9": os.write(1,b"\\x1b[")\n'
+            ' elif c==b"a": os.write(1,b"2;")\n'
+            ' elif c==b"b": os.write(1,b"3")\n'
+            ' elif c==b"c": os.write(1,b"r")\n'
+            ' elif c==b"d": os.write(1,b"\\x1b[3;1H\\r\\n")\n'
+            ' elif c==b"e": os.write(1,b"\\x1b[r")\n'
+            ' elif c==b"f": os.write(1,b"\\x1b[2;3")\n'
+            ' elif c==b"g": os.write(1,b"\\x18")\n'
+            ' elif c==b"h": os.write(1,b"\\x1b[16;1H\\r\\n")\n'
+            ' elif c==b"i": os.write(1,b"\\x1b[16;1H"+b"OVERFLOW\\r\\n"*2105+b"\\x1b[32mOVERFLOW-END\\x1b[0m")\n'
+            ' elif c==b"j": os.write(1,b"\\x1b[16;50HXY")\n'
+            ' elif c==b"k": os.write(1,b"RESUMED")\n'
+        )
+        self.start('new', 'row-v2', '--', 'python3', '-c', command)
+        self.wait_for(lambda: self.run_rmux('ls').stdout == 'row-v2\n')
+        control = self.attach_control('row-v2', rows=12, cols=40, row_v2=True)
+        try:
+            state = self.read_row_checkpoint(control)
+            self.assertEqual(state['buffer'], 1)
+            self.assertGreater(state['rows'], 0)
+            self.assertGreater(state['cols'], 0)
+
+            def send_action(key):
+                self.send_frame(control, INPUT, key)
+
+            def apply_update(frame):
+                self.assertEqual(frame['buffer'], state['buffer'])
+                self.assertEqual(frame['epoch'], state['epoch'])
+                self.assertGreaterEqual(frame['origin'], state['origin'])
+                if frame['origin'] > state['origin']:
+                    old_rows = {row[0]: row for row in state['cells']}
+                    shifted = []
+                    blank = ('', 0, ('default',), ('default',))
+                    for index in range(frame['rows']):
+                        row_id = frame['origin'] + index
+                        old = old_rows.get(row_id)
+                        if old is None:
+                            shifted.append((row_id, False, 0,
+                                            [blank] * frame['cols']))
+                        else:
+                            shifted.append((row_id, old[1], 0, old[3][:]))
+                    state['cells'] = shifted
+                    state['origin'] = frame['origin']
+                for index, row in enumerate(frame['cells']):
+                    if row is None:
+                        continue
+                    row_id, wrapped, start, cells = row
+                    old = state['cells'][index]
+                    self.assertEqual(row_id, old[0])
+                    updated = old[3][:]
+                    for offset, cell in enumerate(cells):
+                        if cell is not None:
+                            updated[start + offset] = cell
+                    state['cells'][index] = (row_id, wrapped, 0, updated)
+                for key in ('cursor_row', 'cursor_col', 'cursor_visible',
+                            'bracketed_paste', 'alternate'):
+                    state[key] = frame[key]
+
+            def wait_for_cell(text, style_flag=None, foreground=None, frame_kinds=None):
+                nonlocal state
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    kind, frame = self.read_row_frame(control)
+                    if frame_kinds is not None:
+                        frame_kinds.append(kind)
+                    if kind == ROW_CHECKPOINT:
+                        state = frame
+                    else:
+                        apply_update(frame)
+                    for row in state['cells']:
+                        for cell in row[3]:
+                            if cell[0] != text:
+                                continue
+                            if foreground is not None and cell[2] != foreground:
+                                continue
+                            if style_flag is not None:
+                                if style_flag:
+                                    self.assertTrue(cell[1] & style_flag)
+                                else:
+                                    self.assertEqual(cell[1] & 0x7f, 0)
+                            return
+                self.fail(f'cell {text!r} did not arrive')
+            def wait_for_alternate(value):
+                nonlocal state
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    kind, frame = self.read_row_frame(control)
+                    if kind == ROW_CHECKPOINT:
+                        self.assertTrue(frame['checkpoint'])
+                        self.assertGreater(frame['epoch'], state['epoch'])
+                        state = frame
+                    else:
+                        apply_update(frame)
+                    if state['alternate'] == value:
+                        return
+                self.fail(f'alternate-screen state did not become {value}')
+
+            send_action(b'1')
+            wait_for_cell('H', style_flag=4, foreground=('indexed', 1))
+            send_action(b'2')
+            _, prefix = self.read_row_frame(control)
+            self.assertEqual(prefix['checkpoint'], False)
+            apply_update(prefix)
+            send_action(b'3')
+            wait_for_cell('S', style_flag=8, foreground=('indexed', 2))
+
+            previous_epoch = state['epoch']
+            send_action(b'4')
+            wait_for_alternate(True)
+            self.assertGreater(state['epoch'], previous_epoch)
+            self.assertTrue(state['alternate'])
+            self.assertTrue(state['bracketed_paste'])
+            self.assertFalse(state['cursor_visible'])
+            self.assertTrue(any(cell[0] == 'A' and cell[2] == ('indexed', 4)
+                                for row in state['cells'] for cell in row[3]))
+
+            previous_epoch = state['epoch']
+            send_action(b'5')
+            wait_for_alternate(False)
+            self.assertGreater(state['epoch'], previous_epoch)
+            self.assertFalse(state['alternate'])
+            self.assertTrue(any(cell[0] == 'H' for row in state['cells'] for cell in row[3]))
+
+            self.send_frame(control, STATE_RESYNC)
+            recovered = self.read_row_checkpoint(control)
+            self.assertEqual(recovered['epoch'], state['epoch'])
+            self.assertEqual(recovered['cells'], state['cells'])
+            self.assertEqual((recovered['cursor_row'], recovered['cursor_col']),
+                             (state['cursor_row'], state['cursor_col']))
+            state = recovered
+            checkpoint_revision = self.read_state_checkpoint_end(control)
+            self.assertGreaterEqual(checkpoint_revision, self.state_revisions[-1])
+            send_action(b'k')
+            kind, resumed = self.read_row_frame(control)
+            if kind == ROW_CHECKPOINT:
+                self.assertTrue(resumed['checkpoint'])
+                self.assertEqual(len(resumed['cells']), resumed['rows'])
+                self.assertTrue(all(row is not None for row in resumed['cells']))
+                state = resumed
+            else:
+                self.assertEqual(kind, ROW_UPDATE)
+                self.assertFalse(resumed['checkpoint'])
+                apply_update(resumed)
+            self.assertTrue(any(
+                'RESUMED' in ''.join(cell[0] for cell in row[3])
+                for row in state['cells']
+            ))
+
+            previous_epoch = state['epoch']
+            self.send_frame(control, CLIENT_RESIZE, (16).to_bytes(2, 'big') + (50).to_bytes(2, 'big'))
+            resized = self.read_row_checkpoint(control)
+            self.assertGreater(resized['epoch'], previous_epoch)
+            self.assertNotEqual((resized['rows'], resized['cols']),
+                                (state['rows'], state['cols']))
+            state = resized
+
+            send_action(b'7')
+            wait_for_cell('D')
+            before_scroll = state
+            before_ids = [row[0] for row in before_scroll['cells']]
+            send_action(b'8')
+            kind, scrolled = self.read_row_frame(control)
+            self.assertEqual(kind, ROW_UPDATE)
+            self.assertFalse(scrolled['checkpoint'])
+            self.assertEqual(scrolled['epoch'], before_scroll['epoch'])
+            self.assertEqual(scrolled['origin'], before_scroll['origin'] + 1)
+            self.assertLess(sum(row is not None for row in scrolled['cells']),
+                            scrolled['rows'])
+            apply_update(scrolled)
+            after_ids = [row[0] for row in state['cells']]
+            self.assertEqual(after_ids[:-1], before_ids[1:])
+            self.assertEqual(after_ids[-1], before_ids[-1] + 1)
+            self.assertTrue('ROW-B' in ''.join(cell[0] for cell in state['cells'][0][3]))
+            self.assertTrue('TAIL' in ''.join(cell[0] for cell in state['cells'][-2][3]))
+
+            for _ in range(2):
+                before_wrap = state
+                wrap_ids = [row[0] for row in before_wrap['cells']]
+                send_action(b'j')
+                kind, wrapped = self.read_row_frame(control)
+                self.assertEqual(kind, ROW_UPDATE)
+                self.assertFalse(wrapped['checkpoint'])
+                self.assertEqual(wrapped['epoch'], before_wrap['epoch'])
+                self.assertEqual(wrapped['origin'], before_wrap['origin'] + 1)
+                self.assertLess(sum(row is not None for row in wrapped['cells']),
+                                wrapped['rows'])
+                apply_update(wrapped)
+                wrapped_ids = [row[0] for row in state['cells']]
+                self.assertEqual(wrapped_ids[:-1], wrap_ids[1:])
+                self.assertEqual(wrapped_ids[-1], wrap_ids[-1] + 1)
+                self.assertEqual(state['cells'][-1][3][0][0], 'Y')
+            for key in (b'9', b'a', b'b'):
+                send_action(key)
+                kind, fragment = self.read_row_frame(control)
+                self.assertEqual(kind, ROW_UPDATE)
+                apply_update(fragment)
+            partial_epoch = state['epoch']
+            send_action(b'c')
+            kind, partial_region = self.read_row_frame(control)
+            self.assertEqual(kind, ROW_CHECKPOINT)
+            self.assertGreater(partial_region['epoch'], partial_epoch)
+            self.assertEqual(partial_region['origin'], 0)
+            self.assertEqual(len(partial_region['cells']), partial_region['rows'])
+            state = partial_region
+
+            partial_epoch = state['epoch']
+            send_action(b'd')
+            kind, partial_scroll = self.read_row_frame(control)
+            self.assertEqual(kind, ROW_CHECKPOINT)
+            self.assertGreater(partial_scroll['epoch'], partial_epoch)
+            self.assertEqual(partial_scroll['origin'], 0)
+            state = partial_scroll
+
+            send_action(b'e')
+            kind, full_region = self.read_row_frame(control)
+            self.assertEqual(kind, ROW_CHECKPOINT)
+            self.assertGreater(full_region['epoch'], state['epoch'])
+            self.assertEqual(full_region['origin'], 0)
+            state = full_region
+
+            send_action(b'f')
+            kind, incomplete_csi = self.read_row_frame(control)
+            self.assertEqual(kind, ROW_UPDATE)
+            apply_update(incomplete_csi)
+            canceled_epoch = state['epoch']
+            send_action(b'g')
+            kind, canceled = self.read_row_frame(control)
+            self.assertEqual(kind, ROW_CHECKPOINT)
+            self.assertGreater(canceled['epoch'], canceled_epoch)
+            self.assertEqual(canceled['origin'], 0)
+            state = canceled
+
+            send_action(b'h')
+            kind, recovered_scroll = self.read_row_frame(control)
+            self.assertEqual(kind, ROW_UPDATE)
+            self.assertEqual(recovered_scroll['epoch'], state['epoch'])
+            self.assertEqual(recovered_scroll['origin'], state['origin'] + 1)
+            apply_update(recovered_scroll)
+
+            overflow_epoch = state['epoch']
+            overflow_origin = state['origin']
+            send_action(b'i')
+            overflow_kinds = []
+            wait_for_cell('E', style_flag=0, foreground=('indexed', 2),
+                          frame_kinds=overflow_kinds)
+            self.assertTrue(overflow_kinds)
+            self.assertTrue(all(kind == ROW_UPDATE for kind in overflow_kinds))
+            self.assertEqual(state['epoch'], overflow_epoch)
+            self.assertEqual(state['origin'], overflow_origin + 2105)
+            self.assertEqual(
+                [row[0] for row in state['cells']],
+                list(range(state['origin'], state['origin'] + state['rows'])),
+            )
+            self.assertTrue(any(
+                'OVERFLOW-END' in ''.join(cell[0] for cell in row[3])
+                for row in state['cells']
+            ))
+
+            send_action(b'6')
+            wait_for_cell('H', style_flag=0, foreground=('indexed', 3))
+            self.assertTrue(any(cell[0] == 'Y' for row in state['cells'] for cell in row[3]))
+            completed_revision = self.read_state_event_end(control)
+            self.assertTrue(self.vim_states)
+            initial_history = min(view['history_len'] for view in self.vim_states)
+            self.assertGreater(max(view['history_len'] for view in self.vim_states), initial_history)
+            self.assertTrue(self.state_revisions)
+            self.assertEqual(self.state_revisions, sorted(self.state_revisions))
+            self.assertGreaterEqual(completed_revision, self.state_event_revisions[-1]
+                                    if self.state_event_revisions else 0)
+        finally:
+            control.close()
+
+    def attach_control(self, name, rows=24, cols=80, resize_step=5, row_v2=False):
         sock = socket.socket(socket.AF_UNIX)
         sock.settimeout(8)
         sock.connect(str(Path(self.tmp.name, 'rmux-v2', 'sessions', f'{name}.sock')))
         request = json.dumps({
             'op': 'attach', 'name': name, 'rows': rows, 'cols': cols,
             'resize_step': resize_step,
+            **({'initial_attach_version': 2, 'state_revision_version': 2}
+               if row_v2 else {}),
         }).encode() + b'\n'
         sock.sendall(request)
         response = bytearray()
@@ -256,8 +643,13 @@ class Sessions(unittest.TestCase):
             if not chunk:
                 raise EOFError('session closed before attach response')
             response.extend(chunk)
-        self.assertTrue(json.loads(response)['ok'])
+        response = json.loads(response)
+        self.assertTrue(response['ok'])
+        if row_v2:
+            self.assertEqual(response['initial_attach_version'], 2)
+            self.assertEqual(response['state_revision_version'], 2)
         return sock
+
 
     def send_frame(self, sock, kind, payload=b''):
         sock.sendall(bytes([kind]) + len(payload).to_bytes(4, 'big') + payload)
@@ -274,8 +666,68 @@ class Sessions(unittest.TestCase):
     def read_frame(self, sock):
         header = self.read_exact(sock, 5)
         size = int.from_bytes(header[1:], 'big')
-        payload = self.read_exact(sock, size)
-        return header[0], payload
+        kind, payload = header[0], self.read_exact(sock, size)
+        if kind == VIM_STATE:
+            self.vim_states.append(json.loads(payload))
+        elif kind == STATE_REVISION and len(payload) == 8:
+            self.state_revisions.append(int.from_bytes(payload, 'big'))
+        elif kind == STATE_EVENT_END and len(payload) == 8:
+            self.state_event_revisions.append(int.from_bytes(payload, 'big'))
+        return kind, payload
+
+    def read_row_frame(self, sock, wanted_kind=None):
+        while True:
+            kind, payload = self.read_frame(sock)
+            if kind == ROW_ATTACH_ERROR:
+                self.fail(payload.decode(errors='replace'))
+            if kind in (ROW_CHECKPOINT, ROW_UPDATE) and (
+                    wanted_kind is None or kind == wanted_kind):
+                break
+            if kind == CLOSE:
+                self.fail('session closed before row frame')
+        buffer, epoch = int.from_bytes(payload[:8], 'big'), int.from_bytes(payload[8:16], 'big')
+        part, parts = int.from_bytes(payload[16:20], 'big'), int.from_bytes(payload[20:24], 'big')
+        self.assertEqual(part, 0)
+        data = bytearray(payload[24:])
+        for next_part in range(1, parts):
+            next_kind, next_payload = self.read_frame(sock)
+            self.assertEqual(next_kind, kind)
+            self.assertEqual(int.from_bytes(next_payload[:8], 'big'), buffer)
+            self.assertEqual(int.from_bytes(next_payload[8:16], 'big'), epoch)
+            self.assertEqual(int.from_bytes(next_payload[16:20], 'big'), next_part)
+            self.assertEqual(int.from_bytes(next_payload[20:24], 'big'), parts)
+            data.extend(next_payload[24:])
+        frame = decode_row_frame(data)
+        self.assertEqual((frame['buffer'], frame['epoch']), (buffer, epoch))
+        return kind, frame
+    def read_state_event_end(self, sock):
+        while True:
+            kind, payload = self.read_frame(sock)
+            if kind == STATE_EVENT_END:
+                return int.from_bytes(payload, 'big')
+            if kind == CLOSE:
+                self.fail('session closed before state event completion')
+
+    def read_state_checkpoint_end(self, sock):
+        while True:
+            kind, payload = self.read_frame(sock)
+            if kind == STATE_CHECKPOINT_END:
+                self.assertEqual(len(payload), 8)
+                return int.from_bytes(payload, 'big')
+            if kind == CLOSE:
+                self.fail('session closed before state checkpoint completion')
+
+    def read_row_checkpoint(self, sock):
+        _, frame = self.read_row_frame(sock, ROW_CHECKPOINT)
+        self.assertTrue(frame['checkpoint'])
+        self.assertEqual(len(frame['cells']), frame['rows'])
+        self.assertTrue(all(row is not None for row in frame['cells']))
+        return frame
+
+    def read_row_update(self, sock):
+        _, frame = self.read_row_frame(sock, ROW_UPDATE)
+        self.assertFalse(frame['checkpoint'])
+        return frame
     def read_layout(self, sock):
         while True:
             kind, payload = self.read_frame(sock)

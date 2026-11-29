@@ -15,6 +15,7 @@ use crate::layout::{Divider, LayoutGeometry, LayoutSnapshot, PaneRect};
 pub(crate) const BUFFER_SNAPSHOT: u8 = 4;
 pub(crate) const BUFFER_OUTPUT: u8 = 5;
 pub(crate) const VIM_STATE: u8 = crate::server::VIM_STATE;
+pub(crate) const VIM_CURSOR_STATE: u8 = crate::server::VIM_CURSOR;
 
 #[derive(Clone, Debug, serde::Deserialize)]
 struct VimView {
@@ -39,6 +40,18 @@ struct VimView {
     operator_pending: Option<String>,
     #[serde(default)]
     operator_count_started: bool,
+    #[serde(default)]
+    checkpoint_version: Option<u16>,
+    #[serde(default)]
+    continuation_eligible: bool,
+    #[serde(default)]
+    server_retained_history_start: usize,
+    #[serde(default)]
+    server_retained_history_end: usize,
+    #[serde(default)]
+    screen_start: usize,
+    #[serde(default)]
+    screen_end: usize,
 }
 fn incremental_view(view: &VimView) -> bool {
     view.mode == "insert"
@@ -50,12 +63,31 @@ fn incremental_view(view: &VimView) -> bool {
         && view.scrollback == 0
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InitialCheckpoint {
+    pub(crate) version: u16,
+    pub(crate) mode: String,
+    pub(crate) cursor_row: usize,
+    pub(crate) cursor_col: u16,
+    pub(crate) continuation_eligible: bool,
+    pub(crate) server_retained_history_range: (usize, usize),
+    pub(crate) screen_range: (usize, usize),
+}
+struct PendingRowFrame {
+    parts: Vec<Option<Vec<u8>>>,
+    total_bytes: usize,
+}
+
 pub(crate) struct Renderer {
     snapshot: Option<LayoutSnapshot>,
     parsers: HashMap<u64, Parser>,
+    row_screens: HashMap<u64, crate::row_state::RowFrame>,
+    pending_row_frames: HashMap<(u8, u64, u64), PendingRowFrame>,
+    pending_row_bytes: usize,
     history_parsers: HashMap<u64, Parser>,
     history_offsets: HashMap<u64, usize>,
     vim: HashMap<u64, VimView>,
+    initial_checkpoints: HashMap<u64, InitialCheckpoint>,
     operator_sync_pending: HashSet<u64>,
     prompt: Option<(String, usize)>,
     bracketed_paste: Option<bool>,
@@ -84,9 +116,13 @@ impl Renderer {
         Self {
             snapshot: None,
             parsers: HashMap::new(),
+            row_screens: HashMap::new(),
+            pending_row_frames: HashMap::new(),
+            pending_row_bytes: 0,
             history_parsers: HashMap::new(),
             history_offsets: HashMap::new(),
             vim: HashMap::new(),
+            initial_checkpoints: HashMap::new(),
             operator_sync_pending: HashSet::new(),
             prompt: None,
             bracketed_paste: None,
@@ -94,6 +130,17 @@ impl Renderer {
             safe_output: None,
             rendered: Vec::new(),
         }
+    }
+    pub(crate) fn initial_checkpoint(&self, buffer: u64) -> Option<&InitialCheckpoint> {
+        self.initial_checkpoints.get(&buffer)
+    }
+    #[cfg(test)]
+    pub(crate) fn test_row_screen(&self, buffer: u64) -> Option<&crate::row_state::RowFrame> {
+        self.row_screens.get(&buffer)
+    }
+    #[cfg(test)]
+    pub(crate) fn test_has_legacy_parser(&self, buffer: u64) -> bool {
+        self.parsers.contains_key(&buffer)
     }
     pub(crate) fn apply_frame(&mut self, kind: u8, payload: &[u8]) -> io::Result<()> {
         match kind {
@@ -103,16 +150,21 @@ impl Renderer {
                 if payload.len() < 12 {
                     return Err(invalid_frame("short buffer snapshot"));
                 }
-                let buffer = read_u64(payload, 0);
                 let rows = read_u16(payload, 8);
                 let cols = read_u16(payload, 10);
                 let rows = std::num::NonZeroU16::new(rows)
                     .ok_or_else(|| invalid_frame("zero-sized buffer snapshot"))?;
                 let cols = std::num::NonZeroU16::new(cols)
                     .ok_or_else(|| invalid_frame("zero-sized buffer snapshot"))?;
+                let buffer = read_u64(payload, 0);
+                if self.row_screens.contains_key(&buffer) {
+                    return Err(invalid_frame("legacy snapshot after row checkpoint"));
+                }
                 let mut parser = Parser::new(rows, cols, 0);
                 parser.process(&payload[12..]);
                 self.parsers.insert(buffer, parser);
+                self.initial_checkpoints.remove(&buffer);
+                self.row_screens.remove(&buffer);
             }
             BUFFER_OUTPUT => {
                 if payload.len() < 8 {
@@ -120,6 +172,10 @@ impl Renderer {
                 }
                 let buffer = read_u64(payload, 0);
                 let bytes = &payload[8..];
+                if self.row_screens.contains_key(&buffer) {
+                    return Err(invalid_frame("raw output after row checkpoint"));
+                }
+                self.initial_checkpoints.remove(&buffer);
                 let parser = self
                     .parsers
                     .get_mut(&buffer)
@@ -129,6 +185,24 @@ impl Renderer {
                 .then_some(buffer);
                 parser.process(bytes);
             }
+            VIM_CURSOR_STATE => {
+                self.safe_output = None;
+                self.rendered.clear();
+                if payload.len() != 18 {
+                    return Err(invalid_frame("invalid Vim cursor delta"));
+                }
+                let buffer = read_u64(payload, 0);
+                let row = usize::try_from(u64::from_be_bytes(payload[8..16].try_into().unwrap()))
+                    .map_err(|_| invalid_frame("Vim cursor row is too large"))?;
+                let col = read_u16(payload, 16);
+                let view = self
+                    .vim
+                    .get_mut(&buffer)
+                    .ok_or_else(|| invalid_frame("Vim cursor delta before state"))?;
+                view.cursor_row = row;
+                view.cursor_col = col;
+                self.initial_checkpoints.remove(&buffer);
+            }
             crate::server::HISTORY_SNAPSHOT => {
                 self.safe_output = None;
                 self.rendered.clear();
@@ -136,6 +210,7 @@ impl Renderer {
                     return Err(invalid_frame("short history snapshot"));
                 }
                 let buffer = read_u64(payload, 0);
+                self.initial_checkpoints.remove(&buffer);
                 let rows = std::num::NonZeroU16::new(read_u16(payload, 8))
                     .ok_or_else(|| invalid_frame("zero-sized history snapshot"))?;
                 let cols = std::num::NonZeroU16::new(read_u16(payload, 10))
@@ -162,9 +237,42 @@ impl Renderer {
                     self.history_offsets.insert(buffer, offset as usize);
                 }
             }
-            VIM_STATE => {
+            crate::server::ROW_CHECKPOINT | crate::server::ROW_UPDATE => {
+                self.safe_output = None;
+                self.rendered.clear();
+                let Some(part) = crate::row_state::RowFramePart::decode(payload) else {
+                    self.clear_pending_row_frames();
+                    return Err(invalid_frame("invalid row frame envelope"));
+                };
+                if let Some(frame) = self.stage_row_frame(kind, part)? {
+                    self.apply_row_frame(kind, frame)?;
+                }
+            }
+            VIM_STATE | crate::server::INITIAL_CHECKPOINT => {
                 let view: VimView = serde_json::from_slice(payload)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                if kind == crate::server::INITIAL_CHECKPOINT && view.checkpoint_version != Some(1) {
+                    return Err(invalid_frame("unsupported initial checkpoint version"));
+                }
+                if kind == crate::server::INITIAL_CHECKPOINT {
+                    self.initial_checkpoints.insert(
+                        view.buffer,
+                        InitialCheckpoint {
+                            version: view.checkpoint_version.unwrap(),
+                            mode: view.mode.clone(),
+                            cursor_row: view.cursor_row,
+                            cursor_col: view.cursor_col,
+                            continuation_eligible: view.continuation_eligible,
+                            server_retained_history_range: (
+                                view.server_retained_history_start,
+                                view.server_retained_history_end,
+                            ),
+                            screen_range: (view.screen_start, view.screen_end),
+                        },
+                    );
+                } else {
+                    self.initial_checkpoints.remove(&view.buffer);
+                }
                 let preserve = self.vim.get(&view.buffer).is_some_and(|previous| {
                     incremental_view(previous)
                         && incremental_view(&view)
@@ -180,6 +288,398 @@ impl Renderer {
             }
             _ => return Err(invalid_frame("invalid renderer frame")),
         }
+        Ok(())
+    }
+    pub(crate) fn clear_pending_row_frames(&mut self) {
+        self.pending_row_frames.clear();
+        self.pending_row_bytes = 0;
+    }
+    pub(crate) fn finish_row_frames(&mut self) -> io::Result<()> {
+        if self.pending_row_frames.is_empty() {
+            Ok(())
+        } else {
+            self.clear_pending_row_frames();
+            Err(invalid_frame("incomplete row frame at event boundary"))
+        }
+    }
+    pub(crate) fn validate_row_parts(&self, frames: &[(u8, Vec<u8>)]) -> io::Result<()> {
+        struct Baseline {
+            epoch: u64,
+            origin: u64,
+            rows: u16,
+            cols: u16,
+            alternate: bool,
+            ids: Vec<u64>,
+        }
+        let mut assembler = Self::default();
+        let mut baselines: HashMap<u64, Baseline> = self
+            .row_screens
+            .iter()
+            .map(|(&buffer, frame)| {
+                (
+                    buffer,
+                    Baseline {
+                        epoch: frame.epoch,
+                        rows: frame.rows,
+                        cols: frame.cols,
+                        origin: frame.origin,
+                        alternate: frame.alternate,
+                        ids: frame.cells.iter().map(|row| row.id).collect(),
+                    },
+                )
+            })
+            .collect();
+        for (kind, payload) in frames {
+            if *kind == crate::server::WINDOW_STATE {
+                let snapshot: LayoutSnapshot = serde_json::from_slice(payload)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                baselines.retain(|buffer, _| snapshot.buffers.contains(buffer));
+                continue;
+            }
+            if !matches!(*kind, crate::server::ROW_CHECKPOINT | crate::server::ROW_UPDATE) {
+                continue;
+            }
+            let Some(part) = crate::row_state::RowFramePart::decode(payload) else {
+                assembler.clear_pending_row_frames();
+                return Err(invalid_frame("invalid row frame envelope"));
+            };
+            let Some(frame) = assembler.stage_row_frame(*kind, part)? else {
+                continue;
+            };
+            let checkpoint = *kind == crate::server::ROW_CHECKPOINT;
+            if frame.checkpoint != checkpoint
+                || frame.rows == 0
+                || frame.cols == 0
+                || frame.cursor_row >= frame.rows
+                || frame.cursor_col > frame.cols
+                || frame
+                    .origin
+                    .checked_add(u64::from(frame.rows) - 1)
+                    .is_none()
+            {
+                return Err(invalid_frame("invalid complete row frame"));
+            }
+            if checkpoint {
+                if frame.cells.len() != usize::from(frame.rows)
+                    || frame.cells.iter().enumerate().any(|(index, row)| {
+                        usize::from(row.index) != index
+                            || frame.origin.checked_add(index as u64) != Some(row.id)
+                            || row.start_col != 0
+                            || row.cells.len() != usize::from(frame.cols)
+                    })
+                {
+                    return Err(invalid_frame("incomplete row checkpoint"));
+                }
+                let ids: Vec<_> = frame.cells.iter().map(|row| row.id).collect();
+                if ids.iter().copied().collect::<HashSet<_>>().len() != ids.len() {
+                    return Err(invalid_frame("duplicate row identity"));
+                }
+                baselines.insert(
+                    frame.buffer,
+                    Baseline {
+                        epoch: frame.epoch,
+                        rows: frame.rows,
+                        cols: frame.cols,
+                        alternate: frame.alternate,
+                        ids,
+                        origin: frame.origin,
+                    },
+                );
+                continue;
+            }
+            let Some(baseline) = baselines.get_mut(&frame.buffer) else {
+                return Err(invalid_frame("row update before checkpoint"));
+            };
+            if baseline.epoch != frame.epoch
+                || baseline.rows != frame.rows
+                || baseline.cols != frame.cols
+                || baseline.alternate != frame.alternate
+                || frame.origin < baseline.origin
+            {
+                return Err(invalid_frame("row update does not match checkpoint"));
+            }
+            let origin_shift = frame.origin - baseline.origin;
+            let mut intervals: Vec<_> = frame
+                .cells
+                .iter()
+                .map(|row| {
+                    (
+                        row.index,
+                        row.start_col,
+                        usize::from(row.start_col) + row.cells.len(),
+                        row.id,
+                        row.wrapped,
+                        row.cells.is_empty(),
+                    )
+                })
+                .collect();
+            if intervals.iter().any(|(index, _, end, id, _, _)| {
+                *index >= frame.rows
+                    || *end > usize::from(frame.cols)
+                    || frame.origin.checked_add(u64::from(*index)) != Some(*id)
+            }) {
+                return Err(invalid_frame("invalid row update identity or range"));
+            }
+            if origin_shift > 0 {
+                for index in 0..frame.rows {
+                    let id = frame.origin + u64::from(index);
+                    let old_index = id
+                        .checked_sub(baseline.origin)
+                        .and_then(|offset| usize::try_from(offset).ok());
+                    let existed = old_index
+                        .and_then(|offset| baseline.ids.get(offset))
+                        == Some(&id);
+                    if !existed {
+                        let mut updates = frame.cells.iter().filter(|row| row.index == index);
+                        let row = updates.next().filter(|row| {
+                            updates.next().is_none()
+                                && row.id == id
+                                && row.start_col == 0
+                                && row.cells.len() == usize::from(frame.cols)
+                        });
+                        if row.is_none() {
+                            return Err(invalid_frame("scroll delta omits a new row"));
+                        }
+                    }
+                }
+            }
+            intervals.sort_unstable_by_key(|(index, start, _, _, _, _)| (*index, *start));
+            let mut last: Option<(u16, usize, bool, bool)> = None;
+            for (index, start, end, _, wrapped, empty) in intervals {
+                if let Some((previous_index, previous_end, previous_empty, previous_wrapped)) = last {
+                    if previous_index == index
+                        && (usize::from(start) < previous_end
+                            || (empty && previous_empty)
+                            || (empty && previous_end > 0)
+                            || (previous_empty && end > usize::from(start))
+                            || previous_wrapped != wrapped)
+                    {
+                        return Err(invalid_frame("overlapping or inconsistent row update ranges"));
+                    }
+                }
+                last = Some((index, end, empty, wrapped));
+            }
+            if origin_shift > 0 {
+                baseline.origin = frame.origin;
+                baseline.ids = (0..frame.rows)
+                    .map(|index| frame.origin + u64::from(index))
+                    .collect();
+            }
+        }
+        assembler.finish_row_frames()
+    }
+    fn stage_row_frame(
+        &mut self,
+        kind: u8,
+        part: crate::row_state::RowFramePart,
+    ) -> io::Result<Option<crate::row_state::RowFrame>> {
+        use crate::row_state::{MAX_ROW_FRAME_BYTES, ROW_FRAME_PART_BYTES};
+        let key = (kind, part.buffer, part.epoch);
+        let max_parts = MAX_ROW_FRAME_BYTES.div_ceil(ROW_FRAME_PART_BYTES);
+        if part.parts == 0
+            || usize::try_from(part.parts).unwrap_or(usize::MAX) > max_parts
+            || part.part >= part.parts
+            || part.data.is_empty()
+            || part.data.len() > ROW_FRAME_PART_BYTES
+            || (part.part + 1 < part.parts && part.data.len() != ROW_FRAME_PART_BYTES)
+        {
+            self.remove_pending_row_frame(&key);
+            return Err(invalid_frame("invalid row frame part"));
+        }
+        if part.part == 0 {
+            if !self.pending_row_frames.is_empty() {
+                self.clear_pending_row_frames();
+                return Err(invalid_frame("duplicate or interleaved row frame stream"));
+            }
+            self.pending_row_frames.insert(
+                key,
+                PendingRowFrame {
+                    parts: (0..part.parts).map(|_| None).collect(),
+                    total_bytes: 0,
+                },
+            );
+        }
+        let Some(pending) = self.pending_row_frames.get(&key) else {
+            self.clear_pending_row_frames();
+            return Err(invalid_frame("row frame continuation before first part"));
+        };
+        let part_index = usize::try_from(part.part).unwrap();
+        let total_bytes = self.pending_row_bytes.checked_add(part.data.len());
+        if pending.parts.len() != usize::try_from(part.parts).unwrap_or(usize::MAX)
+            || pending.parts[part_index].is_some()
+            || total_bytes.map_or(true, |total| total > MAX_ROW_FRAME_BYTES)
+        {
+            self.remove_pending_row_frame(&key);
+            return Err(invalid_frame("duplicate or oversized row frame part"));
+        }
+        let pending = self.pending_row_frames.get_mut(&key).unwrap();
+        pending.total_bytes += part.data.len();
+        self.pending_row_bytes = total_bytes.unwrap();
+        pending.parts[part_index] = Some(part.data);
+        if pending.parts.iter().any(Option::is_none) {
+            return Ok(None);
+        }
+        let pending = self.pending_row_frames.remove(&key).unwrap();
+        self.pending_row_bytes -= pending.total_bytes;
+        let mut bytes = Vec::with_capacity(pending.total_bytes);
+        for chunk in pending.parts.into_iter().flatten() {
+            bytes.extend_from_slice(&chunk);
+        }
+        let Some(frame) = crate::row_state::decode_row_frame(&bytes) else {
+            self.clear_pending_row_frames();
+            return Err(invalid_frame("invalid compact row frame"));
+        };
+        if frame.buffer != part.buffer || frame.epoch != part.epoch {
+            return Err(invalid_frame("row frame envelope identity mismatch"));
+        }
+        Ok(Some(frame))
+    }
+    fn remove_pending_row_frame(&mut self, key: &(u8, u64, u64)) {
+        if let Some(pending) = self.pending_row_frames.remove(key) {
+            self.pending_row_bytes = self.pending_row_bytes.saturating_sub(pending.total_bytes);
+        }
+    }
+    fn apply_row_frame(
+        &mut self,
+        kind: u8,
+        mut frame: crate::row_state::RowFrame,
+    ) -> io::Result<()> {
+        if frame.rows == 0
+            || frame.cols == 0
+            || frame.cursor_row >= frame.rows
+            || frame.cursor_col > frame.cols
+            || frame
+                .origin
+                .checked_add(u64::from(frame.rows) - 1)
+                .is_none()
+            || frame.cells.iter().any(|row| {
+                row.index >= frame.rows
+                    || usize::from(row.start_col) + row.cells.len() > usize::from(frame.cols)
+                    || frame.origin.checked_add(u64::from(row.index)) != Some(row.id)
+            })
+        {
+            return Err(invalid_frame("invalid row checkpoint dimensions"));
+        }
+        let checkpoint = kind == crate::server::ROW_CHECKPOINT;
+        if frame.checkpoint != checkpoint {
+            return Err(invalid_frame("row frame kind does not match payload"));
+        }
+        let buffer = frame.buffer;
+        if checkpoint {
+            if frame.cells.len() != usize::from(frame.rows)
+                || frame.cells.iter().enumerate().any(|(index, row)| {
+                    usize::from(row.index) != index
+                        || row.start_col != 0
+                        || row.cells.len() != usize::from(frame.cols)
+                })
+            {
+                return Err(invalid_frame("incomplete row checkpoint"));
+            }
+            let mut ids = HashSet::new();
+            if frame.cells.iter().any(|row| !ids.insert(row.id)) {
+                return Err(invalid_frame("duplicate row identity"));
+            }
+            self.parsers.remove(&buffer);
+            self.row_screens.insert(buffer, frame);
+        } else {
+            let current = self
+                .row_screens
+                .get_mut(&buffer)
+                .ok_or_else(|| invalid_frame("row update before checkpoint"))?;
+            if current.epoch != frame.epoch
+                || current.rows != frame.rows
+                || current.cols != frame.cols
+                || current.alternate != frame.alternate
+                || frame.origin < current.origin
+            {
+                return Err(invalid_frame("row update does not match checkpoint"));
+            }
+            let origin_shift = frame.origin - current.origin;
+            let mut row_wrapped = HashMap::new();
+            if frame.cells.iter().any(|row| {
+                row_wrapped
+                    .insert(row.index, row.wrapped)
+                    .is_some_and(|previous| previous != row.wrapped)
+            }) {
+                return Err(invalid_frame("inconsistent row wrap metadata"));
+            }
+            let mut intervals: Vec<_> = frame.cells.iter().map(|row| {
+                (
+                    row.index,
+                    row.start_col,
+                    usize::from(row.start_col) + row.cells.len(),
+                    row.id,
+                    row.cells.is_empty(),
+                )
+            }).collect();
+            if intervals.iter().any(|(index, _, end, id, _)| {
+                *end > usize::from(frame.cols)
+                    || frame.origin.checked_add(u64::from(*index)) != Some(*id)
+            }) {
+                return Err(invalid_frame("invalid row update identity or range"));
+            }
+            intervals.sort_unstable_by_key(|(index, start, _, _, _)| (*index, *start));
+            let mut last: Option<(u16, usize, bool)> = None;
+            for (index, start, end, _, empty) in intervals {
+                if let Some((previous_index, previous_end, previous_empty)) = last {
+                    if previous_index == index
+                        && (usize::from(start) < previous_end
+                            || (empty && previous_empty)
+                            || (empty && previous_end > 0)
+                            || (previous_empty && end > usize::from(start)))
+                    {
+                        return Err(invalid_frame("overlapping row update ranges"));
+                    }
+                }
+                last = Some((index, end, empty));
+            }
+            if origin_shift > 0 {
+                let mut shifted = Vec::with_capacity(usize::from(frame.rows));
+                for index in 0..frame.rows {
+                    let id = frame
+                        .origin
+                        .checked_add(u64::from(index))
+                        .ok_or_else(|| invalid_frame("row origin overflow"))?;
+                    let old = id
+                        .checked_sub(current.origin)
+                        .and_then(|old_index| usize::try_from(old_index).ok())
+                        .and_then(|old_index| current.cells.get(old_index))
+                        .filter(|row| row.id == id);
+                    if let Some(old) = old {
+                        let mut row = old.clone();
+                        row.index = index;
+                        shifted.push(row);
+                    } else {
+                        let mut updates = frame.cells.iter().filter(|row| row.index == index);
+                        let row = updates
+                            .next()
+                            .filter(|row| {
+                                updates.next().is_none()
+                                    && row.id == id
+                                    && row.start_col == 0
+                                    && row.cells.len() == usize::from(frame.cols)
+                            })
+                            .ok_or_else(|| invalid_frame("scroll delta omits a new row"))?;
+                        shifted.push(row.clone());
+                    }
+                }
+                current.origin = frame.origin;
+                current.cells = shifted;
+            }
+            for row in frame.cells.drain(..) {
+                let index = usize::from(row.index);
+                let start = usize::from(row.start_col);
+                let end = start + row.cells.len();
+                let screen_row = &mut current.cells[index];
+                screen_row.wrapped = row.wrapped;
+                screen_row.cells[start..end].clone_from_slice(&row.cells);
+            }
+            current.cursor_row = frame.cursor_row;
+            current.cursor_col = frame.cursor_col;
+            current.cursor_visible = frame.cursor_visible;
+            current.bracketed_paste = frame.bracketed_paste;
+        }
+        self.initial_checkpoints.remove(&buffer);
         Ok(())
     }
     pub(crate) fn set_layout(&mut self, snapshot: LayoutSnapshot) {
@@ -198,6 +698,16 @@ impl Renderer {
             .retain(|buffer, _| snapshot.buffers.contains(buffer));
         self.vim
             .retain(|buffer, _| snapshot.buffers.contains(buffer));
+        self.row_screens
+            .retain(|buffer, _| snapshot.buffers.contains(buffer));
+        self.pending_row_frames
+            .retain(|(_, buffer, _), _| snapshot.buffers.contains(buffer));
+        self.pending_row_bytes = self
+            .pending_row_frames
+            .values()
+            .map(|pending| pending.total_bytes)
+            .sum();
+        self.initial_checkpoints.clear();
         self.operator_sync_pending
             .retain(|buffer| snapshot.buffers.contains(buffer));
         self.snapshot = Some(snapshot);
@@ -270,9 +780,15 @@ impl Renderer {
                 .get(&buffer)
                 .is_some_and(|view| view.yank_selection.is_some());
             let live_setting = self
-                .parsers
+                .row_screens
                 .get(&buffer)
-                .is_some_and(|parser| parser.screen().bracketed_paste());
+                .map(|frame| frame.bracketed_paste)
+                .or_else(|| {
+                    self.parsers
+                        .get(&buffer)
+                        .map(|parser| parser.screen().bracketed_paste())
+                })
+                .unwrap_or(false);
             bracketed_paste_enabled(
                 self.prompt.is_some(),
                 self.history_parsers.contains_key(&buffer),
@@ -314,6 +830,7 @@ impl Renderer {
             && rows >= 3
             && geometry.windows.iter().all(|placement| {
                 !self.history_parsers.contains_key(&placement.buffer)
+                    && !self.row_screens.contains_key(&placement.buffer)
                     && self
                         .vim
                         .get(&placement.buffer)
@@ -339,10 +856,19 @@ impl Renderer {
                 .history_parsers
                 .get(&placement.buffer)
                 .or_else(|| self.parsers.get(&placement.buffer));
-            let origin = parser.map(|parser| {
-                let size = parser.screen().size();
-                centered_origin(placement.rect, (size.0.get(), size.1.get()))
-            });
+            let row_frame = (!self.history_parsers.contains_key(&placement.buffer))
+                .then(|| self.row_screens.get(&placement.buffer))
+                .flatten();
+            let origin = parser
+                .map(|parser| {
+                    let size = parser.screen().size();
+                    centered_origin(placement.rect, (size.0.get(), size.1.get()))
+                })
+                .or_else(|| {
+                    row_frame.map(|frame| {
+                        centered_origin(placement.rect, (frame.rows, frame.cols))
+                    })
+                });
             let prior = old_rendered
                 .iter()
                 .position(|prior| {
@@ -358,7 +884,17 @@ impl Renderer {
                 next_rendered.push(prior.unwrap());
                 continue;
             }
-            if let (Some(parser), Some(origin)) = (parser, origin) {
+            if parser.is_none() && let Some(frame) = row_frame {
+                draw_row_pane(
+                    output,
+                    placement.rect,
+                    frame,
+                    view,
+                    absolute_top,
+                    &self.config,
+                    vim_colors,
+                )?;
+            } else if let (Some(parser), Some(origin)) = (parser, origin) {
                 let current = can_cache.then(|| rendered_cells(parser.screen(), origin));
                 if let Some(prior) = prior.as_ref() {
                     draw_pane_diff(
@@ -458,12 +994,54 @@ impl Renderer {
                     )
                 } else {
                     let (row, col) = screen.cursor_position();
-                    (usize::from(row), usize::from(col))
+                    (
+                        usize::from(row),
+                        usize::from(col.min(size.1.get().saturating_sub(1))),
+                    )
                 };
                 let native_cursor_visible = vim_cursor.is_some()
                     || (!self.history_parsers.contains_key(&placement.buffer)
                         && !screen.hide_cursor());
                 if native_cursor_visible
+                    && cursor_row < usize::from(height)
+                    && cursor_col < usize::from(width)
+                {
+                    queue!(
+                        output,
+                        MoveTo(left + cursor_col as u16, top + cursor_row as u16),
+                        Show
+                    )?;
+                }
+            }
+            else if let Some(frame) = self.row_screens.get(&placement.buffer) {
+                let (left, top, width, height) =
+                    centered_origin(placement.rect, (frame.rows, frame.cols));
+                let vim_cursor = self.vim.get(&placement.buffer).filter(|view| {
+                    !view.app_control
+                        && matches!(
+                            view.mode.as_str(),
+                            "normal" | "visual" | "visual-line" | "visual-block"
+                        )
+                });
+                let (cursor_row, cursor_col) = vim_cursor.map_or(
+                    (
+                        usize::from(frame.cursor_row),
+                        usize::from(frame.cursor_col.min(frame.cols.saturating_sub(1))),
+                    ),
+                    |view| {
+                        let offset = self
+                            .history_offsets
+                            .get(&placement.buffer)
+                            .copied()
+                            .unwrap_or(view.scrollback);
+                        let view_top = view.history_len.saturating_sub(offset);
+                        (
+                            view.cursor_row.saturating_sub(view_top),
+                            usize::from(view.cursor_col),
+                        )
+                    },
+                );
+                if (vim_cursor.is_some() || frame.cursor_visible)
                     && cursor_row < usize::from(height)
                     && cursor_col < usize::from(width)
                 {
@@ -776,6 +1354,75 @@ fn draw_pane(
         }
     }
     queue!(output, SetAttribute(Attribute::Reset))
+}
+fn draw_row_pane(
+    output: &mut impl Write,
+    rect: PaneRect,
+    frame: &crate::row_state::RowFrame,
+    vim: Option<&VimView>,
+    absolute_top: usize,
+    config: &crate::config::Config,
+    vim_colors: ResolvedVimColors,
+) -> io::Result<()> {
+    let (origin_x, origin_y, width, height) =
+        centered_origin(rect, (frame.rows, frame.cols));
+    draw_pattern_margins(output, rect, origin_x, origin_y, width, height, config)?;
+    let mut previous_style = None;
+    for row in 0..height {
+        queue!(output, MoveTo(origin_x, origin_y + row))?;
+        let Some(row_data) = frame.cells.get(usize::from(row)) else {
+            continue;
+        };
+        for col in 0..width {
+            let Some(cell) = row_data.cells.get(usize::from(col)) else {
+                continue;
+            };
+            if cell.continuation {
+                continue;
+            }
+            let mut style = CellStyle {
+                foreground: convert_row_color(cell.foreground),
+                background: convert_row_color(cell.background),
+                bold: cell.bold,
+                dim: cell.dim,
+                italic: cell.italic,
+                underline: cell.underline,
+                inverse: cell.inverse,
+            };
+            if let Some(view) = vim {
+                let absolute_row = absolute_top + usize::from(row);
+                apply_match_style(
+                    &mut style,
+                    selection_contains(view, absolute_row, col),
+                    yank_selection_contains(view, absolute_row, col),
+                    match_contains(view, absolute_row, col),
+                    view.active_match
+                        .and_then(|index| view.matches.get(index))
+                        .is_some_and(|positions| positions.contains(&(absolute_row, col))),
+                    vim_colors,
+                );
+            }
+            apply_cell_style(output, previous_style, style)?;
+            previous_style = Some(style);
+            queue!(
+                output,
+                Print(if cell.contents.is_empty() {
+                    " "
+                } else {
+                    &cell.contents
+                })
+            )?;
+        }
+    }
+    queue!(output, SetAttribute(Attribute::Reset))
+}
+
+fn convert_row_color(color: crate::row_state::ColorRecord) -> Color {
+    match color {
+        crate::row_state::ColorRecord::Default => Color::Reset,
+        crate::row_state::ColorRecord::Indexed(index) => Color::AnsiValue(index),
+        crate::row_state::ColorRecord::Rgb(r, g, b) => Color::Rgb { r, g, b },
+    }
 }
 fn rendered_cells(screen: &Screen, origin: (u16, u16, u16, u16)) -> Vec<Option<Cell>> {
     let (_, _, width, height) = origin;
@@ -1206,7 +1853,425 @@ fn invalid_frame(message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::INITIAL_CHECKPOINT;
+    fn row_cell(contents: &str, wide: bool, continuation: bool) -> crate::row_state::CellRecord {
+        crate::row_state::CellRecord {
+            contents: contents.to_owned(),
+            wide,
+            continuation,
+            foreground: crate::row_state::ColorRecord::Indexed(2),
+            background: crate::row_state::ColorRecord::Rgb(1, 2, 3),
+            bold: true,
+            dim: false,
+            italic: true,
+            underline: true,
+            inverse: false,
+        }
+    }
 
+    #[test]
+    fn negotiated_row_checkpoint_and_delta_render_cells_without_parser_reconstruction() {
+        let mut renderer = Renderer::default();
+        let checkpoint = crate::row_state::RowFrame {
+            buffer: 7,
+            epoch: 4,
+            origin: 4 << 16,
+            rows: 1,
+            cols: 2,
+            alternate: false,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            bracketed_paste: false,
+            checkpoint: true,
+            cells: vec![crate::row_state::RowRecord {
+                id: (4 << 16),
+                index: 0,
+                wrapped: true,
+                start_col: 0,
+                cells: vec![row_cell("界", true, false), row_cell("", false, true)],
+            }],
+        };
+        for payload in crate::server::encode_row_frame_parts(checkpoint.clone()).unwrap() {
+            renderer
+                .apply_frame(crate::server::ROW_CHECKPOINT, &payload)
+                .unwrap();
+        }
+        assert!(!renderer.parsers.contains_key(&7));
+        assert_eq!(renderer.row_screens[&7].cells[0].cells[0].contents, "界");
+        assert!(renderer.row_screens[&7].cells[0].wrapped);
+
+        let delta = crate::row_state::RowFrame {
+            cursor_col: 1,
+            cursor_visible: false,
+            bracketed_paste: true,
+            checkpoint: false,
+            cells: vec![crate::row_state::RowRecord {
+                id: (4 << 16),
+                index: 0,
+                wrapped: false,
+                start_col: 0,
+                cells: vec![row_cell("雪", true, false), row_cell("", false, true)],
+            }],
+            ..checkpoint
+        };
+        for payload in crate::server::encode_row_frame_parts(delta).unwrap() {
+            renderer
+                .apply_frame(crate::server::ROW_UPDATE, &payload)
+                .unwrap();
+        }
+        let screen = &renderer.row_screens[&7];
+        assert_eq!(screen.cells[0].cells[0].contents, "雪");
+        assert!(!screen.cells[0].wrapped);
+        assert_eq!(screen.cursor_col, 1);
+        assert!(!screen.cursor_visible);
+        assert!(screen.bracketed_paste);
+
+        let mut output = Vec::new();
+        draw_row_pane(
+            &mut output,
+            PaneRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 1,
+            },
+            screen,
+            None,
+            0,
+            &crate::config::Config::default(),
+            ResolvedVimColors::new(&crate::config::Config::default()),
+        )
+        .unwrap();
+        assert!(output.windows("雪".len()).any(|window| window == "雪".as_bytes()));
+    }
+
+    #[test]
+    fn compact_changed_cell_run_preserves_other_cells_and_validates_baseline() {
+        let mut renderer = Renderer::default();
+        let mut checkpoint = crate::row_state::RowFrame {
+            buffer: 8,
+            epoch: 3,
+            origin: 3 << 16,
+            rows: 1,
+            cols: 4,
+            alternate: false,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            bracketed_paste: false,
+            checkpoint: true,
+            cells: vec![crate::row_state::RowRecord {
+                id: (3 << 16),
+                index: 0,
+                wrapped: false,
+                start_col: 0,
+                cells: vec![
+                    row_cell("a", false, false),
+                    row_cell("b", false, false),
+                    row_cell("c", false, false),
+                    row_cell("d", false, false),
+                ],
+            }],
+        };
+        for payload in crate::server::encode_row_frame_parts(checkpoint.clone()).unwrap() {
+            renderer.apply_frame(crate::server::ROW_CHECKPOINT, &payload).unwrap();
+        }
+        checkpoint.checkpoint = false;
+        checkpoint.cursor_col = 2;
+        checkpoint.cells = vec![crate::row_state::RowRecord {
+            id: (3 << 16),
+            index: 0,
+            wrapped: false,
+            start_col: 2,
+            cells: vec![row_cell("X", false, false)],
+        }];
+        let frames: Vec<_> = crate::server::encode_row_frame_parts(checkpoint)
+            .unwrap()
+            .into_iter()
+            .map(|payload| (crate::server::ROW_UPDATE, payload))
+            .collect();
+        renderer.validate_row_parts(&frames).unwrap();
+        for (_, payload) in frames {
+            renderer.apply_frame(crate::server::ROW_UPDATE, &payload).unwrap();
+        }
+        let cells = &renderer.row_screens[&8].cells[0].cells;
+        assert_eq!(
+            cells.iter().map(|cell| cell.contents.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "X", "d"]
+        );
+    }
+
+    #[test]
+    fn invalid_later_delta_rejects_whole_checkpoint_transaction() {
+        let renderer = Renderer::default();
+        let checkpoint = crate::row_state::RowFrame {
+            buffer: 12,
+            epoch: 8,
+            origin: 12,
+            rows: 1,
+            cols: 1,
+            alternate: false,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            bracketed_paste: false,
+            checkpoint: true,
+            cells: vec![crate::row_state::RowRecord {
+                id: 12,
+                index: 0,
+                wrapped: false,
+                start_col: 0,
+                cells: vec![row_cell("a", false, false)],
+            }],
+        };
+        let mut invalid_delta = checkpoint.clone();
+        invalid_delta.epoch = 9;
+        invalid_delta.checkpoint = false;
+        invalid_delta.cells[0].cells[0] = row_cell("b", false, false);
+        let mut frames: Vec<_> = crate::server::encode_row_frame_parts(checkpoint)
+            .unwrap()
+            .into_iter()
+            .map(|payload| (crate::server::ROW_CHECKPOINT, payload))
+            .collect();
+        frames.extend(
+            crate::server::encode_row_frame_parts(invalid_delta)
+                .unwrap()
+                .into_iter()
+                .map(|payload| (crate::server::ROW_UPDATE, payload)),
+        );
+        assert!(renderer.validate_row_parts(&frames).is_err());
+        assert!(renderer.row_screens.is_empty());
+    }
+
+    #[test]
+    fn row_part_assembly_rejects_overlimit_and_incomplete_streams() {
+        use crate::row_state::{MAX_ROW_FRAME_BYTES, ROW_FRAME_PART_BYTES, RowFramePart};
+        let mut renderer = Renderer::default();
+        let overlimit = RowFramePart {
+            buffer: 1,
+            epoch: 1,
+            part: 0,
+            parts: u32::try_from(MAX_ROW_FRAME_BYTES.div_ceil(ROW_FRAME_PART_BYTES) + 1)
+                .unwrap(),
+            data: vec![0],
+        };
+        assert!(
+            renderer
+                .apply_frame(
+                    crate::server::ROW_CHECKPOINT,
+                    &overlimit.encode(),
+                )
+                .is_err()
+        );
+        assert!(renderer.pending_row_frames.is_empty());
+        assert_eq!(renderer.pending_row_bytes, 0);
+
+        let first = RowFramePart {
+            buffer: 1,
+            epoch: 2,
+            part: 0,
+            parts: 2,
+            data: vec![0; ROW_FRAME_PART_BYTES],
+        };
+        renderer
+            .apply_frame(
+                crate::server::ROW_CHECKPOINT,
+                &first.encode(),
+            )
+            .unwrap();
+        assert!(renderer.row_screens.is_empty());
+        assert!(renderer.finish_row_frames().is_err());
+        assert!(renderer.pending_row_frames.is_empty());
+        assert_eq!(renderer.pending_row_bytes, 0);
+
+        renderer
+            .apply_frame(crate::server::ROW_CHECKPOINT, &first.encode())
+            .unwrap();
+        let interleaved = RowFramePart {
+            buffer: 2,
+            epoch: 2,
+            part: 0,
+            parts: 2,
+            data: vec![0; ROW_FRAME_PART_BYTES],
+        };
+        assert!(
+            renderer
+                .apply_frame(crate::server::ROW_CHECKPOINT, &interleaved.encode())
+                .is_err()
+        );
+        assert!(renderer.pending_row_frames.is_empty());
+        assert_eq!(renderer.pending_row_bytes, 0);
+    }
+
+    fn checkpoint_payload() -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "buffer": 7,
+            "mode": "normal",
+            "cursor_row": 0,
+            "cursor_col": 0,
+            "selection": null,
+            "matches": [],
+            "active_match": null,
+            "prompt": null,
+            "app_control": false,
+            "history_len": 0,
+            "scrollback": 0,
+            "operator_pending": null,
+            "operator_count_started": false,
+            "checkpoint_version": 1,
+            "continuation_eligible": true,
+            "server_retained_history_start": 0,
+            "server_retained_history_end": 0,
+            "screen_start": 0,
+            "screen_end": 2
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn cursor_delta_updates_only_the_targeted_vim_view() {
+        let mut renderer = Renderer::default();
+        renderer
+            .apply_frame(INITIAL_CHECKPOINT, &checkpoint_payload())
+            .unwrap();
+        let mut delta = Vec::new();
+        delta.extend_from_slice(&7_u64.to_be_bytes());
+        delta.extend_from_slice(&3_u64.to_be_bytes());
+        delta.extend_from_slice(&5_u16.to_be_bytes());
+        renderer.apply_frame(VIM_CURSOR_STATE, &delta).unwrap();
+        let view = &renderer.vim[&7];
+        assert_eq!((view.cursor_row, view.cursor_col), (3, 5));
+        assert!(renderer.apply_frame(VIM_CURSOR_STATE, &delta[..17]).is_err());
+    }
+
+    #[test]
+    fn initial_checkpoint_reports_retained_availability_and_invalidates_on_vim_update() {
+        let mut renderer = Renderer::default();
+        let payload = serde_json::json!({
+            "buffer": 7,
+            "mode": "normal",
+            "cursor_row": 4,
+            "cursor_col": 2,
+            "selection": null,
+            "matches": [],
+            "active_match": null,
+            "prompt": null,
+            "app_control": false,
+            "history_len": 4,
+            "scrollback": 0,
+            "operator_pending": null,
+            "operator_count_started": false,
+            "checkpoint_version": 1,
+            "continuation_eligible": true,
+            "server_retained_history_start": 0,
+            "server_retained_history_end": 4,
+            "screen_start": 4,
+            "screen_end": 28
+        });
+        renderer
+            .apply_frame(INITIAL_CHECKPOINT, &serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+        let view = renderer.vim.get(&7).unwrap();
+        assert!(view.continuation_eligible);
+        assert_eq!(
+            (
+                view.server_retained_history_start,
+                view.server_retained_history_end,
+            ),
+            (0, 4)
+        );
+
+        let mut live_state = payload.clone();
+        live_state["cursor_row"] = serde_json::json!(5);
+        for field in [
+            "checkpoint_version",
+            "continuation_eligible",
+            "server_retained_history_start",
+            "server_retained_history_end",
+            "screen_start",
+            "screen_end",
+        ] {
+            live_state.as_object_mut().unwrap().remove(field);
+        }
+        renderer
+            .apply_frame(VIM_STATE, &serde_json::to_vec(&live_state).unwrap())
+            .unwrap();
+        assert_eq!(renderer.vim.get(&7).unwrap().cursor_row, 5);
+        assert!(renderer.initial_checkpoint(7).is_none());
+
+        let mut unsupported = payload;
+        unsupported["checkpoint_version"] = serde_json::json!(2);
+        assert!(
+            renderer
+                .apply_frame(INITIAL_CHECKPOINT, &serde_json::to_vec(&unsupported).unwrap())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn later_screen_output_history_vim_or_layout_invalidates_checkpoint() {
+        let mut renderer = Renderer::default();
+        let mut screen = Vec::from(7u64.to_be_bytes());
+        screen.extend_from_slice(&2u16.to_be_bytes());
+        screen.extend_from_slice(&10u16.to_be_bytes());
+        renderer.apply_frame(BUFFER_SNAPSHOT, &screen).unwrap();
+
+        let attach = |renderer: &mut Renderer| {
+            renderer
+                .apply_frame(INITIAL_CHECKPOINT, &checkpoint_payload())
+                .unwrap();
+            assert!(renderer.initial_checkpoint(7).is_some());
+        };
+
+        let mut output = Vec::from(7u64.to_be_bytes());
+        output.extend_from_slice(b"x");
+        attach(&mut renderer);
+        renderer.apply_frame(BUFFER_OUTPUT, &output).unwrap();
+        assert!(renderer.initial_checkpoint(7).is_none());
+
+        attach(&mut renderer);
+        renderer.apply_frame(BUFFER_SNAPSHOT, &screen).unwrap();
+        assert!(renderer.initial_checkpoint(7).is_none());
+
+        attach(&mut renderer);
+        let mut live_state: serde_json::Value =
+            serde_json::from_slice(&checkpoint_payload()).unwrap();
+        for field in [
+            "checkpoint_version",
+            "continuation_eligible",
+            "server_retained_history_start",
+            "server_retained_history_end",
+            "screen_start",
+            "screen_end",
+        ] {
+            live_state.as_object_mut().unwrap().remove(field);
+        }
+        renderer
+            .apply_frame(VIM_STATE, &serde_json::to_vec(&live_state).unwrap())
+            .unwrap();
+        assert!(renderer.initial_checkpoint(7).is_none());
+
+        attach(&mut renderer);
+        let mut history = Vec::from(7u64.to_be_bytes());
+        history.extend_from_slice(&2u16.to_be_bytes());
+        history.extend_from_slice(&10u16.to_be_bytes());
+        history.extend_from_slice(&0u32.to_be_bytes());
+        renderer
+            .apply_frame(crate::server::HISTORY_SNAPSHOT, &history)
+            .unwrap();
+        assert!(renderer.initial_checkpoint(7).is_none());
+
+        attach(&mut renderer);
+        renderer.set_layout(LayoutSnapshot {
+            tree: crate::layout::WindowNode::Window { id: 1, buffer: 7 },
+            focused_window: 1,
+            active_buffer: Some(7),
+            buffers: vec![7],
+            buffer_names: HashMap::new(),
+        });
+        assert!(renderer.initial_checkpoint(7).is_none());
+    }
     #[test]
     fn bracketed_paste_follows_focused_buffer_and_rename_prompt() {
         let mut renderer = Renderer::default();
@@ -1470,6 +2535,7 @@ mod tests {
         );
         assert!(!renderer.parsers.contains_key(&8));
     }
+
     #[test]
     fn historical_view_does_not_stop_live_parser_and_can_return_to_live() {
         let mut renderer = Renderer::default();
@@ -2069,6 +3135,12 @@ mod tests {
             scrollback: 6,
             operator_pending: None,
             operator_count_started: false,
+            checkpoint_version: None,
+            continuation_eligible: false,
+            server_retained_history_start: 0,
+            server_retained_history_end: 0,
+            screen_start: 0,
+            screen_end: 0,
         };
 
         // The local viewport is absolute rows 6..8: a selection beginning in
@@ -2116,6 +3188,12 @@ mod tests {
             scrollback: 4,
             operator_pending: None,
             operator_count_started: false,
+            checkpoint_version: None,
+            continuation_eligible: false,
+            server_retained_history_start: 0,
+            server_retained_history_end: 0,
+            screen_start: 0,
+            screen_end: 0,
         };
         assert!(yank_selection_contains(&view, 5, 3));
         assert!(!yank_selection_contains(&view, 5, 1));
@@ -2245,6 +3323,12 @@ mod tests {
             scrollback: 0,
             operator_pending: None,
             operator_count_started: false,
+            checkpoint_version: None,
+            continuation_eligible: false,
+            server_retained_history_start: 0,
+            server_retained_history_end: 0,
+            screen_start: 0,
+            screen_end: 0,
         };
         let mut output = Vec::new();
         draw_pane(

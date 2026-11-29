@@ -17,17 +17,18 @@
       - [x] TODO: Delay both directions without blocking [latency_queues](#latency_queues)
       - [x] TODO: Add deterministic traffic gates [latency_gates](#latency_gates)
       - [x] TODO: Verify relay behavior and cleanup [latency_verify](#latency_verify)
-  - [ ] TODO: Synchronize initial and incremental authoritative state [prediction_state](#prediction_state)
-    - [ ] TODO: Transfer current state on attach [initial_attach](#initial_attach)
-      - [ ] TODO: Send current screen on attach [history_initial](#history_initial)
-      - [ ] TODO: Transfer required Vim continuation state [vim_state_transfer](#vim_state_transfer)
-      - [ ] TODO: Negotiate prediction support [state_compatibility](#state_compatibility)
-    - [ ] TODO: Maintain ordered incremental state [incremental_state](#incremental_state)
-      - [ ] TODO: Sync ordinary output and screen changes [history_changes](#history_changes)
-      - [ ] TODO: Order state, output, and acknowledgements [state_revisions](#state_revisions)
-      - [ ] TODO: Recover from missed updates and reconnect [state_recovery](#state_recovery)
-      - [ ] TODO: Synchronize resize changes [history_resize](#history_resize)
-      - [ ] TODO: Test attach and incremental state [state_tests](#state_tests)
+  - [x] TODO: Synchronize initial and incremental authoritative state [prediction_state](#prediction_state)
+    - [x] TODO: Transfer current state on attach [initial_attach](#initial_attach)
+      - [x] TODO: Send current screen on attach [history_initial](#history_initial)
+      - [x] TODO: Transfer required Vim continuation state [vim_state_transfer](#vim_state_transfer)
+      - [x] TODO: Negotiate prediction support [state_compatibility](#state_compatibility)
+    - [x] TODO: Maintain ordered incremental state [incremental_state](#incremental_state)
+      - [x] TODO: Sync ordinary output and screen changes [history_changes](#history_changes)
+      - [x] TODO: Order state, output, and acknowledgements [state_revisions](#state_revisions)
+      - [x] TODO: Recover from missed updates and reconnect [state_recovery](#state_recovery)
+      - [x] TODO: Synchronize resize changes [history_resize](#history_resize)
+      - [x] TODO: Test attach and incremental state [state_tests](#state_tests)
+      - [x] TODO: Measure incremental row-update traffic [row_bandwidth](#row_bandwidth)
   - [ ] TODO: Implement end-to-end cursor prediction [vim_prediction](#vim_prediction)
     - [ ] TODO: Predict simple cursor movement [cursor_prediction](#cursor_prediction)
       - [ ] TODO: Reuse the existing Vim engine on client state [prediction_engine](#prediction_engine)
@@ -119,7 +120,7 @@ Revisit the embedded rmux GIF or video as the project grows. Improve pacing and 
 - Children: prediction_design & latency_infrastructure & prediction_state & vim_prediction & lazy_history & extended_prediction & prediction_acceptance & prediction_release
 
 
-Make Vim mode responsive under reasonable network latency. The server remains authoritative and state is shared across clients. Use the same prediction path for local and remote clients and reuse the existing Vim engine. Start with bounded, safe cursor prediction and expand only when synchronized state and history make an action reliable. Keep current-screen attach distinct from complete history; synchronize ordinary output incrementally and fetch missing history lazily. Reconcile ordered pending input against server revisions, fall back safely on incomplete or conflicting state, and resume only when valid. Never duplicate PTY or application effects; show yank feedback speculatively but write the initiating client clipboard only once after authoritative confirmation. Do not predict split-window operations, buffer switches, or other application-controlled actions unless later explicitly proven safe. The bonded plan defines invariants, capability/control behavior, nonblocking latency test infrastructure, initial and incremental state, bounded lazy history, cursor and extended prediction, acceptance, and release documentation/version work. Preserve existing rmux and local/remote session behavior.
+Make Vim mode responsive under reasonable network latency. The server remains authoritative and state is shared across clients. Use the same prediction path for local and remote clients and reuse the existing Vim engine on authoritative row-backed terminal data. Keep vt100 parsing on the server; synchronize changed cells or rows incrementally, measure bandwidth, and do not fork or replace vt100 unless necessary. Start with bounded, safe cursor prediction and expand only when synchronized state and history make an action reliable. Transfer the current screen on attach, accumulate local history as output arrives, and fetch missing history lazily. Reconcile ordered pending input against server revisions, fall back safely on incomplete or conflicting state, and resume only when valid. Never duplicate PTY or application effects; show yank feedback speculatively but write the initiating client clipboard only once after authoritative confirmation. Do not predict split-window operations, buffer switches, or other application-controlled actions unless later explicitly proven safe. Verify fidelity through fragmented escapes, recovery, resize, alternate screens and history changes. Preserve existing rmux and local/remote session behavior.
 
 ## prediction_design
 
@@ -147,7 +148,7 @@ Exercise real Unix-socket clients and servers under controlled delay with indepe
 - Scope: coordinated
 - Difficulty: 3 kyu
 
-Attach with the current terminal screen and Vim continuation state, not all retained history. Keep ordinary output incremental and use ordered revisions, capability checks and recovery. This coordinated work depends on the prediction design and early latency relay; asynchronous state changes are the main difficulty.
+Attach with authoritative current-screen cells, row identities and Vim continuation state, not all retained history. Synchronize only changed rows or cells during ordinary output; never rely on reconstructing hidden vt100 parser state. Use ordered revisions, capability checks and recovery. Measure traffic before adding compression or complicated synchronization.
 
 ## vim_prediction
 
@@ -242,7 +243,7 @@ Negotiate an explicit prediction protocol capability on attachment. Use revised 
 - Role: atomic
 - Dependency: remote_sessions
 
-Keep the current live parser and accumulate history from incremental output. Fetch older rows only when needed, preserving row identity, wrapped boundaries, cells and attributes. vt100 does not expose a way to prepend fetched rows to a live parser; evaluate a small row-backed interface for the existing Vim engine against demonstrably lossless reconstruction before selecting an implementation. Invalidate or rebase cached ranges on eviction, reset, alternate-screen transitions, resize and recovery. Fall back to the server when required history is unavailable. Bound cached rows, outstanding requests and pending input; fetching history must never resubmit the original action.
+The server terminal parser is authoritative. Synchronize a row-backed representation containing cell contents, attributes, wrapping and retained-row coordinates. Track ordinary primary-screen scroll and eviction; observe terminal control sequences across output chunks and invalidate the affected cache epoch for ambiguous row movement, partial scroll regions, reset, resize, alternate screens or other uncertain state. Never infer identity from matching contents. Missing or invalidated history falls back to the server. Send only the current screen initially, accumulate history incrementally, and fetch missing older rows on demand. Do not modify, fork or replace vt100 unless necessary. Bound cached rows, requests and pending inputs; fetching never resubmits input.
 
 ## relay_core
 
@@ -285,21 +286,21 @@ Test directional delays, ordering, concurrent sessions, socket isolation, and cl
 - Scope: coordinated
 - Difficulty: 4 kyu
 
-Transfer only the current screen and continuation state needed to start prediction; this is not complete Vim history.
+Transfer the authoritative current-screen cells and the continuation state needed to start prediction; identify retained and cached row ranges without transferring complete history. Establish a coherent capability-negotiated checkpoint and retain server-authoritative fallback.
 
 ## history_initial
 
 - Role: atomic
 - Dependency: prediction_design & relay_core
 
-Send the current terminal screen and required Vim state on attach; identify cached history availability without transferring the entire retained history.
+Send authoritative current-screen cells, attributes, wrapped-row boundaries and row identities on attach; identify cached and server-retained history separately without transferring complete history.
 
 ## vim_state_transfer
 
 - Role: atomic
 - Dependency: prediction_design & relay_core
 
-Preserve only engine state required for correct continuation, including active mode, counts/sequences, search and anchors as applicable; avoid claiming complete editor state.
+Transfer only shared Vim-engine state required for correct continuation, including mode, counts and sequences, search and selection anchors as applicable; fall back when continuation state is unavailable.
 
 ## state_compatibility
 
@@ -311,7 +312,7 @@ Keep server-authoritative behavior when peer capabilities or state formats do no
 ## incremental_state
 
 - Role: molecule
-- Children: history_changes & state_revisions & state_recovery & history_resize & state_tests
+- Children: history_changes & state_revisions & state_recovery & history_resize & state_tests & row_bandwidth
 - Dependency: initial_attach & relay_core
 - Scope: coordinated
 - Difficulty: 4 kyu
@@ -323,7 +324,7 @@ Synchronize ordinary terminal output and Vim state updates incrementally after t
 - Role: atomic
 - Dependency: initial_attach & relay_core
 
-Send ordinary terminal output incrementally; avoid repeatedly transferring all retained history or complete Vim state for each update.
+Synchronize ordinary output as incremental authoritative changed cells or rows, not raw terminal bytes interpreted by a second parser. Do not repeatedly send complete screens or retained history; measure traffic before adding compression or elaborate optimization.
 
 ## state_revisions
 
@@ -351,7 +352,7 @@ Keep screen dimensions, cursor and relevant Vim state consistent across resize.
 - Role: atomic
 - Dependency: initial_attach & relay_core
 
-Cover current-screen attach, ordinary output, revisions, resize, recovery, alternate screens, and unsupported peers.
+Cover initial screen, incremental changed-row traffic, fragmented escape sequences, recovery, revisions, resize, alternate screens, history changes and unsupported peers. Compare rendered cells and attributes rather than raw output bytes.
 
 ## cursor_prediction
 
@@ -479,14 +480,14 @@ Accumulate locally observed history and request missing older rows on demand. Pr
 - Role: atomic
 - Dependency: vim_prediction
 
-Append/evict rows using actual terminal updates and maintain stable row identity.
+Accumulate locally observed history using stable retained-row coordinates through ordinary scrolling and eviction. Observe fragmented terminal sequences and invalidate affected caches whenever row identity is ambiguous; do not infer identities from contents. Fall back to authoritative server behavior when cache coverage is uncertain.
 
 ## history_cells
 
 - Role: atomic
 - Dependency: vim_prediction
 
-Preserve wrapped-row boundaries, cell contents and attributes when storing and serving history.
+Preserve authoritative wrapped-row boundaries, Unicode cell contents, widths and terminal attributes in the row-backed representation used by the shared Vim engine and renderer.
 
 ## history_fetch
 
@@ -772,6 +773,13 @@ Cover simultaneous clients, multiple inputs in flight and stalled connections.
 - Dependency: prediction_reconcile & relay_core
 
 Use the same implementation for local and remote sessions and keep the test isolated from existing sessions and installations.
+
+## row_bandwidth
+
+- Role: atomic
+- Dependency: initial_attach & relay_core
+
+Measure bytes sent for ordinary typing, scrolling and style-heavy output relative to full-screen checkpoints. Verify unchanged rows and complete history are not repeatedly transferred; use the measurements to guide optimization without adding premature compression.
 
 # DONEs
 

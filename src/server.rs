@@ -50,6 +50,16 @@ pub(crate) const INPUT_SYNC: u8 = 21;
 pub(crate) const VIM_KEY_SYNC: u8 = 22;
 pub(crate) const VIM_FLUSH_SYNC: u8 = 23;
 pub(crate) const INPUT_ACK: u8 = 9;
+pub(crate) const INITIAL_CHECKPOINT: u8 = 24;
+pub(crate) const STATE_REVISION: u8 = 25;
+pub(crate) const STATE_CHECKPOINT_END: u8 = 26;
+pub(crate) const STATE_EVENT_END: u8 = 28;
+pub(crate) const STATE_RESYNC: u8 = 29;
+pub(crate) const STATE_CHECKPOINT_START: u8 = 30;
+pub(crate) const VIM_CURSOR: u8 = 27;
+pub(crate) const ROW_CHECKPOINT: u8 = 31;
+pub(crate) const ROW_UPDATE: u8 = 32;
+pub(crate) const ROW_ATTACH_ERROR: u8 = 33;
 const MAX_FRAME: usize = 1024 * 1024;
 const SCROLLBACK_LIMIT: usize = 2000;
 const YANK_FLASH_DURATION: Duration = Duration::from_millis(400);
@@ -57,11 +67,20 @@ const YANK_FLASH_DURATION: Duration = Duration::from_millis(400);
 pub(crate) enum Outgoing {
     BufferSnapshot(Vec<u8>),
     BufferOutput(Vec<u8>),
-    InputAck(u64),
+    RowCheckpoint(Vec<u8>),
+    RowUpdate(Vec<u8>),
+    RowAttachError(Vec<u8>),
+    InputAck(u64, u64, bool),
     HistorySnapshot(Vec<u8>),
     VimState(Vec<u8>),
+    VimCursor(Vec<u8>, Vec<u8>),
+    InitialCheckpoint(Vec<u8>),
     Yank(Vec<u8>),
     Layout(Vec<u8>),
+    Revision(u64),
+    CheckpointEnd(u64),
+    CheckpointStart,
+    StateEventEnd(u64),
     Refresh,
     Close,
 }
@@ -72,6 +91,10 @@ struct Client {
     rows: u16,
     cols: u16,
     resize_step: u8,
+    initial_attach: bool,
+    row_attach: bool,
+    state_sync: bool,
+    vim_baselines: HashSet<u64>,
     snapshot_only: Arc<AtomicBool>,
     refresh_pending: Arc<AtomicBool>,
     last_input_seq: Option<u64>,
@@ -88,7 +111,175 @@ struct Buffer {
     vim: crate::vim::Vim,
     yank_flash_deadline: Option<Instant>,
     app_control: crate::vim_control::AppControl,
+    last_vim_state: Option<Vec<u8>>,
     pending_input_owner: Option<u64>,
+    row_epoch: u64,
+    row_cache: Option<crate::row_state::RowFrame>,
+    row_origin: u64,
+    row_observer: RowObserver,
+}
+
+struct RowObserver {
+    parser: vte::Parser,
+    classifier: RowClassifier,
+    pending_escape: bool,
+}
+
+struct RowClassifier {
+    full_scroll_region: bool,
+    alternate_screen: bool,
+    rows: u16,
+    reset: bool,
+    invalidated: bool,
+}
+
+impl RowObserver {
+    fn observe(&mut self, bytes: &[u8], rows: u16) -> bool {
+        self.classifier.invalidated = false;
+        self.classifier.reset = false;
+        self.classifier.rows = rows;
+        for &byte in bytes {
+            if self.pending_escape && matches!(byte, b'X' | b'^' | b'_') {
+                // VTE consumes SOS, PM, and APC strings without a Perform callback.
+                self.classifier.invalidated = true;
+            }
+            self.pending_escape = byte == 0x1b;
+        }
+        self.parser.advance(&mut self.classifier, bytes);
+        self.classifier.invalidated
+    }
+}
+
+impl Default for RowObserver {
+    fn default() -> Self {
+        Self {
+            parser: vte::Parser::new(),
+            classifier: RowClassifier {
+                full_scroll_region: true,
+                alternate_screen: false,
+                rows: 0,
+                invalidated: false,
+                reset: false,
+            },
+            pending_escape: false,
+        }
+    }
+}
+
+impl vte::Perform for RowClassifier {
+    fn print(&mut self, character: char) {
+        if character == '\u{fffd}' || ('\u{80}'..'\u{a0}').contains(&character) {
+            self.invalidated = true;
+        }
+        if self.alternate_screen || !self.full_scroll_region {
+            self.invalidated = true;
+        }
+    }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            0x0a | 0x0b | 0x0c if self.alternate_screen || !self.full_scroll_region => {
+                self.invalidated = true;
+            }
+            0x18 | 0x1a => self.invalidated = true,
+            0x00..=0x1f => {}
+            _ => self.invalidated = true,
+        }
+    }
+
+    fn hook(&mut self, _: &vte::Params, _: &[u8], _: bool, _: char) {
+        self.invalidated = true;
+    }
+
+    fn osc_dispatch(&mut self, _: &[&[u8]], _: bool) {
+        self.invalidated = true;
+    }
+
+    fn csi_dispatch(
+        &mut self,
+        params: &vte::Params,
+        intermediates: &[u8],
+        ignore: bool,
+        action: char,
+    ) {
+        if ignore {
+            self.invalidated = true;
+            // vt100 applies retained parameters even when VTE reports overflow.
+            // In particular, an overflowing DECSTBM can make the active region partial.
+            self.full_scroll_region = false;
+            return;
+        }
+        if intermediates == b"?" {
+            if !matches!(action, 'h' | 'l') {
+                self.invalidated = true;
+                return;
+            }
+            let mut found = false;
+            for parameter in params.iter() {
+                found = true;
+                let mode = parameter.first().copied().unwrap_or(0);
+                match mode {
+                    47 | 1047 | 1049 => {
+                        self.alternate_screen = action == 'h';
+                        // vt100 keeps independent scroll margins for each screen. We do not
+                        // mirror both, so require a new DECSTBM/reset/resize before trusting LF.
+                        self.full_scroll_region = false;
+                        self.invalidated = true;
+                    }
+                    1 | 5 | 6 | 7 | 12 | 25 | 1000 | 1002 | 1003 | 1004 | 1005
+                    | 1006 | 1015 | 1016 | 1048 | 2004 | 2026 => {}
+                    _ => self.invalidated = true,
+                }
+            }
+            if !found {
+                self.invalidated = true;
+            }
+            return;
+        }
+        if !intermediates.is_empty() {
+            self.invalidated = true;
+            self.full_scroll_region = false;
+            return;
+        }
+
+        match action {
+            'r' => {
+                let mut params = params.iter();
+                let top = params.next().and_then(|p| p.first().copied()).unwrap_or(0);
+                let bottom = params.next().and_then(|p| p.first().copied()).unwrap_or(0);
+                let top = if top == 0 { 1 } else { top };
+                let bottom = if bottom == 0 { self.rows } else { bottom };
+                self.full_scroll_region = top == 1 && bottom == self.rows;
+                self.invalidated = true;
+            }
+            'J' | 'K' | 'S' | 'T' | 'L' | 'M' | '@' | 'P' | 'X' | 't' => {
+                self.invalidated = true;
+            }
+            'h' | 'l' => {
+                if params.iter().any(|param| {
+                    !matches!(param.first().copied().unwrap_or(0), 4 | 20)
+                }) {
+                    self.invalidated = true;
+                }
+            }
+            'm' | 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'H' | 'f' | 'd'
+            | '`' | 'a' | 'c' | 'n' | 'q' | 's' | 'u' => {}
+            _ => self.invalidated = true,
+        }
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if ignore || !intermediates.is_empty() {
+            self.invalidated = true;
+        } else if byte == b'c' {
+            self.invalidated = true;
+            self.reset = true;
+            self.full_scroll_region = true;
+            self.alternate_screen = false;
+        } else if !matches!(byte, b'7' | b'8' | b'=' | b'>') {
+            self.invalidated = true;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -96,60 +287,9 @@ struct TerminalReplies {
     pending: Vec<u8>,
     app_requests: Vec<Vec<u8>>,
     dropped_primary_rows: usize,
-    ris_escape_pending: bool,
-    control_string: u8,
-    control_string_escape_pending: bool,
 }
 
 impl TerminalReplies {
-    fn observe_ris(&mut self, bytes: &[u8]) -> bool {
-        let mut found = false;
-        for &byte in bytes {
-            if self.control_string != 0 {
-                if self.control_string_escape_pending {
-                    self.control_string_escape_pending = false;
-                    if byte == b'\\' {
-                        self.control_string = 0;
-                        continue;
-                    }
-                    // vte ends a control string at ESC even when it is not
-                    // followed by ST. Process the following byte as the next
-                    // escape sequence instead of keeping stale string state.
-                    self.control_string = 0;
-                    self.ris_escape_pending = true;
-                } else if byte == 0x1b {
-                    self.control_string_escape_pending = true;
-                    continue;
-                } else if self.control_string == b']' && byte == 0x07 {
-                    self.control_string = 0;
-                    continue;
-                } else {
-                    continue;
-                }
-            }
-
-            if self.ris_escape_pending {
-                self.ris_escape_pending = false;
-                if byte == b'c' {
-                    found = true;
-                    continue;
-                }
-                if matches!(byte, b']' | b'P' | b'_' | b'^' | b'X') {
-                    self.control_string = byte;
-                    continue;
-                }
-                if byte == 0x1b {
-                    self.ris_escape_pending = true;
-                }
-                continue;
-            }
-
-            if byte == 0x1b {
-                self.ris_escape_pending = true;
-            }
-        }
-        found
-    }
     fn record_primary_eviction(&mut self, alternate_screen: bool) {
         if !alternate_screen {
             self.dropped_primary_rows = self.dropped_primary_rows.saturating_add(1);
@@ -215,6 +355,18 @@ struct VimSnapshot {
     history_len: usize,
     scrollback: usize,
     operator_pending: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_version: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    continuation_eligible: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_retained_history_start: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_retained_history_end: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    screen_start: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    screen_end: Option<usize>,
     operator_count_started: bool,
 }
 
@@ -227,6 +379,8 @@ struct SessionState {
     history_offsets: HashMap<u64, usize>,
     next_buffer: u64,
     layout_command_owner: Option<u64>,
+    state_revision: u64,
+    state_event_pending: bool,
 }
 struct Session {
     name: String,
@@ -279,6 +433,8 @@ pub(crate) fn run_server(args: &[std::ffi::OsString]) -> io::Result<()> {
             history_offsets: HashMap::new(),
             next_buffer: 2,
             layout_command_owner: None,
+            state_revision: 0,
+            state_event_pending: false,
         }),
         next_client: AtomicU64::new(1),
         shutdown: std::sync::atomic::AtomicBool::new(false),
@@ -380,6 +536,35 @@ fn parse_dimension(value: &std::ffi::OsStr) -> io::Result<u16> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid terminal size"))
 }
 
+fn update_row_identity(
+    epoch: &mut u64,
+    origin: &mut u64,
+    cache: &mut Option<crate::row_state::RowFrame>,
+    observer: &RowObserver,
+    explicitly_invalidated: bool,
+    alternate: bool,
+    scrolled_rows: usize,
+) -> bool {
+    let next_origin = if scrolled_rows == 0 {
+        Some(*origin)
+    } else {
+        u64::try_from(scrolled_rows)
+            .ok()
+            .and_then(|rows| (*origin).checked_add(rows))
+    };
+    let invalidated = explicitly_invalidated
+        || next_origin.is_none()
+        || (scrolled_rows > 0 && (!observer.classifier.full_scroll_region || alternate));
+    if invalidated {
+        *epoch = (*epoch).saturating_add(1);
+        *origin = 0;
+        *cache = None;
+    } else if let Some(next_origin) = next_origin {
+        *origin = next_origin;
+    }
+    invalidated
+}
+
 fn spawn_buffer(
     command: Vec<OsString>,
     cwd: &Path,
@@ -424,7 +609,12 @@ fn spawn_buffer(
             vim: crate::vim::Vim::new(),
             yank_flash_deadline: None,
             app_control: crate::vim_control::AppControl::default(),
+            last_vim_state: None,
             pending_input_owner: None,
+            row_epoch: 1,
+            row_cache: None,
+            row_origin: 0,
+            row_observer: RowObserver::default(),
         },
         reader,
     ))
@@ -441,16 +631,36 @@ fn spawn_output_reader(mut reader: Box<dyn Read + Send>, session: Arc<Session>, 
                         let old_alternate = buffer.parser.screen().alternate_screen();
                         let old_history_len = buffer.parser.screen().scrollback_len();
                         let had_search_matches = !buffer.vim.search_matches().is_empty();
-                        let ris = buffer.parser.callbacks_mut().observe_ris(&output[..length]);
+                        let rows = buffer.parser.screen().size().0.get();
+                        buffer.row_observer.classifier.alternate_screen = old_alternate;
+                        let observer_invalidated =
+                            buffer.row_observer.observe(&output[..length], rows);
+                        let ris = buffer.row_observer.classifier.reset;
                         buffer.parser.process(&output[..length]);
                         let history_len_changed =
                             buffer.parser.screen().scrollback_len() != old_history_len;
                         let dropped_rows =
                             std::mem::take(&mut buffer.parser.callbacks_mut().dropped_primary_rows);
-                        let mut terminal_state_changed = ris;
+                        let scrolled_rows = buffer
+                            .parser
+                            .screen()
+                            .scrollback_len()
+                            .saturating_sub(old_history_len)
+                            .saturating_add(dropped_rows);
+                        let alternate_changed =
+                            buffer.parser.screen().alternate_screen() != old_alternate;
+                        let row_invalidated = update_row_identity(
+                            &mut buffer.row_epoch,
+                            &mut buffer.row_origin,
+                            &mut buffer.row_cache,
+                            &buffer.row_observer,
+                            observer_invalidated || ris || alternate_changed,
+                            buffer.parser.screen().alternate_screen(),
+                            scrolled_rows,
+                        );
+                        let mut terminal_state_changed = row_invalidated;
                         {
                             let screen = buffer.parser.screen_mut();
-                            let alternate_changed = screen.alternate_screen() != old_alternate;
                             let dropped_rows = if screen.alternate_screen() {
                                 0
                             } else {
@@ -478,7 +688,29 @@ fn spawn_output_reader(mut reader: Box<dyn Read + Send>, session: Arc<Session>, 
                             payload.extend_from_slice(&buffer_id.to_be_bytes());
                             payload.extend_from_slice(&output[..length]);
                             broadcast(&mut state, Outgoing::BufferOutput(payload));
-
+                            let row_update = state
+                                .buffers
+                                .get_mut(&buffer_id)
+                                .and_then(|buffer| row_frame_bytes(buffer, buffer_id, false));
+                            if let Some((is_checkpoint, payloads)) = row_update {
+                                for payload in payloads {
+                                    broadcast(
+                                        &mut state,
+                                        if is_checkpoint {
+                                            Outgoing::RowCheckpoint(payload)
+                                        } else {
+                                            Outgoing::RowUpdate(payload)
+                                        },
+                                    );
+                                }
+                            } else {
+                                broadcast(
+                                    &mut state,
+                                    Outgoing::RowAttachError(
+                                        b"authoritative row screen exceeds supported checkpoint size".to_vec(),
+                                    ),
+                                );
+                            }
                             let history_offset =
                                 state.history_offsets.get(&buffer_id).copied().unwrap_or(0);
                             let publish_metadata =
@@ -506,6 +738,7 @@ fn spawn_output_reader(mut reader: Box<dyn Read + Send>, session: Arc<Session>, 
                         } else if app_control_changed {
                             send_vim_snapshot(&mut state, buffer_id);
                         }
+                        finish_state_event(&mut state);
                     } else {
                         break;
                     }
@@ -605,6 +838,7 @@ fn reserve_layout_command(session: &Session, client_id: u64) -> LayoutCommandGua
             for buffer_id in &cancelled {
                 send_vim_snapshot(&mut state, *buffer_id);
             }
+            finish_state_event(&mut state);
             state.layout_command_owner = Some(client_id);
             if !cancelled.is_empty() {
                 session.pending_input_changed.notify_all();
@@ -793,21 +1027,97 @@ fn flash_scrollback(flash: crate::vim::YankFlash, history_len: usize) -> usize {
     history_len.saturating_sub(flash.viewport_top)
 }
 fn send_vim_snapshot(state: &mut SessionState, id: u64) {
-    let Some(buffer) = state.buffers.get_mut(&id) else {
-        return;
+    let force_baseline = state
+        .clients
+        .values()
+        .any(|client| !client.vim_baselines.contains(&id));
+    let update = {
+        let Some(buffer) = state.buffers.get_mut(&id) else {
+            return;
+        };
+        let payload = vim_snapshot_payload(buffer, id, false);
+        let scrollback = buffer.vim.yank_flash().map_or_else(
+            || buffer.parser.screen().scrollback(),
+            |flash| flash_scrollback(flash, buffer.parser.screen().scrollback_len()),
+        );
+        state.history_offsets.insert(id, scrollback);
+        payload.and_then(|payload| {
+            let unchanged = buffer.last_vim_state.as_deref() == Some(payload.as_slice());
+            if unchanged && !force_baseline {
+                return None;
+            }
+            let delta = (!force_baseline)
+                .then(|| buffer.last_vim_state.as_deref())
+                .flatten()
+                .and_then(|previous| vim_cursor_delta(previous, &payload));
+            buffer.last_vim_state = Some(payload.clone());
+            Some(match delta {
+                Some(delta) => Outgoing::VimCursor(delta, payload),
+                None => Outgoing::VimState(payload),
+            })
+        })
     };
-    let payload = vim_snapshot_payload(buffer, id);
-    let scrollback = buffer.vim.yank_flash().map_or_else(
-        || buffer.parser.screen().scrollback(),
-        |flash| flash_scrollback(flash, buffer.parser.screen().scrollback_len()),
-    );
-    state.history_offsets.insert(id, scrollback);
-    if let Some(payload) = payload {
-        broadcast(state, Outgoing::VimState(payload));
+    if let Some(update) = update {
+        broadcast(state, update);
+        for client in state.clients.values_mut() {
+            client.vim_baselines.insert(id);
+        }
     }
 }
 
-fn vim_snapshot_payload(buffer: &mut Buffer, id: u64) -> Option<Vec<u8>> {
+
+fn vim_cursor_delta(previous: &[u8], current: &[u8]) -> Option<Vec<u8>> {
+    let mut before: serde_json::Value = serde_json::from_slice(previous).ok()?;
+    let mut after: serde_json::Value = serde_json::from_slice(current).ok()?;
+    let buffer = after.get("buffer")?.as_u64()?;
+    let row = after.get("cursor_row")?.as_u64()?;
+    let col = u16::try_from(after.get("cursor_col")?.as_u64()?).ok()?;
+    for view in [&mut before, &mut after] {
+        let fields = view.as_object_mut()?;
+        fields.remove("cursor_row");
+        fields.remove("cursor_col");
+    }
+    if before != after {
+        return None;
+    }
+    let mut payload = Vec::with_capacity(18);
+    payload.extend_from_slice(&buffer.to_be_bytes());
+    payload.extend_from_slice(&row.to_be_bytes());
+    payload.extend_from_slice(&col.to_be_bytes());
+    Some(payload)
+}
+
+fn initial_attach_requested(version: Option<u16>) -> bool {
+    matches!(version, Some(1 | 2))
+}
+
+fn row_attach_requested(version: Option<u16>) -> bool {
+    version == Some(2)
+}
+
+fn checkpoint_continuation_eligible(
+    mode: &str,
+    pending: bool,
+    app_control: bool,
+    has_selection: bool,
+    search_text: &str,
+    has_search_matches: bool,
+    scrollback: usize,
+) -> bool {
+    matches!(mode, "insert" | "normal")
+        && !pending
+        && !app_control
+        && !has_selection
+        && search_text.is_empty()
+        && !has_search_matches
+        && scrollback == 0
+}
+
+fn vim_snapshot_payload(
+    buffer: &mut Buffer,
+    id: u64,
+    include_checkpoint: bool,
+) -> Option<Vec<u8>> {
     let flash = buffer.vim.yank_flash();
     let (operator_pending, operator_count_started) = buffer
         .vim
@@ -833,6 +1143,8 @@ fn vim_snapshot_payload(buffer: &mut Buffer, id: u64) -> Option<Vec<u8>> {
     let top = history_len.saturating_sub(scrollback);
     let bottom = top + usize::from(rows.get()) - 1;
     let matches = visible_matches(&buffer.vim, top, bottom);
+    let has_search_matches = !buffer.vim.search_matches().is_empty();
+    let search_text = buffer.vim.search_text();
     let mode = vim_mode_name(buffer.vim.mode());
     let yank_selection = flash.map(|flash| {
         (
@@ -868,6 +1180,22 @@ fn vim_snapshot_payload(buffer: &mut Buffer, id: u64) -> Option<Vec<u8>> {
         history_len,
         scrollback,
         operator_pending,
+        checkpoint_version: include_checkpoint.then_some(1),
+        continuation_eligible: include_checkpoint.then(|| {
+            checkpoint_continuation_eligible(
+                mode,
+                buffer.vim.has_pending_sequence(),
+                buffer.app_control.is_enabled(),
+                selection.is_some(),
+                search_text,
+                has_search_matches,
+                scrollback,
+            )
+        }),
+        server_retained_history_start: include_checkpoint.then_some(0),
+        server_retained_history_end: include_checkpoint.then_some(history_len),
+        screen_start: include_checkpoint.then_some(history_len),
+        screen_end: include_checkpoint.then_some(history_len + usize::from(rows.get())),
         operator_count_started,
     })
     .ok()
@@ -923,6 +1251,7 @@ fn expire_yank_flashes(session: &Session) {
         send_vim_snapshot(&mut state, id);
         send_buffer_history_snapshots(&mut state, id);
     }
+    finish_state_event(&mut state);
 }
 
 fn enqueue_yank(state: &mut SessionState, client_id: u64, bytes: Vec<u8>) {
@@ -938,6 +1267,8 @@ fn enqueue_yank(state: &mut SessionState, client_id: u64, bytes: Vec<u8>) {
     {
         client.pending_yanks.push(bytes);
         client.snapshot_only.store(true, Ordering::Release);
+        client.refresh_pending.store(true, Ordering::Release);
+        let _ = client.sender.try_send(Outgoing::Refresh);
     }
 }
 fn flush_vim_pending(state: &mut SessionState, buffer_id: u64, client_id: u64) {
@@ -988,10 +1319,13 @@ fn prune_app_controls(session: &Session) {
     }
     if app_control_changed {
         session.pending_input_changed.notify_all();
+        finish_state_event(&mut state);
     }
 }
 
 fn broadcast(state: &mut SessionState, message: Outgoing) {
+    let revision = state.state_revision.checked_add(1).expect("state revision exhausted");
+    state.state_event_pending = true;
     let mut disconnected = Vec::new();
     for (&id, client) in &state.clients {
         if client.snapshot_only.load(Ordering::Acquire) {
@@ -1008,30 +1342,75 @@ fn broadcast(state: &mut SessionState, message: Outgoing) {
             }
             continue;
         }
-        let result = match &message {
-            Outgoing::BufferSnapshot(bytes) => client
-                .sender
-                .try_send(Outgoing::BufferSnapshot(bytes.clone())),
-            Outgoing::BufferOutput(bytes) => client
-                .sender
-                .try_send(Outgoing::BufferOutput(bytes.clone())),
-            Outgoing::VimState(bytes) => client.sender.try_send(Outgoing::VimState(bytes.clone())),
-            Outgoing::Yank(bytes) => client.sender.try_send(Outgoing::Yank(bytes.clone())),
-            Outgoing::Layout(bytes) => client.sender.try_send(Outgoing::Layout(bytes.clone())),
-            Outgoing::Refresh => client.sender.try_send(Outgoing::Refresh),
-            Outgoing::HistorySnapshot(bytes) => client
-                .sender
-                .try_send(Outgoing::HistorySnapshot(bytes.clone())),
-            Outgoing::InputAck(sequence) => client.sender.try_send(Outgoing::InputAck(*sequence)),
-            Outgoing::Close => client.sender.try_send(Outgoing::Close),
+        let marker_result = if client.state_sync {
+            client.sender.try_send(Outgoing::Revision(revision))
+        } else {
+            Ok(())
         };
-        match result {
-            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
-            Err(TrySendError::Full(_)) => {
-                client.snapshot_only.store(true, Ordering::Release);
-                client.refresh_pending.store(false, Ordering::Release);
-                crate::debug_log(format_args!("client switched to snapshot-only client={id}"));
-            }
+        let result = match marker_result {
+            Err(error) => Err(error),
+            Ok(()) => match &message {
+                Outgoing::BufferSnapshot(bytes) if !client.row_attach => client
+                    .sender
+                    .try_send(Outgoing::BufferSnapshot(bytes.clone())),
+                Outgoing::BufferOutput(bytes) if !client.row_attach => client
+                    .sender
+                    .try_send(Outgoing::BufferOutput(bytes.clone())),
+                Outgoing::RowCheckpoint(bytes) if client.row_attach => client
+                    .sender
+                    .try_send(Outgoing::RowCheckpoint(bytes.clone())),
+                Outgoing::RowUpdate(bytes) if client.row_attach => client
+                    .sender
+                    .try_send(Outgoing::RowUpdate(bytes.clone())),
+                Outgoing::RowAttachError(bytes) if client.row_attach => client
+                    .sender
+                    .try_send(Outgoing::RowAttachError(bytes.clone())),
+                Outgoing::VimState(bytes) => {
+                    client.sender.try_send(Outgoing::VimState(bytes.clone()))
+                }
+                Outgoing::VimCursor(delta, full) => {
+                    if client.state_sync {
+                        client.sender.try_send(Outgoing::VimCursor(
+                            delta.clone(),
+                            full.clone(),
+                        ))
+                    } else {
+                        client.sender.try_send(Outgoing::VimState(full.clone()))
+                    }
+                }
+                Outgoing::InitialCheckpoint(bytes) => client
+                    .sender
+                    .try_send(Outgoing::InitialCheckpoint(bytes.clone())),
+                Outgoing::Yank(bytes) => client.sender.try_send(Outgoing::Yank(bytes.clone())),
+                Outgoing::Layout(bytes) => client.sender.try_send(Outgoing::Layout(bytes.clone())),
+                Outgoing::Refresh => client.sender.try_send(Outgoing::Refresh),
+                Outgoing::HistorySnapshot(bytes) => client
+                    .sender
+                    .try_send(Outgoing::HistorySnapshot(bytes.clone())),
+                Outgoing::InputAck(sequence, ack_revision, revisioned) => {
+                    client.sender.try_send(Outgoing::InputAck(
+                        *sequence,
+                        *ack_revision,
+                        *revisioned && client.state_sync,
+                    ))
+                }
+                Outgoing::Revision(_)
+                | Outgoing::CheckpointStart
+                | Outgoing::CheckpointEnd(_)
+                | Outgoing::StateEventEnd(_)
+                | Outgoing::BufferSnapshot(_)
+                | Outgoing::BufferOutput(_)
+                | Outgoing::RowCheckpoint(_)
+                | Outgoing::RowUpdate(_)
+                | Outgoing::RowAttachError(_) => Ok(()),
+                Outgoing::Close => client.sender.try_send(Outgoing::Close),
+            },
+        };
+        if let Err(TrySendError::Full(_)) = result {
+            client.snapshot_only.store(true, Ordering::Release);
+            client.refresh_pending.store(false, Ordering::Release);
+            let _ = client.sender.try_send(Outgoing::Refresh);
+            crate::debug_log(format_args!("client switched to snapshot-only client={id}"));
         }
     }
     for id in disconnected {
@@ -1039,16 +1418,64 @@ fn broadcast(state: &mut SessionState, message: Outgoing) {
     }
 }
 
+
+fn finish_state_event(state: &mut SessionState) {
+    if !state.state_event_pending {
+        return;
+    }
+    state.state_revision = state.state_revision.checked_add(1).expect("state revision exhausted");
+    state.state_event_pending = false;
+    let revision = state.state_revision;
+    for client in state.clients.values() {
+        if !client.state_sync {
+            continue;
+        }
+        if let Err(TrySendError::Full(_)) =
+            client.sender.try_send(Outgoing::StateEventEnd(revision))
+        {
+            client.snapshot_only.store(true, Ordering::Release);
+            client.refresh_pending.store(true, Ordering::Release);
+            let _ = client.sender.try_send(Outgoing::Refresh);
+        }
+    }
+}
 fn acknowledge_input(state: &mut SessionState, id: u64, input_seq: u64) {
+    finish_state_event(state);
+    let revision = state.state_revision;
     let Some(client) = state.clients.get_mut(&id) else {
         return;
     };
     client.last_input_seq = Some(client.last_input_seq.unwrap_or(0).max(input_seq));
-    match client.sender.try_send(Outgoing::InputAck(input_seq)) {
+    if client.state_sync {
+        match client.sender.try_send(Outgoing::Revision(revision)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                client.snapshot_only.store(true, Ordering::Release);
+                client.refresh_pending.store(true, Ordering::Release);
+                let _ = client.sender.try_send(Outgoing::Refresh);
+                return;
+            }
+            Err(TrySendError::Disconnected(_)) => return,
+        }
+    }
+    match client
+        .sender
+        .try_send(Outgoing::InputAck(input_seq, revision, client.state_sync))
+    {
+        Ok(()) if client.state_sync => {
+            if let Err(TrySendError::Full(_)) =
+                client.sender.try_send(Outgoing::StateEventEnd(revision))
+            {
+                client.snapshot_only.store(true, Ordering::Release);
+                client.refresh_pending.store(true, Ordering::Release);
+                let _ = client.sender.try_send(Outgoing::Refresh);
+            }
+        }
         Ok(()) => {}
         Err(TrySendError::Full(_)) => {
             client.snapshot_only.store(true, Ordering::Release);
             client.refresh_pending.store(true, Ordering::Release);
+            let _ = client.sender.try_send(Outgoing::Refresh);
         }
         Err(TrySendError::Disconnected(_)) => {}
     }
@@ -1118,7 +1545,12 @@ fn attach_client(
     let snapshot_only = Arc::new(AtomicBool::new(false));
     let refresh_pending = Arc::new(AtomicBool::new(false));
     let output_stream = stream.try_clone()?;
-    write_response(&stream, &identity_response(&session.name))?;
+    let mut response = identity_response(&session.name);
+    response.initial_attach_version = request.initial_attach_version.filter(|version| matches!(version, 1 | 2));
+    response.state_revision_version = request
+        .state_revision_version
+        .filter(|version| *version == 2);
+    write_response(&stream, &response)?;
 
     {
         let mut state = lock_state(&session);
@@ -1130,6 +1562,10 @@ fn attach_client(
                 rows,
                 cols,
                 resize_step: request.resize_step.clamp(1, 50),
+                initial_attach: initial_attach_requested(request.initial_attach_version),
+                row_attach: row_attach_requested(request.initial_attach_version),
+                state_sync: request.state_revision_version == Some(2),
+                vim_baselines: HashSet::new(),
                 snapshot_only: Arc::clone(&snapshot_only),
                 refresh_pending: Arc::clone(&refresh_pending),
                 last_input_seq: None,
@@ -1139,6 +1575,7 @@ fn attach_client(
         resize_visible_buffers(&mut state);
         send_layout_to_client(&mut state, id);
         send_visible_buffer_snapshots(&mut state);
+        send_initial_checkpoints(&mut state, id);
     }
     let output_session = Arc::clone(&session);
     thread::spawn(move || {
@@ -1228,6 +1665,7 @@ fn attach_client(
                 if released_pending_input {
                     session.pending_input_changed.notify_all();
                 }
+                finish_state_event(&mut state);
                 if let Some(input_seq) = input_seq {
                     acknowledge_input(&mut state, id, input_seq);
                 }
@@ -1244,8 +1682,19 @@ fn attach_client(
                 if released_pending_input {
                     session.pending_input_changed.notify_all();
                 }
+                finish_state_event(&mut state);
                 if let Some(input_seq) = input_seq {
                     acknowledge_input(&mut state, id, input_seq);
+                }
+            }
+            STATE_RESYNC if payload.is_empty() => {
+                let state = lock_state(&session);
+                if let Some(client) = state.clients.get(&id) {
+                    if client.state_sync {
+                        client.snapshot_only.store(true, Ordering::Release);
+                        client.refresh_pending.store(true, Ordering::Release);
+                        let _ = client.sender.try_send(Outgoing::Refresh);
+                    }
                 }
             }
             RESIZE if payload.len() == 4 => {
@@ -1280,6 +1729,7 @@ fn attach_client(
                 send_vim_snapshot(&mut state, buffer);
                 state.history_offsets.insert(buffer, offset);
                 send_buffer_history_snapshots(&mut state, buffer);
+                finish_state_event(&mut state);
             }
             NEW_BUFFER if payload.is_empty() => create_buffer(&session),
             CLOSE_BUFFER if payload.is_empty() => close_active_buffer(&session),
@@ -1331,6 +1781,7 @@ fn attach_client(
         for buffer_id in &released_buffers {
             send_vim_snapshot(&mut state, *buffer_id);
         }
+        finish_state_event(&mut state);
         if !released_buffers.is_empty() {
             session.pending_input_changed.notify_all();
         }
@@ -1447,6 +1898,7 @@ fn reorder_buffer(session: &Session, right: bool) {
     }
     state.order.swap(index, destination);
     send_layout(&mut state);
+    finish_state_event(&mut state);
 }
 
 fn split_focused(session: &Session, axis: Axis) {
@@ -1474,6 +1926,7 @@ fn focus_window(session: &Session, encoded_direction: u8) {
     let mut state = lock_state(session);
     if state.layout.focus_direction(direction) {
         send_layout(&mut state);
+        finish_state_event(&mut state);
     }
 }
 
@@ -1517,7 +1970,14 @@ fn send_layout(state: &mut SessionState) {
 fn send_layout_to_client(state: &mut SessionState, id: u64) {
     let snapshot = state.layout.snapshot(&state.order, &state.buffer_names);
     if let Some(client) = state.clients.get(&id) {
-        let _ = client.sender.try_send(Outgoing::Layout(snapshot));
+        if client.state_sync {
+            let revision = state.state_revision;
+            let _ = client.sender.try_send(Outgoing::Revision(revision));
+            let _ = client.sender.try_send(Outgoing::Layout(snapshot));
+            let _ = client.sender.try_send(Outgoing::StateEventEnd(revision));
+        } else {
+            let _ = client.sender.try_send(Outgoing::Layout(snapshot));
+        }
     }
 }
 fn rename_buffer(session: &Session, payload: &[u8]) {
@@ -1543,6 +2003,208 @@ fn rename_buffer(session: &Session, payload: &[u8]) {
     };
     state.buffer_names.insert(target, name);
     send_layout(&mut state);
+    finish_state_event(&mut state);
+}
+fn extract_row_records(
+    screen: &vt100::Screen,
+    origin: u64,
+) -> Option<Vec<crate::row_state::RowRecord>> {
+    let (rows, cols) = screen.size();
+    let cell_count = usize::from(rows.get()).checked_mul(usize::from(cols.get()))?;
+    let mut encoded_upper_bound = cell_count
+        .checked_mul(48)?
+        .checked_add(usize::from(rows.get()).checked_mul(64)?)?;
+    if encoded_upper_bound > crate::row_state::MAX_ROW_FRAME_BYTES {
+        return None;
+    }
+    let mut records = Vec::with_capacity(usize::from(rows.get()));
+    for row in 0..rows.get() {
+        let mut cells = Vec::with_capacity(usize::from(cols.get()));
+        for col in 0..cols.get() {
+            let cell = screen.cell(row, col)?;
+            let color = |color| match color {
+                vt100::Color::Default => crate::row_state::ColorRecord::Default,
+                vt100::Color::Idx(value) => crate::row_state::ColorRecord::Indexed(value),
+                vt100::Color::Rgb(red, green, blue) => {
+                    crate::row_state::ColorRecord::Rgb(red, green, blue)
+                }
+            };
+            encoded_upper_bound = encoded_upper_bound
+                .checked_add(cell.contents().len().checked_mul(6)?)?;
+            if encoded_upper_bound > crate::row_state::MAX_ROW_FRAME_BYTES {
+                return None;
+            }
+            cells.push(crate::row_state::CellRecord {
+                contents: cell.contents().to_owned(),
+                wide: cell.is_wide(),
+                continuation: cell.is_wide_continuation(),
+                foreground: color(cell.fgcolor()),
+                background: color(cell.bgcolor()),
+                bold: cell.bold(),
+                dim: cell.dim(),
+                italic: cell.italic(),
+                underline: cell.underline(),
+                inverse: cell.inverse(),
+            });
+        }
+        records.push(crate::row_state::RowRecord {
+            id: origin.checked_add(u64::from(row))?,
+            index: row,
+            wrapped: screen.row_wrapped(row),
+            start_col: 0,
+            cells,
+        });
+    }
+    Some(records)
+}
+fn changed_row_frame(
+    mut current: crate::row_state::RowFrame,
+    previous: &crate::row_state::RowFrame,
+) -> crate::row_state::RowFrame {
+    current.checkpoint = false;
+    let mut updates = Vec::new();
+    for row in current.cells.drain(..) {
+        let old = row
+            .id
+            .checked_sub(previous.origin)
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| previous.cells.get(index))
+            .filter(|old| old.id == row.id);
+        let Some(old) = old else {
+            // Newly exposed identities have no client-side row to inherit.
+            updates.push(row);
+            continue;
+        };
+        if old.cells.len() != row.cells.len() {
+            updates.push(row);
+            continue;
+        }
+        let before = updates.len();
+        let mut col = 0;
+        while col < row.cells.len() {
+            if row.cells[col] == old.cells[col] {
+                col += 1;
+                continue;
+            }
+            let start = col;
+            while col < row.cells.len() && row.cells[col] != old.cells[col] {
+                col += 1;
+            }
+            updates.push(crate::row_state::RowRecord {
+                id: row.id,
+                index: row.index,
+                wrapped: row.wrapped,
+                start_col: start as u16,
+                cells: row.cells[start..col].to_vec(),
+            });
+        }
+        if updates.len() == before && old.wrapped != row.wrapped {
+            updates.push(crate::row_state::RowRecord {
+                id: row.id,
+                index: row.index,
+                wrapped: row.wrapped,
+                start_col: 0,
+                cells: Vec::new(),
+            });
+        }
+    }
+    current.cells = updates;
+    current
+}
+
+pub(crate) fn encode_row_frame_parts(
+    frame: crate::row_state::RowFrame,
+) -> Option<Vec<Vec<u8>>> {
+    use crate::row_state::{MAX_ROW_FRAME_BYTES, ROW_FRAME_PART_BYTES, RowFramePart};
+    let bytes = crate::row_state::encode_row_frame(&frame)?;
+    if bytes.len() > MAX_ROW_FRAME_BYTES {
+        return None;
+    }
+    let count = bytes.len().div_ceil(ROW_FRAME_PART_BYTES).max(1);
+    let parts = u32::try_from(count).ok()?;
+    let mut payloads = Vec::with_capacity(count);
+    for (part, chunk) in bytes.chunks(ROW_FRAME_PART_BYTES).enumerate() {
+        let envelope = RowFramePart {
+            buffer: frame.buffer,
+            epoch: frame.epoch,
+            part: u32::try_from(part).ok()?,
+            parts,
+            data: chunk.to_vec(),
+        };
+        let payload = envelope.encode();
+        if payload.len() > MAX_FRAME {
+            return None;
+        }
+        payloads.push(payload);
+    }
+    Some(payloads)
+}
+fn row_frame_from_screen(
+    screen: &vt100::Screen,
+    id: u64,
+    epoch: u64,
+    checkpoint: bool,
+) -> Option<crate::row_state::RowFrame> {
+    row_frame_with_origin(screen, id, epoch, 0, checkpoint)
+}
+
+fn row_frame_with_origin(
+    screen: &vt100::Screen,
+    id: u64,
+    epoch: u64,
+    origin: u64,
+    checkpoint: bool,
+) -> Option<crate::row_state::RowFrame> {
+    let (rows, cols) = screen.size();
+    let (cursor_row, cursor_col) = screen.cursor_position();
+    Some(crate::row_state::RowFrame {
+        buffer: id,
+        epoch,
+        origin,
+        rows: rows.get(),
+        cols: cols.get(),
+        alternate: screen.alternate_screen(),
+        cursor_row,
+        cursor_col,
+        cursor_visible: !screen.hide_cursor(),
+        bracketed_paste: screen.bracketed_paste(),
+        checkpoint,
+        cells: extract_row_records(screen, origin)?,
+    })
+}
+
+fn row_frame_bytes(
+    buffer: &mut Buffer,
+    id: u64,
+    checkpoint: bool,
+) -> Option<(bool, Vec<Vec<u8>>)> {
+    let screen = buffer.parser.screen_mut();
+    let saved_scrollback = screen.scrollback();
+    screen.set_scrollback(0);
+    let (rows, cols) = screen.size();
+    let alternate = screen.alternate_screen();
+    let structural_change = buffer.row_cache.as_ref().is_some_and(|old| {
+        old.rows != rows.get() || old.cols != cols.get() || old.alternate != alternate
+    });
+    if structural_change {
+        buffer.row_epoch = buffer.row_epoch.saturating_add(1);
+        buffer.row_origin = 0;
+    }
+    let checkpoint = checkpoint || structural_change || buffer.row_cache.is_none();
+    let current = row_frame_with_origin(
+        screen,
+        id,
+        buffer.row_epoch,
+        buffer.row_origin,
+        checkpoint,
+    );
+    screen.set_scrollback(saved_scrollback);
+    let mut current = current?;
+    let previous = buffer.row_cache.replace(current.clone());
+    if !checkpoint {
+        current = changed_row_frame(current, previous.as_ref()?);
+    }
+    Some((checkpoint, encode_row_frame_parts(current)?))
 }
 fn send_visible_buffer_snapshots(state: &mut SessionState) {
     let snapshots: Vec<_> = state
@@ -1564,12 +2226,12 @@ fn send_visible_buffer_snapshots(state: &mut SessionState) {
                     contents.extend_from_slice(b"\x1b[?2004h");
                 }
                 screen.set_scrollback(saved_scrollback);
-                (id, rows.get(), cols.get(), contents)
+(id, rows.get(), cols.get(), contents, row_frame_bytes(buffer, id, true))
             })
         })
         .collect();
 
-    for (id, rows, cols, contents) in snapshots {
+    for (id, rows, cols, contents, row_frame) in snapshots {
         let mut offset = 0;
         let mut first = true;
         loop {
@@ -1591,11 +2253,79 @@ fn send_visible_buffer_snapshots(state: &mut SessionState) {
             offset = end;
             first = false;
         }
+        if let Some((_, payloads)) = row_frame {
+            for payload in payloads {
+                broadcast(state, Outgoing::RowCheckpoint(payload));
+            }
+        } else {
+            broadcast(
+                state,
+                Outgoing::RowAttachError(
+                    b"authoritative row screen exceeds supported checkpoint size".to_vec(),
+                ),
+            );
+        }
     }
     let ids: Vec<_> = state.layout.visible_buffer_ids().into_iter().collect();
     for id in ids {
         send_vim_snapshot(state, id);
         send_buffer_history_snapshots(state, id);
+    }
+    finish_state_event(state);
+}
+fn send_initial_checkpoints(state: &mut SessionState, client_id: u64) {
+    let Some(client) = state.clients.get(&client_id) else {
+        return;
+    };
+    let initial_attach = client.initial_attach;
+    let state_sync = client.state_sync;
+    if initial_attach {
+        let payloads: Vec<_> = state
+            .layout
+            .visible_buffer_ids()
+            .into_iter()
+            .filter_map(|id| {
+                state
+                    .buffers
+                    .get_mut(&id)
+                    .and_then(|buffer| vim_snapshot_payload(buffer, id, true))
+            })
+            .collect();
+        let revision = state.state_revision;
+        let Some(client) = state.clients.get_mut(&client_id) else {
+            return;
+        };
+        if state_sync {
+            if let Err(TrySendError::Full(_)) =
+                client.sender.try_send(Outgoing::Revision(revision))
+            {
+                client.snapshot_only.store(true, Ordering::Release);
+                client.refresh_pending.store(true, Ordering::Release);
+                let _ = client.sender.try_send(Outgoing::Refresh);
+            }
+        }
+        for payload in payloads {
+            if let Err(TrySendError::Full(_)) =
+                client.sender.try_send(Outgoing::InitialCheckpoint(payload))
+            {
+                client.snapshot_only.store(true, Ordering::Release);
+                client.refresh_pending.store(true, Ordering::Release);
+                let _ = client.sender.try_send(Outgoing::Refresh);
+                break;
+            }
+        }
+    }
+    if state_sync {
+        let revision = state.state_revision;
+        if let Some(client) = state.clients.get(&client_id) {
+            if let Err(TrySendError::Full(_)) =
+                client.sender.try_send(Outgoing::CheckpointEnd(revision))
+            {
+                client.snapshot_only.store(true, Ordering::Release);
+                client.refresh_pending.store(true, Ordering::Release);
+                let _ = client.sender.try_send(Outgoing::Refresh);
+            }
+        }
     }
 }
 
@@ -1619,17 +2349,8 @@ fn send_buffer_history_snapshots(state: &mut SessionState, buffer_id: u64) {
     let Some(chunks) = history_snapshot(state, buffer_id, requested_offset) else {
         return;
     };
-    for client in state.clients.values() {
-        for payload in &chunks {
-            if let Err(TrySendError::Full(_)) = client
-                .sender
-                .try_send(Outgoing::HistorySnapshot(payload.clone()))
-            {
-                client.snapshot_only.store(true, Ordering::Release);
-                client.refresh_pending.store(false, Ordering::Release);
-                break;
-            }
-        }
+    for payload in chunks {
+        broadcast(state, Outgoing::HistorySnapshot(payload));
     }
 }
 
@@ -1680,6 +2401,11 @@ fn resize_visible_buffers(state: &mut SessionState) {
             continue;
         }
         if !screen_matches {
+            buffer.row_epoch = buffer.row_epoch.saturating_add(1);
+            buffer.row_origin = 0;
+            buffer.row_cache = None;
+            buffer.row_observer.classifier.rows = rows;
+            buffer.row_observer.classifier.full_scroll_region = true;
             let screen = buffer.parser.screen_mut();
             let old_scrollback = screen.scrollback();
             let old_top = screen.scrollback_len().saturating_sub(old_scrollback);
@@ -1823,11 +2549,32 @@ fn write_message(stream: &mut UnixStream, message: Outgoing) -> io::Result<()> {
     match message {
         Outgoing::BufferSnapshot(bytes) => write_frame(stream, BUFFER_SNAPSHOT, &bytes),
         Outgoing::BufferOutput(bytes) => write_frame(stream, BUFFER_OUTPUT, &bytes),
+        Outgoing::RowCheckpoint(bytes) => write_frame(stream, ROW_CHECKPOINT, &bytes),
+        Outgoing::RowUpdate(bytes) => write_frame(stream, ROW_UPDATE, &bytes),
+        Outgoing::RowAttachError(bytes) => write_frame(stream, ROW_ATTACH_ERROR, &bytes),
         Outgoing::Yank(bytes) => write_frame(stream, YANK, &bytes),
-        Outgoing::InputAck(sequence) => write_frame(stream, INPUT_ACK, &sequence.to_be_bytes()),
+        Outgoing::InputAck(sequence, revision, true) => {
+            let mut payload = [0; 16];
+            payload[..8].copy_from_slice(&sequence.to_be_bytes());
+            payload[8..].copy_from_slice(&revision.to_be_bytes());
+            write_frame(stream, INPUT_ACK, &payload)
+        }
+        Outgoing::InputAck(sequence, _, false) => write_frame(stream, INPUT_ACK, &sequence.to_be_bytes()),
         Outgoing::Layout(snapshot) => write_frame(stream, WINDOW_STATE, &snapshot),
         Outgoing::HistorySnapshot(bytes) => write_frame(stream, HISTORY_SNAPSHOT, &bytes),
         Outgoing::VimState(bytes) => write_frame(stream, VIM_STATE, &bytes),
+        Outgoing::VimCursor(bytes, _) => write_frame(stream, VIM_CURSOR, &bytes),
+        Outgoing::InitialCheckpoint(bytes) => write_frame(stream, INITIAL_CHECKPOINT, &bytes),
+        Outgoing::Revision(revision) => {
+            write_frame(stream, STATE_REVISION, &revision.to_be_bytes())
+        }
+        Outgoing::CheckpointStart => write_frame(stream, STATE_CHECKPOINT_START, &[]),
+        Outgoing::CheckpointEnd(revision) => {
+            write_frame(stream, STATE_CHECKPOINT_END, &revision.to_be_bytes())
+        }
+        Outgoing::StateEventEnd(revision) => {
+            write_frame(stream, STATE_EVENT_END, &revision.to_be_bytes())
+        }
         Outgoing::Refresh => Ok(()),
         Outgoing::Close => write_frame(stream, CLOSE, &[]),
     }
@@ -1882,10 +2629,23 @@ fn write_recovery_snapshot(
                 refresh_pending.store(false, Ordering::Release);
             }
             Err(mpsc::TryRecvError::Empty) => {
+                let state = lock_state(session);
                 if refresh_pending.load(Ordering::Acquire) {
                     continue;
                 }
-                return Ok(());
+                match receiver.try_recv() {
+                    Ok(Outgoing::Yank(bytes)) => dequeued_yanks.push(bytes),
+                    Ok(Outgoing::Close) => return write_frame(stream, CLOSE, &[]),
+                    Ok(_) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        if let Some(client) = state.clients.get(&id) {
+                            client.snapshot_only.store(false, Ordering::Release);
+                        }
+                        return Ok(());
+                    }
+                }
+                refresh_pending.store(false, Ordering::Release);
             }
             Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
         }
@@ -1909,15 +2669,29 @@ fn prepend_queued_yanks(
 }
 
 fn recovery_snapshot(state: &mut SessionState, client_id: u64) -> Vec<Outgoing> {
-    let mut messages = vec![Outgoing::Layout(
+    let revision = state.state_revision;
+    let state_sync = state
+        .clients
+        .get(&client_id)
+        .is_some_and(|client| client.state_sync);
+    let mut messages = Vec::new();
+    if state_sync {
+        messages.push(Outgoing::CheckpointStart);
+        messages.push(Outgoing::Revision(revision));
+    }
+    messages.push(Outgoing::Layout(
         state.layout.snapshot(&state.order, &state.buffer_names),
-    )];
+    ));
     let pending_yanks = state
         .clients
         .get_mut(&client_id)
         .map(|client| std::mem::take(&mut client.pending_yanks))
         .unwrap_or_default();
     messages.extend(pending_yanks.into_iter().map(Outgoing::Yank));
+    let row_attach = state
+        .clients
+        .get(&client_id)
+        .is_some_and(|client| client.row_attach);
     let mut seen = HashSet::new();
     for buffer_id in state.layout.visible_buffer_ids() {
         if !seen.insert(buffer_id) {
@@ -1939,6 +2713,7 @@ fn recovery_snapshot(state: &mut SessionState, client_id: u64) -> Vec<Outgoing> 
             contents.extend_from_slice(b"\x1b[?2004h");
         }
         screen.set_scrollback(saved_scrollback);
+        let row_frame = row_frame_bytes(buffer, buffer_id, true);
         let mut offset = 0;
         let mut first = true;
         loop {
@@ -1948,34 +2723,64 @@ fn recovery_snapshot(state: &mut SessionState, client_id: u64) -> Vec<Outgoing> 
             payload.extend_from_slice(&rows.get().to_be_bytes());
             payload.extend_from_slice(&cols.get().to_be_bytes());
             payload.extend_from_slice(&contents[offset..end]);
-            messages.push(if first {
-                Outgoing::BufferSnapshot(payload)
-            } else {
-                Outgoing::BufferOutput(payload)
-            });
+            if !row_attach {
+                messages.push(if first {
+                    Outgoing::BufferSnapshot(payload)
+                } else {
+                    Outgoing::BufferOutput(payload)
+                });
+            }
             if end == contents.len() {
                 break;
             }
             offset = end;
             first = false;
         }
+        if row_attach {
+            if let Some((_, payloads)) = row_frame {
+                messages.extend(payloads.into_iter().map(Outgoing::RowCheckpoint));
+            } else {
+                messages.push(Outgoing::RowAttachError(
+                    b"authoritative row screen exceeds supported checkpoint size".to_vec(),
+                ));
+            }
+        }
         let vim_payload = state
             .buffers
             .get_mut(&buffer_id)
-            .and_then(|buffer| vim_snapshot_payload(buffer, buffer_id));
+            .and_then(|buffer| vim_snapshot_payload(buffer, buffer_id, false));
         if let Some(payload) = vim_payload {
             messages.push(Outgoing::VimState(payload));
+            if let Some(client) = state.clients.get_mut(&client_id) {
+                client.vim_baselines.insert(buffer_id);
+            }
         }
         if let Some(&history_offset) = state.history_offsets.get(&buffer_id) {
             if let Some(chunks) = history_snapshot(state, buffer_id, history_offset) {
                 messages.extend(chunks.into_iter().map(Outgoing::HistorySnapshot));
             }
         }
+        if state
+            .clients
+            .get(&client_id)
+            .is_some_and(|client| client.initial_attach)
+        {
+            if let Some(checkpoint) = state
+                .buffers
+                .get_mut(&buffer_id)
+                .and_then(|buffer| vim_snapshot_payload(buffer, buffer_id, true))
+            {
+                messages.push(Outgoing::InitialCheckpoint(checkpoint));
+            }
+        }
     }
     for buffer_id in hidden_buffer_ids(state.buffers.keys().copied(), &seen) {
         if let Some(buffer) = state.buffers.get_mut(&buffer_id) {
-            if let Some(payload) = vim_snapshot_payload(buffer, buffer_id) {
+            if let Some(payload) = vim_snapshot_payload(buffer, buffer_id, false) {
                 messages.push(Outgoing::VimState(payload));
+                if let Some(client) = state.clients.get_mut(&client_id) {
+                    client.vim_baselines.insert(buffer_id);
+                }
             }
         }
     }
@@ -1984,7 +2789,10 @@ fn recovery_snapshot(state: &mut SessionState, client_id: u64) -> Vec<Outgoing> 
         .get(&client_id)
         .and_then(|client| client.last_input_seq)
     {
-        messages.push(Outgoing::InputAck(sequence));
+        messages.push(Outgoing::InputAck(sequence, revision, state_sync));
+    }
+    if state_sync {
+        messages.push(Outgoing::CheckpointEnd(revision));
     }
     messages
 }
@@ -2134,6 +2942,8 @@ fn identity_response(name: &str) -> Response {
         supports_resize_step: true,
         supports_vim_protocol: true,
         supports_input_ack: true,
+        initial_attach_version: Some(1),
+        state_revision_version: Some(2),
     }
 }
 
@@ -2147,6 +2957,8 @@ fn error_response(error: &str) -> Response {
         supports_resize_step: true,
         supports_vim_protocol: true,
         supports_input_ack: false,
+        initial_attach_version: Some(1),
+        state_revision_version: None,
     }
 }
 
@@ -2180,7 +2992,1115 @@ pub(crate) fn read_frame(reader: &mut impl Read) -> io::Result<Option<(u8, Vec<u
 #[cfg(test)]
 mod history_tests {
     use super::*;
+    #[test]
+    fn ordinary_scrolls_use_compact_identity_deltas_through_scrollback_eviction() {
+        let mut parser = vt100::Parser::new_with_callbacks(
+            NonZeroU16::new(3).unwrap(),
+            NonZeroU16::new(8).unwrap(),
+            1,
+            TerminalReplies::default(),
+        );
+        parser.process(b"ROW0\r\nROW1\r\nROW2");
+        let mut observer = RowObserver::default();
+        let mut epoch = 1;
+        let mut origin = 0;
+        let mut cache = Some(row_frame_from_screen(parser.screen(), 1, epoch, true).unwrap());
+        let mut renderer = crate::render::Renderer::default();
+        for part in encode_row_frame_parts(cache.as_ref().unwrap().clone()).unwrap() {
+            renderer.apply_frame(ROW_CHECKPOINT, &part).unwrap();
+        }
 
+        for (output, expected_text, expected_evictions) in
+            [(b"\r\nNEW1".as_slice(), "NEW1", 0_usize), (b"\r\nNEW2".as_slice(), "NEW2", 1_usize)]
+        {
+            let old_history_len = parser.screen().scrollback_len();
+            let invalidated = observer.observe(output, 3);
+            parser.process(output);
+            let evicted = std::mem::take(&mut parser.callbacks_mut().dropped_primary_rows);
+            assert_eq!(evicted, expected_evictions);
+            let scrolled_rows = parser
+                .screen()
+                .scrollback_len()
+                .saturating_sub(old_history_len)
+                .saturating_add(evicted);
+            assert_eq!(scrolled_rows, 1);
+            assert!(!update_row_identity(
+                &mut epoch,
+                &mut origin,
+                &mut cache,
+                &observer,
+                invalidated,
+                parser.screen().alternate_screen(),
+                scrolled_rows,
+            ));
+
+            let current =
+                row_frame_with_origin(parser.screen(), 1, epoch, origin, false).unwrap();
+            let delta = changed_row_frame(
+                current.clone(),
+                cache.as_ref().expect("normal scroll retains the cache"),
+            );
+            assert!(!delta.checkpoint);
+            assert_eq!(delta.origin, origin);
+            assert_eq!(delta.cells.len(), 1);
+            assert_eq!(delta.cells[0].index, 2);
+            assert_eq!(delta.cells[0].id, origin + 2);
+            assert_eq!(delta.cells[0].start_col, 0);
+            assert_eq!(delta.cells[0].cells.len(), 8);
+            for part in encode_row_frame_parts(delta).unwrap() {
+                renderer.apply_frame(ROW_UPDATE, &part).unwrap();
+            }
+            let rendered = renderer.test_row_screen(1).unwrap();
+            assert_eq!(rendered.origin, current.origin);
+            assert_eq!(rendered.cells, current.cells);
+            let last_row: String = current.cells[2]
+                .cells
+                .iter()
+                .map(|cell| cell.contents.as_str())
+                .collect();
+            assert!(last_row.contains(expected_text));
+            assert_eq!(parser.screen().scrollback_len(), 1);
+            cache = Some(current);
+        }
+        assert_eq!(origin, 2);
+        assert_eq!(renderer.test_row_screen(1).unwrap().origin, 2);
+        assert_eq!(
+            renderer.test_row_screen(1).unwrap().cells.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![2_u64, 3, 4]
+        );
+    }
+
+    #[test]
+    fn primary_scroll_identity_tracks_rows_across_scrollback_eviction() {
+        let mut parser = vt100::Parser::new_with_callbacks(
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU16::new(16).unwrap(),
+            1,
+            TerminalReplies::default(),
+        );
+        let mut observer = RowObserver::default();
+        let mut epoch = 1;
+        let mut origin = 0;
+        let mut cache = Some(row_frame_from_screen(parser.screen(), 1, epoch, true).unwrap());
+        let old_history_len = parser.screen().scrollback_len();
+        let output = b"one\r\ntwo\r\nthree\r\nfour\r\n";
+        let observer_invalidated = observer.observe(output, 2);
+        parser.process(output);
+        let evicted = std::mem::take(&mut parser.callbacks_mut().dropped_primary_rows);
+        let new_history_len = parser.screen().scrollback_len();
+        let scrolled_rows = new_history_len
+            .saturating_sub(old_history_len)
+            .saturating_add(evicted);
+        assert!(!update_row_identity(
+            &mut epoch,
+            &mut origin,
+            &mut cache,
+            &observer,
+            observer_invalidated,
+            parser.screen().alternate_screen(),
+            scrolled_rows,
+        ));
+        assert_eq!(scrolled_rows, 3);
+        assert_eq!(parser.screen().scrollback_len(), 1);
+        assert_eq!(epoch, 1);
+        assert_eq!(origin, 3);
+        let scrolled = row_frame_with_origin(parser.screen(), 1, epoch, origin, true).unwrap();
+        assert_eq!(scrolled.origin, 3);
+        assert_eq!(scrolled.cells[0].id, 3);
+        assert_eq!(scrolled.cells[1].id, 4);
+        assert_eq!(cache.as_ref().unwrap().origin, 0);
+    }
+
+    #[test]
+    fn fragmented_alternate_and_partial_scroll_sequences_invalidate_identity() {
+        let mut observer = RowObserver::default();
+        let mut epoch = 1;
+        let mut origin = 9;
+        let mut cache = Some(row_frame_from_screen(
+            vt100::Parser::new(
+                NonZeroU16::new(4).unwrap(),
+                NonZeroU16::new(8).unwrap(),
+                8,
+            )
+            .screen(),
+            2,
+            epoch,
+            true,
+        )
+        .unwrap());
+
+        assert!(!observer.observe(b"\x1b[?104", 4));
+        assert!(observer.observe(b"9h", 4));
+        assert!(observer.classifier.alternate_screen);
+        assert!(update_row_identity(
+            &mut epoch,
+            &mut origin,
+            &mut cache,
+            &observer,
+            true,
+            true,
+            0,
+        ));
+        assert_eq!((epoch, origin), (2, 0));
+        assert!(cache.is_none());
+
+        assert!(!observer.observe(b"\x1b[2;", 4));
+        assert!(observer.observe(b"3r", 4));
+        assert!(!observer.classifier.full_scroll_region);
+        assert!(update_row_identity(
+            &mut epoch,
+            &mut origin,
+            &mut cache,
+            &observer,
+            true,
+            observer.classifier.alternate_screen,
+            0,
+        ));
+        assert_eq!(epoch, 3);
+        let linefeed_invalidated = observer.observe(b"\n", 4);
+        assert!(linefeed_invalidated);
+        assert!(update_row_identity(
+            &mut epoch,
+            &mut origin,
+            &mut cache,
+            &observer,
+            linefeed_invalidated,
+            observer.classifier.alternate_screen,
+            0,
+        ));
+        assert_eq!(epoch, 4);
+        assert!(observer.observe(b"\x1bc", 4));
+        assert!(observer.classifier.full_scroll_region);
+        assert!(!observer.classifier.alternate_screen);
+    }
+
+    #[test]
+    fn screen_line_and_string_controls_are_conservatively_invalidated() {
+        for sequence in [
+            &b"\x1b[2J"[..],
+            &b"\x1b[3J"[..],
+            &b"\x1b[2K"[..],
+            &b"\x1b[2S"[..],
+            &b"\x1b[2T"[..],
+            &b"\x1b[2L"[..],
+            &b"\x1b[2M"[..],
+            &b"\x1b[?9999h"[..],
+            &b"\x1bc"[..],
+        ] {
+            assert!(
+                RowObserver::default().observe(sequence, 4),
+                "sequence was not invalidated: {sequence:?}"
+            );
+        }
+
+        let mut observer = RowObserver::default();
+        assert!(observer.observe(b"\x1b]title\x07", 4));
+        assert!(observer.observe(b"\x1bP1;2qopaque\x07", 4));
+        assert!(observer.observe(b"\x1b[?1049h", 4));
+        assert!(observer.classifier.alternate_screen);
+
+        let mut observer = RowObserver::default();
+        assert!(observer.observe(b"\x1b_", 4));
+        let mut explicit_full_region = RowObserver::default();
+        assert!(explicit_full_region.observe(b"\x1b[1;4r", 4));
+        assert!(explicit_full_region.classifier.full_scroll_region);
+        assert!(explicit_full_region.observe(b"\x1b[0;0r", 4));
+        assert!(explicit_full_region.classifier.full_scroll_region);
+    }
+
+    #[test]
+    fn alternate_screen_margin_changes_do_not_preserve_primary_row_identity() {
+        let mut parser = vt100::Parser::new_with_callbacks(
+            NonZeroU16::new(4).unwrap(),
+            NonZeroU16::new(8).unwrap(),
+            8,
+            TerminalReplies::default(),
+        );
+        parser.process(b"\x1b[1;1HAAAA\x1b[2;1HBBBB\x1b[3;1HCCCC\x1b[4;1HDDDD");
+        assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "B");
+        assert_eq!(parser.screen().cell(2, 0).unwrap().contents(), "C");
+        let mut observer = RowObserver::default();
+        let mut epoch = 1;
+        let mut origin = 0;
+        let mut cache = Some(row_frame_from_screen(parser.screen(), 1, epoch, true).unwrap());
+
+        // The primary keeps margins 2–3 while the alternate gets reset to full-screen.
+        let controls = b"\x1b[2;3r\x1b[?1049h\x1b[r\x1b[?1049l";
+        let invalidated = observer.observe(controls, 4);
+        parser.process(controls);
+        assert!(invalidated);
+        assert!(update_row_identity(
+            &mut epoch,
+            &mut origin,
+            &mut cache,
+            &observer,
+            invalidated,
+            parser.screen().alternate_screen(),
+            0,
+        ));
+        assert_eq!(epoch, 2);
+
+        // A primary partial-region LF moves rows without creating scrollback.
+        let linefeed = b"\x1b[3;1H\n";
+        let invalidated = observer.observe(linefeed, 4);
+        parser.process(linefeed);
+        assert!(invalidated);
+        assert_eq!(parser.screen().scrollback_len(), 0);
+        assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "C");
+        assert_eq!(parser.screen().cell(2, 0).unwrap().contents(), "");
+        assert!(parser.screen().contents_formatted().contains("CCCC"));
+        assert!(update_row_identity(
+            &mut epoch,
+            &mut origin,
+            &mut cache,
+            &observer,
+            invalidated,
+            parser.screen().alternate_screen(),
+            0,
+        ));
+        assert_eq!(epoch, 3);
+        assert_eq!(origin, 0);
+        assert!(cache.is_none());
+    }
+
+    #[test]
+    fn malformed_alternate_exit_keeps_primary_margin_uncertain() {
+        let mut parser = vt100::Parser::new_with_callbacks(
+            NonZeroU16::new(4).unwrap(),
+            NonZeroU16::new(8).unwrap(),
+            8,
+            TerminalReplies::default(),
+        );
+        parser.process(b"\x1b[1;1HAAAA\x1b[2;1HBBBB\x1b[3;1HCCCC\x1b[4;1HDDDD");
+        let mut observer = RowObserver::default();
+        let mut epoch = 1;
+        let mut origin = 0;
+        let mut cache = Some(row_frame_from_screen(parser.screen(), 1, epoch, true).unwrap());
+
+        let enter_alternate = b"\x1b[2;3r\x1b[?1049h\x1b[r";
+        let invalidated = observer.observe(enter_alternate, 4);
+        parser.process(enter_alternate);
+        assert!(invalidated);
+        assert!(parser.screen().alternate_screen());
+        assert!(update_row_identity(
+            &mut epoch,
+            &mut origin,
+            &mut cache,
+            &observer,
+            invalidated,
+            parser.screen().alternate_screen(),
+            0,
+        ));
+        assert_eq!(epoch, 2);
+
+        // vt100 dispatches this intermediate-bearing private mode and restores primary margins.
+        let malformed_exit = b"\x1b[?1049 l";
+        let invalidated = observer.observe(malformed_exit, 4);
+        parser.process(malformed_exit);
+        assert!(invalidated);
+        assert!(!parser.screen().alternate_screen());
+        assert!(!observer.classifier.full_scroll_region);
+        assert!(update_row_identity(
+            &mut epoch,
+            &mut origin,
+            &mut cache,
+            &observer,
+            invalidated,
+            parser.screen().alternate_screen(),
+            0,
+        ));
+        assert_eq!(epoch, 3);
+
+        // The server synchronizes active-screen state from vt100 before observing the next read.
+        observer.classifier.alternate_screen = parser.screen().alternate_screen();
+        let linefeed = b"\x1b[3;1H\n";
+        let invalidated = observer.observe(linefeed, 4);
+        parser.process(linefeed);
+        assert!(invalidated);
+        assert_eq!(parser.screen().scrollback_len(), 0);
+        assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "C");
+        assert_eq!(parser.screen().cell(2, 0).unwrap().contents(), "");
+        assert!(update_row_identity(
+            &mut epoch,
+            &mut origin,
+            &mut cache,
+            &observer,
+            invalidated,
+            parser.screen().alternate_screen(),
+            0,
+        ));
+        assert_eq!(epoch, 4);
+        assert!(cache.is_none());
+    }
+
+    #[test]
+    fn overflowing_csi_keeps_scroll_region_uncertain_across_reads() {
+        let mut parser = vt100::Parser::new_with_callbacks(
+            NonZeroU16::new(4).unwrap(),
+            NonZeroU16::new(8).unwrap(),
+            8,
+            TerminalReplies::default(),
+        );
+        parser.process(b"\x1b[1;1HAAAA\x1b[2;1HBBBB\x1b[3;1HCCCC\x1b[4;1HDDDD");
+        assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "B");
+        assert_eq!(parser.screen().cell(2, 0).unwrap().contents(), "C");
+        let mut observer = RowObserver::default();
+        let mut epoch = 1;
+        let mut origin = 0;
+        let mut cache = Some(row_frame_from_screen(parser.screen(), 1, epoch, true).unwrap());
+        let mut overflowing_margin = b"\x1b[2;3;".to_vec();
+        for _ in 0..32 {
+            overflowing_margin.extend_from_slice(b"0;");
+        }
+        overflowing_margin.push(b'r');
+
+        let invalidated = observer.observe(&overflowing_margin, 4);
+        parser.process(&overflowing_margin);
+        assert!(invalidated);
+        assert!(!observer.classifier.full_scroll_region);
+        assert!(update_row_identity(
+            &mut epoch,
+            &mut origin,
+            &mut cache,
+            &observer,
+            invalidated,
+            parser.screen().alternate_screen(),
+            0,
+        ));
+        assert_eq!(epoch, 2);
+
+        let linefeed = b"\x1b[3;1H\n";
+        let invalidated = observer.observe(linefeed, 4);
+        parser.process(linefeed);
+        assert!(invalidated);
+        assert_eq!(parser.screen().scrollback_len(), 0);
+        assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "C");
+        assert_eq!(parser.screen().cell(2, 0).unwrap().contents(), "");
+        assert!(parser.screen().contents_formatted().contains("CCCC"));
+        assert!(update_row_identity(
+            &mut epoch,
+            &mut origin,
+            &mut cache,
+            &observer,
+            invalidated,
+            parser.screen().alternate_screen(),
+            0,
+        ));
+        assert_eq!(epoch, 3);
+        assert_eq!(origin, 0);
+        assert!(cache.is_none());
+    }
+
+    #[test]
+    fn split_csi_recovery_uses_server_row_checkpoint_and_delta() {
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU16::new(8).unwrap(),
+            10,
+        );
+        let initial = row_frame_from_screen(parser.screen(), 7, 1, true).unwrap();
+        let mut renderer = crate::render::Renderer::default();
+        for part in encode_row_frame_parts(initial.clone()).unwrap() {
+            renderer.apply_frame(ROW_CHECKPOINT, &part).unwrap();
+        }
+
+        parser.process(b"\x1b[1;31");
+        let after_prefix = row_frame_from_screen(parser.screen(), 7, 1, false).unwrap();
+        let prefix_delta = changed_row_frame(after_prefix, &initial);
+        for part in encode_row_frame_parts(prefix_delta).unwrap() {
+            renderer.apply_frame(ROW_UPDATE, &part).unwrap();
+        }
+
+        let raw_output = [&7_u64.to_be_bytes()[..], b"mRECOVERED"].concat();
+        assert!(
+            renderer
+                .apply_frame(crate::render::BUFFER_OUTPUT, &raw_output)
+                .is_err()
+        );
+
+        let recovery = row_frame_from_screen(parser.screen(), 7, 2, true).unwrap();
+        for part in encode_row_frame_parts(recovery.clone()).unwrap() {
+            renderer.apply_frame(ROW_CHECKPOINT, &part).unwrap();
+        }
+        parser.process(b"mRECOVERED");
+        let after_continuation = row_frame_from_screen(parser.screen(), 7, 2, false).unwrap();
+        let continuation_delta = changed_row_frame(after_continuation, &recovery);
+        for part in encode_row_frame_parts(continuation_delta).unwrap() {
+            renderer.apply_frame(ROW_UPDATE, &part).unwrap();
+        }
+
+        let server_cell = parser.screen().cell(0, 0).unwrap();
+        assert_eq!(server_cell.contents(), "R");
+        assert_eq!(server_cell.fgcolor(), vt100::Color::Idx(1));
+        assert!(server_cell.bold());
+        let client_cell = &renderer.test_row_screen(7).unwrap().cells[0].cells[0];
+        assert_eq!(client_cell.contents, "R");
+        assert_eq!(
+            client_cell.foreground,
+            crate::row_state::ColorRecord::Indexed(1)
+        );
+        assert!(client_cell.bold);
+        assert!(!renderer.test_has_legacy_parser(7));
+    }
+
+    #[test]
+    fn pending_wrap_cursor_sentinel_survives_checkpoint_and_next_character() {
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU16::new(4).unwrap(),
+            10,
+        );
+        parser.process(b"abcd");
+        let checkpoint = row_frame_from_screen(parser.screen(), 14, 1, true).unwrap();
+        assert_eq!(checkpoint.cursor_col, checkpoint.cols);
+        let checkpoint_parts = encode_row_frame_parts(checkpoint.clone()).unwrap();
+        let checkpoint_frames: Vec<_> = checkpoint_parts
+            .into_iter()
+            .map(|payload| (ROW_CHECKPOINT, payload))
+            .collect();
+        let mut renderer = crate::render::Renderer::default();
+        renderer.validate_row_parts(&checkpoint_frames).unwrap();
+        for (_, payload) in checkpoint_frames {
+            renderer.apply_frame(ROW_CHECKPOINT, &payload).unwrap();
+        }
+        assert_eq!(
+            renderer.test_row_screen(14).unwrap().cursor_col,
+            checkpoint.cols
+        );
+
+        parser.process(b"e");
+        let after = row_frame_from_screen(parser.screen(), 14, 1, false).unwrap();
+        let delta = changed_row_frame(after.clone(), &checkpoint);
+        let update_frames: Vec<_> = encode_row_frame_parts(delta)
+            .unwrap()
+            .into_iter()
+            .map(|payload| (ROW_UPDATE, payload))
+            .collect();
+        renderer.validate_row_parts(&update_frames).unwrap();
+        for (_, payload) in update_frames {
+            renderer.apply_frame(ROW_UPDATE, &payload).unwrap();
+        }
+        let restored = renderer.test_row_screen(14).unwrap();
+        assert_eq!(restored.cells[1].cells[0].contents, "e");
+        assert!(restored.cells[0].wrapped);
+        assert_eq!(
+            (restored.cursor_row, restored.cursor_col),
+            (after.cursor_row, after.cursor_col)
+        );
+    }
+    #[test]
+    fn blank_row_checkpoint_is_compact_and_applied_atomically() {
+        let parser = vt100::Parser::new(
+            NonZeroU16::new(60).unwrap(),
+            NonZeroU16::new(200).unwrap(),
+            10,
+        );
+        let frame = row_frame_from_screen(parser.screen(), 9, 1, true).unwrap();
+        let parts = encode_row_frame_parts(frame).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert!(parts.iter().all(|part| part.len() <= MAX_FRAME));
+        assert!(parts.iter().map(Vec::len).sum::<usize>() < 2_759);
+
+        let mut renderer = crate::render::Renderer::default();
+        for part in parts {
+            renderer.apply_frame(ROW_CHECKPOINT, &part).unwrap();
+        }
+        assert_eq!(renderer.test_row_screen(9).unwrap().cells.len(), 60);
+    }
+
+    #[test]
+    fn large_compact_checkpoint_is_fragmented_and_applied_atomically() {
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(1).unwrap(),
+            NonZeroU16::new(2).unwrap(),
+            10,
+        );
+        parser.process(b"x");
+        let mut frame = row_frame_from_screen(parser.screen(), 9, 1, true).unwrap();
+        let large_cell_bytes = MAX_FRAME / 2 + 4096;
+        frame.cells[0].cells[0].contents = "x".repeat(large_cell_bytes);
+        frame.cells[0].cells[1].contents = "y".repeat(large_cell_bytes);
+        let parts = encode_row_frame_parts(frame).unwrap();
+        assert!(parts.len() > 1);
+        assert!(parts.iter().map(Vec::len).sum::<usize>() > MAX_FRAME);
+        assert!(parts.iter().all(|part| part.len() <= MAX_FRAME));
+
+        let mut renderer = crate::render::Renderer::default();
+        for (index, part) in parts.iter().enumerate() {
+            renderer.apply_frame(ROW_CHECKPOINT, part).unwrap();
+            if index + 1 != parts.len() {
+                assert!(renderer.test_row_screen(9).is_none());
+            }
+        }
+        let restored = &renderer.test_row_screen(9).unwrap().cells[0].cells;
+        assert_eq!(restored[0].contents.len(), large_cell_bytes);
+        assert_eq!(restored[1].contents.len(), large_cell_bytes);
+    }
+    #[test]
+    fn row_records_preserve_unicode_wide_cells_styles_and_wrapping() {
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU16::new(4).unwrap(),
+            10,
+        );
+        parser.process("\x1b[1;3;4;31;44mA界e\u{301}z".as_bytes());
+        let rows = extract_row_records(parser.screen(), 3).unwrap();
+        assert_eq!(rows[0].cells[0].contents, "A");
+        assert_eq!(rows[0].cells[1].contents, "界");
+        assert!(rows[0].cells[1].wide);
+        assert!(rows[0].cells[2].continuation);
+        assert_eq!(rows[0].cells[3].contents, "e\u{301}");
+        assert!(rows[0].cells[0].bold);
+        assert!(rows[0].cells[0].italic);
+        assert!(rows[0].cells[0].underline);
+        assert_eq!(rows[0].cells[0].foreground, crate::row_state::ColorRecord::Indexed(1));
+        assert_eq!(rows[0].cells[0].background, crate::row_state::ColorRecord::Indexed(4));
+        assert!(rows[0].wrapped);
+        assert_eq!(rows[1].cells[0].contents, "z");
+    }
+
+    #[test]
+    fn row_checkpoint_modes_preserve_alternate_cursor_and_bracketed_paste() {
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU16::new(8).unwrap(),
+            10,
+        );
+        parser.process(b"\x1b[?1049h\x1b[?2004h\x1b[?25l");
+        let screen = parser.screen();
+        assert!(screen.alternate_screen());
+        assert!(screen.bracketed_paste());
+        assert!(screen.hide_cursor());
+        let frame = crate::row_state::RowFrame {
+            buffer: 5,
+            epoch: 1,
+            origin: 1,
+            rows: 2,
+            cols: 8,
+            alternate: screen.alternate_screen(),
+            cursor_row: screen.cursor_position().0,
+            cursor_col: screen.cursor_position().1,
+            cursor_visible: !screen.hide_cursor(),
+            bracketed_paste: screen.bracketed_paste(),
+            checkpoint: true,
+            cells: extract_row_records(screen, 1).unwrap(),
+        };
+        assert!(frame.alternate);
+        assert!(!frame.cursor_visible);
+        assert!(frame.bracketed_paste);
+        assert_eq!(frame.cells.len(), 2);
+        let mut renderer = crate::render::Renderer::default();
+        for payload in encode_row_frame_parts(frame.clone()).unwrap() {
+            renderer.apply_frame(ROW_CHECKPOINT, &payload).unwrap();
+        }
+        let restored = renderer.test_row_screen(5).unwrap();
+        assert!(restored.alternate);
+        assert!(!restored.cursor_visible);
+        assert!(restored.bracketed_paste);
+        assert_eq!(restored.cursor_row, frame.cursor_row);
+        assert_eq!(restored.cursor_col, frame.cursor_col);
+    }
+
+    #[test]
+    fn negotiated_row_frames_preserve_authority_across_terminal_transitions() {
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(3).unwrap(),
+            NonZeroU16::new(8).unwrap(),
+            16,
+        );
+        let mut renderer = crate::render::Renderer::default();
+        let baseline = row_frame_from_screen(parser.screen(), 27, 1, true).unwrap();
+        apply_test_row_frame(&mut renderer, ROW_CHECKPOINT, baseline.clone());
+        assert_row_state_eq(renderer.test_row_screen(27).unwrap(), &baseline);
+
+        parser.process(b"\x1b[1;31");
+        let prefix = row_frame_from_screen(parser.screen(), 27, 1, false).unwrap();
+        let delta = changed_row_frame(prefix, &baseline);
+        apply_test_row_frame(&mut renderer, ROW_UPDATE, delta);
+        parser.process("mA界e\u{301}\x1b[0m".as_bytes());
+        let updated = row_frame_from_screen(parser.screen(), 27, 1, false).unwrap();
+        let delta = changed_row_frame(updated, &baseline);
+        let delta_bytes = encode_row_frame_parts(delta.clone()).unwrap().iter()
+            .map(|part| 5 + part.len()).sum::<usize>();
+        apply_test_row_frame(&mut renderer, ROW_UPDATE, delta);
+        let authoritative = row_frame_from_screen(parser.screen(), 27, 1, true).unwrap();
+        assert_row_state_eq(renderer.test_row_screen(27).unwrap(), &authoritative);
+
+        parser.process(b"\x1b[?1049h\x1b[?2004h\x1b[?25l\x1b[1;34mALT");
+        let alt = row_frame_from_screen(parser.screen(), 27, 2, true).unwrap();
+        apply_test_row_frame(&mut renderer, ROW_CHECKPOINT, alt.clone());
+        assert_row_state_eq(renderer.test_row_screen(27).unwrap(), &alt);
+        assert!(alt.alternate);
+        assert!(alt.bracketed_paste);
+        assert!(!alt.cursor_visible);
+
+        parser.process(b"\x1b[?1049l");
+        let primary = row_frame_from_screen(parser.screen(), 27, 3, true).unwrap();
+        apply_test_row_frame(&mut renderer, ROW_CHECKPOINT, primary.clone());
+        assert_row_state_eq(renderer.test_row_screen(27).unwrap(), &primary);
+        assert!(!primary.alternate);
+        assert_eq!(primary.cells[0].cells[0].contents, "A");
+        assert!(delta_bytes > 0);
+        parser.set_size(NonZeroU16::new(4).unwrap(), NonZeroU16::new(6).unwrap());
+        let resized = row_frame_from_screen(parser.screen(), 27, 4, true).unwrap();
+        apply_test_row_frame(&mut renderer, ROW_CHECKPOINT, resized.clone());
+        assert_row_state_eq(renderer.test_row_screen(27).unwrap(), &resized);
+        assert_eq!((resized.rows, resized.cols), (4, 6));
+        parser.process(b"\x1b[3J");
+        let history_reset = row_frame_from_screen(parser.screen(), 27, 5, true).unwrap();
+        apply_test_row_frame(&mut renderer, ROW_CHECKPOINT, history_reset.clone());
+        assert_row_state_eq(renderer.test_row_screen(27).unwrap(), &history_reset);
+    }
+
+    #[test]
+    fn sparse_row_update_bandwidth_is_measured_against_checkpoint() {
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(24).unwrap(),
+            NonZeroU16::new(80).unwrap(),
+            100,
+        );
+        let checkpoint = row_frame_from_screen(parser.screen(), 28, 1, true).unwrap();
+        let checkpoint_bytes = encode_row_frame_parts(checkpoint.clone()).unwrap().iter()
+            .map(|part| 5 + part.len()).sum::<usize>();
+        parser.process(b"\x1b[1;31mX");
+        let delta = changed_row_frame(
+            row_frame_from_screen(parser.screen(), 28, 1, false).unwrap(),
+            &checkpoint,
+        );
+        assert_eq!(delta.cells.len(), 1);
+        assert_eq!(delta.cells[0].start_col, 0);
+        assert_eq!(delta.cells[0].cells.len(), 1);
+        let update_bytes = encode_row_frame_parts(delta).unwrap().iter()
+            .map(|part| 5 + part.len()).sum::<usize>();
+        assert!(update_bytes < checkpoint_bytes, "update={update_bytes}, checkpoint={checkpoint_bytes}");
+    }
+
+    fn apply_test_row_frame(
+        renderer: &mut crate::render::Renderer,
+        kind: u8,
+        frame: crate::row_state::RowFrame,
+    ) {
+        for payload in encode_row_frame_parts(frame).unwrap() {
+            renderer.apply_frame(kind, &payload).unwrap();
+        }
+    }
+
+    fn assert_row_state_eq(
+        actual: &crate::row_state::RowFrame,
+        expected: &crate::row_state::RowFrame,
+    ) {
+        assert_eq!(actual.buffer, expected.buffer);
+        assert_eq!(actual.epoch, expected.epoch);
+        assert_eq!(actual.origin, expected.origin);
+        assert_eq!((actual.rows, actual.cols), (expected.rows, expected.cols));
+        assert_eq!(actual.alternate, expected.alternate);
+        assert_eq!((actual.cursor_row, actual.cursor_col), (expected.cursor_row, expected.cursor_col));
+        assert_eq!(actual.cursor_visible, expected.cursor_visible);
+        assert_eq!(actual.bracketed_paste, expected.bracketed_paste);
+        assert_eq!(actual.cells, expected.cells);
+    }
+
+
+    #[test]
+    fn cursor_only_vim_changes_use_a_compact_delta() {
+        let previous = serde_json::json!({
+            "buffer": 3,
+            "cursor_row": 1,
+            "cursor_col": 2,
+            "mode": "normal"
+        });
+        let mut current = previous.clone();
+        current["cursor_row"] = serde_json::json!(4);
+        current["cursor_col"] = serde_json::json!(7);
+        let delta = vim_cursor_delta(
+            &serde_json::to_vec(&previous).unwrap(),
+            &serde_json::to_vec(&current).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(&delta[..8], &3_u64.to_be_bytes());
+        assert_eq!(&delta[8..16], &4_u64.to_be_bytes());
+        assert_eq!(&delta[16..18], &7_u16.to_be_bytes());
+
+        current["mode"] = serde_json::json!("insert");
+        assert!(
+            vim_cursor_delta(
+                &serde_json::to_vec(&previous).unwrap(),
+                &serde_json::to_vec(&current).unwrap()
+            )
+            .is_none()
+        );
+    }
+
+
+    #[test]
+    fn input_ack_wire_shape_is_versioned() {
+        let (mut stream, mut peer) = UnixStream::pair().unwrap();
+        write_message(&mut stream, Outgoing::InputAck(5, 9, true)).unwrap();
+        let (kind, revisioned) = read_frame(&mut peer).unwrap().unwrap();
+        assert_eq!(kind, INPUT_ACK);
+        assert_eq!(revisioned.len(), 16);
+        assert_eq!(&revisioned[..8], &5_u64.to_be_bytes());
+        assert_eq!(&revisioned[8..], &9_u64.to_be_bytes());
+
+        write_message(&mut stream, Outgoing::InputAck(6, 10, false)).unwrap();
+        let (kind, legacy) = read_frame(&mut peer).unwrap().unwrap();
+        assert_eq!(kind, INPUT_ACK);
+        assert_eq!(legacy, 6_u64.to_be_bytes());
+    }
+
+    #[test]
+    fn compact_vim_frame_falls_back_for_legacy_clients() {
+        let (sync_stream, _sync_peer) = UnixStream::pair().unwrap();
+        let (legacy_stream, _legacy_peer) = UnixStream::pair().unwrap();
+        let (sync_sender, sync_receiver) = mpsc::sync_channel(4);
+        let (legacy_sender, legacy_receiver) = mpsc::sync_channel(4);
+        let make_client = |sender, stream, state_sync| Client {
+            sender,
+            stream,
+            rows: 24,
+            cols: 80,
+            resize_step: 5,
+            initial_attach: false,
+            row_attach: false,
+            state_sync,
+            vim_baselines: HashSet::new(),
+            snapshot_only: Arc::new(AtomicBool::new(false)),
+            refresh_pending: Arc::new(AtomicBool::new(false)),
+            last_input_seq: None,
+            pending_yanks: Vec::new(),
+        };
+        let clients = HashMap::from([
+            (1, make_client(sync_sender, sync_stream, true)),
+            (2, make_client(legacy_sender, legacy_stream, false)),
+        ]);
+        let mut state = SessionState {
+            clients,
+            buffers: HashMap::new(),
+            buffer_names: HashMap::new(),
+            order: Vec::new(),
+            layout: WindowLayout::new(1),
+            history_offsets: HashMap::new(),
+            next_buffer: 2,
+            layout_command_owner: None,
+            state_revision: 0,
+            state_event_pending: false,
+        };
+        broadcast(
+            &mut state,
+            Outgoing::VimCursor(b"delta".to_vec(), b"complete state".to_vec()),
+        );
+        assert!(matches!(
+            sync_receiver.try_recv(),
+            Ok(Outgoing::Revision(1))
+        ));
+        assert!(matches!(sync_receiver.try_recv(), Ok(Outgoing::VimCursor(_, _))));
+        assert!(matches!(
+            legacy_receiver.try_recv(),
+            Ok(Outgoing::VimState(bytes)) if bytes.as_slice() == b"complete state"
+        ));
+    }
+    #[test]
+    fn row_frames_are_sent_only_to_negotiated_clients() {
+        let (legacy_stream, _legacy_peer) = UnixStream::pair().unwrap();
+        let (row_stream, _row_peer) = UnixStream::pair().unwrap();
+        let (legacy_sender, legacy_receiver) = mpsc::sync_channel(4);
+        let (row_sender, row_receiver) = mpsc::sync_channel(4);
+        let make_client = |sender, stream, row_attach| Client {
+            sender,
+            stream,
+            rows: 24,
+            cols: 80,
+            resize_step: 5,
+            initial_attach: row_attach,
+            row_attach,
+            state_sync: false,
+            vim_baselines: HashSet::new(),
+            snapshot_only: Arc::new(AtomicBool::new(false)),
+            refresh_pending: Arc::new(AtomicBool::new(false)),
+            last_input_seq: None,
+            pending_yanks: Vec::new(),
+        };
+        let mut state = SessionState {
+            clients: HashMap::from([
+                (1, make_client(legacy_sender, legacy_stream, false)),
+                (2, make_client(row_sender, row_stream, true)),
+            ]),
+            buffers: HashMap::new(),
+            buffer_names: HashMap::new(),
+            order: Vec::new(),
+            layout: WindowLayout::new(1),
+            history_offsets: HashMap::new(),
+            next_buffer: 2,
+            layout_command_owner: None,
+            state_revision: 0,
+            state_event_pending: false,
+        };
+        broadcast(
+            &mut state,
+            Outgoing::BufferSnapshot(b"legacy".to_vec()),
+        );
+        broadcast(
+            &mut state,
+            Outgoing::RowCheckpoint(b"rows".to_vec()),
+        );
+        assert!(matches!(
+            legacy_receiver.try_recv(),
+            Ok(Outgoing::BufferSnapshot(bytes)) if bytes.as_slice() == b"legacy"
+        ));
+        assert!(legacy_receiver.try_recv().is_err());
+        assert!(matches!(
+            row_receiver.try_recv(),
+            Ok(Outgoing::RowCheckpoint(bytes)) if bytes.as_slice() == b"rows"
+        ));
+        assert!(row_receiver.try_recv().is_err());
+    }
+    #[test]
+    fn state_revision_precedes_updates_and_acknowledges_same_boundary() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let (sender, receiver) = mpsc::sync_channel(16);
+        let client_id = 1;
+        let clients = HashMap::from([(
+            client_id,
+            Client {
+                sender,
+                stream,
+                rows: 24,
+                cols: 80,
+                resize_step: 5,
+                initial_attach: false,
+                row_attach: false,
+                state_sync: true,
+                vim_baselines: HashSet::new(),
+                snapshot_only: Arc::new(AtomicBool::new(false)),
+                refresh_pending: Arc::new(AtomicBool::new(false)),
+                last_input_seq: None,
+                pending_yanks: Vec::new(),
+            },
+        )]);
+        let mut state = SessionState {
+            clients,
+            buffers: HashMap::new(),
+            buffer_names: HashMap::new(),
+            order: Vec::new(),
+            layout: WindowLayout::new(1),
+            history_offsets: HashMap::new(),
+            next_buffer: 2,
+            layout_command_owner: None,
+            state_revision: 0,
+            state_event_pending: false,
+        };
+
+        broadcast(&mut state, Outgoing::BufferOutput(b"pty".to_vec()));
+        broadcast(&mut state, Outgoing::Layout(Vec::new()));
+        broadcast(&mut state, Outgoing::BufferSnapshot(b"resize".to_vec()));
+        finish_state_event(&mut state);
+        acknowledge_input(&mut state, client_id, 12);
+
+        assert!(matches!(receiver.try_recv(), Ok(Outgoing::Revision(1))));
+        assert!(matches!(receiver.try_recv(), Ok(Outgoing::BufferOutput(_))));
+        assert!(matches!(receiver.try_recv(), Ok(Outgoing::Revision(1))));
+        assert!(matches!(receiver.try_recv(), Ok(Outgoing::Layout(_))));
+        assert!(matches!(receiver.try_recv(), Ok(Outgoing::Revision(1))));
+        assert!(matches!(receiver.try_recv(), Ok(Outgoing::BufferSnapshot(_))));
+        assert!(matches!(receiver.try_recv(), Ok(Outgoing::StateEventEnd(1))));
+        assert!(matches!(receiver.try_recv(), Ok(Outgoing::Revision(1))));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Outgoing::InputAck(12, 1, true))
+        ));
+        assert!(matches!(receiver.try_recv(), Ok(Outgoing::StateEventEnd(1))));
+        broadcast(&mut state, Outgoing::Layout(b"next transaction".to_vec()));
+        finish_state_event(&mut state);
+        assert!(matches!(receiver.try_recv(), Ok(Outgoing::Revision(2))));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Outgoing::Layout(bytes)) if bytes.as_slice() == b"next transaction"
+        ));
+        assert!(matches!(receiver.try_recv(), Ok(Outgoing::StateEventEnd(2))));
+    }
+
+
+    #[test]
+    fn recovery_checkpoint_fences_the_latest_ack_revision() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let (sender, _receiver) = mpsc::sync_channel(8);
+        let client_id = 2;
+        let clients = HashMap::from([(
+            client_id,
+            Client {
+                sender,
+                stream,
+                rows: 24,
+                cols: 80,
+                resize_step: 5,
+                initial_attach: false,
+                row_attach: false,
+                state_sync: true,
+                vim_baselines: HashSet::new(),
+                snapshot_only: Arc::new(AtomicBool::new(true)),
+                refresh_pending: Arc::new(AtomicBool::new(false)),
+                last_input_seq: Some(8),
+                pending_yanks: Vec::new(),
+            },
+        )]);
+        let mut state = SessionState {
+            clients,
+            buffers: HashMap::new(),
+            buffer_names: HashMap::new(),
+            order: Vec::new(),
+            layout: WindowLayout::new(1),
+            history_offsets: HashMap::new(),
+            next_buffer: 2,
+            layout_command_owner: None,
+            state_revision: 4,
+            state_event_pending: false,
+        };
+        let messages = recovery_snapshot(&mut state, client_id);
+        assert!(matches!(
+            messages.first(),
+            Some(Outgoing::CheckpointStart)
+        ));
+        assert!(matches!(messages.get(1), Some(Outgoing::Revision(4))));
+        assert!(matches!(
+            messages.get(3),
+            Some(Outgoing::InputAck(8, 4, true))
+        ));
+        assert!(matches!(
+            messages.last(),
+            Some(Outgoing::CheckpointEnd(4))
+        ));
+    }
+    #[test]
+    fn revision_capability_is_opt_in_and_versioned() {
+        let legacy: Request = serde_json::from_str(r#"{"op":"attach","name":"s"}"#).unwrap();
+        assert_eq!(legacy.state_revision_version, None);
+        let offered: Request =
+            serde_json::from_str(r#"{"op":"attach","state_revision_version":2}"#).unwrap();
+        assert_eq!(offered.state_revision_version, Some(2));
+        let mut response = identity_response("s");
+        response.state_revision_version = offered
+            .state_revision_version
+            .filter(|version| *version == 2);
+        assert_eq!(response.state_revision_version, Some(2));
+        response.state_revision_version = Some(1).filter(|version| *version == 2);
+        assert_eq!(response.state_revision_version, None);
+    }
+    #[test]
+    fn initial_attach_negotiation_is_optional_and_versioned() {
+        let legacy: Request = serde_json::from_str(r#"{"op":"attach","name":"s"}"#).unwrap();
+        assert_eq!(legacy.initial_attach_version, None);
+
+        let offered: Request =
+            serde_json::from_str(r#"{"op":"attach","initial_attach_version":2}"#).unwrap();
+        assert_eq!(offered.initial_attach_version, Some(2));
+        assert!(initial_attach_requested(Some(1)));
+        assert!(initial_attach_requested(Some(2)));
+        assert!(!initial_attach_requested(None));
+        assert!(!initial_attach_requested(Some(3)));
+        assert!(row_attach_requested(Some(2)));
+
+        let legacy_response: Response = serde_json::from_str(r#"{"ok":true}"#).unwrap();
+        assert_eq!(legacy_response.initial_attach_version, None);
+        assert_eq!(identity_response("s").initial_attach_version, Some(1));
+    }
+
+    #[test]
+    fn continuation_checkpoint_requires_a_clean_supported_mode() {
+        assert!(checkpoint_continuation_eligible(
+            "insert", false, false, false, "", false, 0
+        ));
+        assert!(checkpoint_continuation_eligible(
+            "normal", false, false, false, "", false, 0
+        ));
+        for (mode, pending, app_control, selection, search, matches, scrollback) in [
+            ("normal", true, false, false, "", false, 0),
+            ("insert", false, true, false, "", false, 0),
+            ("normal", false, false, true, "", false, 0),
+            ("normal", false, false, false, "", true, 0),
+            ("normal", false, false, false, "", false, 1),
+            ("normal", false, false, false, "unmatched query", false, 0),
+            ("visual", false, false, false, "", false, 0),
+            ("search", false, false, false, "", false, 0),
+        ] {
+            assert!(!checkpoint_continuation_eligible(
+                mode, pending, app_control, selection, search, matches, scrollback
+            ));
+        }
+    }
+
+    #[test]
+    fn unmatched_search_text_disqualifies_continuation() {
+        use std::num::NonZeroU16;
+
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU16::new(12).unwrap(),
+            20,
+        );
+        parser.process(b"alpha\r\nbeta");
+        let mut screen = parser.screen().clone();
+        let mut vim = crate::vim::Vim::new();
+        vim.handle_key(&mut screen, crate::vim::Key::Ctrl('f'));
+        vim.handle_bytes(&mut screen, b"absent\r");
+
+        assert_eq!(vim.search_text(), "absent");
+        assert!(vim.search_matches().is_empty());
+        assert!(!checkpoint_continuation_eligible(
+            "normal",
+            false,
+            false,
+            false,
+            vim.search_text(),
+            false,
+            0,
+        ));
+    }
+
+    #[test]
+    fn offscreen_search_match_still_disqualifies_continuation() {
+        use std::num::NonZeroU16;
+
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU16::new(16).unwrap(),
+            20,
+        );
+        parser.process(b"needle\r\nmiddle\r\nlast");
+        let mut screen = parser.screen().clone();
+        let mut vim = crate::vim::Vim::new();
+        vim.handle_key(&mut screen, crate::vim::Key::Ctrl('f'));
+        vim.handle_bytes(&mut screen, b"needle\r");
+        screen.set_scrollback(0);
+
+        let top = screen.scrollback_len();
+        let bottom = top + usize::from(screen.size().0.get()) - 1;
+        assert!(!vim.search_matches().is_empty());
+        assert!(visible_matches(&vim, top, bottom).is_empty());
+        assert!(!checkpoint_continuation_eligible(
+            "normal",
+            false,
+            false,
+            false,
+            vim.search_text(),
+            !vim.search_matches().is_empty(),
+            0,
+        ));
+    }
+
+    #[test]
+    fn negotiated_checkpoint_uses_its_versioned_wire_frame() {
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        let payload = br#"{"checkpoint_version":1}"#;
+        write_message(
+            &mut writer,
+            Outgoing::InitialCheckpoint(payload.to_vec()),
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame(&mut reader).unwrap(),
+            Some((INITIAL_CHECKPOINT, payload.to_vec()))
+        );
+    }
     #[test]
     fn insert_passthrough_does_not_publish_vim_state() {
         let forwarded = [crate::vim::Effect::Forward(b"ordinary input".to_vec())];
@@ -2354,8 +4274,11 @@ mod history_tests {
         );
         parser.process(b"before\r\nscrollback");
         assert!(parser.screen().scrollback_len() > 0);
-        assert!(!parser.callbacks_mut().observe_ris(b"\x1b"));
-        assert!(parser.callbacks_mut().observe_ris(b"c"));
+        let mut observer = RowObserver::default();
+        assert!(!observer.observe(b"\x1b", 2));
+        assert!(!observer.classifier.reset);
+        assert!(observer.observe(b"c", 2));
+        assert!(observer.classifier.reset);
         parser.process(b"\x1bc");
         assert_eq!(parser.screen().scrollback_len(), 0);
         assert!(!parser.screen().alternate_screen());
@@ -2364,15 +4287,17 @@ mod history_tests {
 
     #[test]
     fn ris_after_unterminated_osc_is_detected_but_st_after_osc_is_not() {
-        let mut callbacks = TerminalReplies::default();
-        assert!(!callbacks.observe_ris(b"\x1b]title"));
-        assert!(callbacks.observe_ris(b"\x1bc"));
+        let mut observer = RowObserver::default();
+        assert!(!observer.observe(b"\x1b]title", 2));
+        assert!(observer.observe(b"\x1bc", 2));
+        assert!(observer.classifier.reset);
 
-        let mut callbacks = TerminalReplies::default();
-        assert!(!callbacks.observe_ris(b"\x1b]title\x1b\\"));
-        assert!(!callbacks.observe_ris(b"\x07"));
+        let mut observer = RowObserver::default();
+        assert!(observer.observe(b"\x1b]title\x1b\\", 2));
+        assert!(!observer.observe(b"\x07", 2));
+        assert!(!observer.classifier.reset);
+
     }
-
     #[test]
     fn alternate_screen_scrolls_do_not_count_as_primary_evictions() {
         let mut callbacks = TerminalReplies::default();
@@ -2492,6 +4417,10 @@ mod history_tests {
                 rows: 24,
                 cols: 80,
                 resize_step: 5,
+                initial_attach: false,
+                row_attach: false,
+                state_sync: false,
+                vim_baselines: HashSet::new(),
                 snapshot_only: Arc::new(AtomicBool::new(true)),
                 refresh_pending: Arc::new(AtomicBool::new(false)),
                 last_input_seq: None,
@@ -2507,6 +4436,8 @@ mod history_tests {
             history_offsets: HashMap::new(),
             next_buffer: 2,
             layout_command_owner: None,
+            state_revision: 0,
+            state_event_pending: false,
         };
 
         prepend_queued_yanks(
@@ -2546,6 +4477,10 @@ mod history_tests {
                 rows: 24,
                 cols: 80,
                 resize_step: 5,
+                initial_attach: false,
+                row_attach: false,
+                state_sync: false,
+                vim_baselines: HashSet::new(),
                 snapshot_only: Arc::new(AtomicBool::new(true)),
                 refresh_pending: Arc::new(AtomicBool::new(false)),
                 last_input_seq: None,
@@ -2564,6 +4499,8 @@ mod history_tests {
                 history_offsets: HashMap::new(),
                 next_buffer: 2,
                 layout_command_owner: None,
+                state_revision: 0,
+                state_event_pending: false,
             }),
             next_client: AtomicU64::new(8),
             shutdown: AtomicBool::new(false),
@@ -2580,8 +4517,15 @@ mod history_tests {
             vec![b"dequeued".to_vec()],
         )
         .unwrap();
+        assert!(
+            !session.state.lock().unwrap().clients[&client_id]
+                .snapshot_only
+                .load(Ordering::Acquire)
+        );
 
         let mut yanks = Vec::new();
+        let (first_kind, _) = read_frame(&mut peer).unwrap().unwrap();
+        assert_eq!(first_kind, WINDOW_STATE);
         while yanks.len() < 4 {
             let (kind, payload) = read_frame(&mut peer).unwrap().unwrap();
             if kind == YANK {
@@ -2617,6 +4561,10 @@ mod history_tests {
                 rows: 24,
                 cols: 80,
                 resize_step: 5,
+                initial_attach: false,
+                row_attach: false,
+                state_sync: false,
+                vim_baselines: HashSet::new(),
                 snapshot_only: Arc::new(AtomicBool::new(true)),
                 refresh_pending: Arc::new(AtomicBool::new(false)),
                 last_input_seq: Some(17),
@@ -2632,6 +4580,8 @@ mod history_tests {
             history_offsets: HashMap::new(),
             next_buffer: 2,
             layout_command_owner: None,
+            state_revision: 0,
+            state_event_pending: false,
         };
 
         prepend_queued_yanks(&mut state, client_id, vec![b"copied".to_vec()], Vec::new());
@@ -2641,7 +4591,7 @@ mod history_tests {
             Some(Outgoing::Yank(bytes)) if bytes.as_slice() == b"copied"
         ));
         assert!(state.clients[&client_id].pending_yanks.is_empty());
-        assert!(matches!(messages.last(), Some(Outgoing::InputAck(17))));
+        assert!(matches!(messages.last(), Some(Outgoing::InputAck(17, 0, false))));
     }
 
     #[test]
@@ -2658,6 +4608,10 @@ mod history_tests {
                 rows: 24,
                 cols: 80,
                 resize_step: 5,
+                initial_attach: false,
+                row_attach: false,
+                state_sync: false,
+                vim_baselines: HashSet::new(),
                 snapshot_only: Arc::new(AtomicBool::new(true)),
                 refresh_pending: Arc::new(AtomicBool::new(false)),
                 last_input_seq: None,
@@ -2673,13 +4627,15 @@ mod history_tests {
             history_offsets: HashMap::new(),
             next_buffer: 2,
             layout_command_owner: None,
+            state_revision: 0,
+            state_event_pending: false,
         };
 
         let messages = recovery_snapshot(&mut state, client_id);
         assert!(
             !messages
                 .iter()
-                .any(|message| matches!(message, Outgoing::InputAck(_)))
+                .any(|message| matches!(message, Outgoing::InputAck(_, _, _)))
         );
     }
 

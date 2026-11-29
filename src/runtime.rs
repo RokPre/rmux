@@ -105,6 +105,8 @@ impl SessionPaths {
                 rows: 0,
                 cols: 0,
                 resize_step: 5,
+                initial_attach_version: None,
+                state_revision_version: None,
             },
         )?;
         reader.get_mut().write_all(b"\n")?;
@@ -183,6 +185,8 @@ impl SessionPaths {
                     rows: 0,
                     cols: 0,
                     resize_step: 5,
+                    initial_attach_version: None,
+                    state_revision_version: None,
                 },
             )?;
             read_response(&mut stream).map_err(|error| {
@@ -229,6 +233,8 @@ impl SessionPaths {
                 rows: 0,
                 cols: 0,
                 resize_step: 5,
+                initial_attach_version: None,
+                state_revision_version: None,
             },
         )?;
         let response = read_response(&mut stream).map_err(|error| {

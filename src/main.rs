@@ -7,6 +7,7 @@ mod render;
 mod runtime;
 mod server;
 mod vim;
+mod row_state;
 mod vim_control;
 
 use config::Config;
@@ -64,6 +65,10 @@ pub(crate) struct Request {
     pub cols: u16,
     #[serde(default = "default_resize_step")]
     pub resize_step: u8,
+    #[serde(default)]
+    pub initial_attach_version: Option<u16>,
+    #[serde(default)]
+    pub state_revision_version: Option<u16>,
 }
 
 fn default_resize_step() -> u8 {
@@ -87,6 +92,10 @@ pub(crate) struct Response {
     pub supports_vim_protocol: bool,
     #[serde(default)]
     pub supports_input_ack: bool,
+    #[serde(default)]
+    pub initial_attach_version: Option<u16>,
+    #[serde(default)]
+    pub state_revision_version: Option<u16>,
 }
 
 fn main() -> ExitCode {
