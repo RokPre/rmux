@@ -11,6 +11,7 @@ rmux keeps named terminal sessions running independently of the terminal windows
 - [Vim navigation and selection](#vim-navigation-and-selection)
 - [Lifetimes](#lifetimes)
 - [Shared views and sizing](#shared-views-and-sizing)
+- [Input prediction](input-prediction.md)
 
 ## Terms
 
@@ -104,7 +105,7 @@ Search matches have a blue background; the current match is orange. Escape clear
 `v`, `V`, and `Ctrl-v` start or switch to character-, line-, and block-wise Visual selection, preserving the selection endpoints when switching. `o` switches the active selection end, and `t` cycles the selection type. `y` copies a Visual selection, exits Visual mode, and returns to Insert mode. In Normal mode, `yy` copies lines; `yw`, `yb`, `ye` and `yi{object}` / `ya{object}` copy supported motions and text objects (words, parentheses, brackets, braces, angle brackets, and quotes). `Escape` clears a Visual selection and returns to Normal mode. Numeric counts work with supported motions and yanks. The selected text is sent to both the X11 clipboard and primary selection; `xclip` must be installed and available in `PATH`. On failure rmux reports the clipboard error in the terminal status line.
 Visual selections have a blue background and briefly flash orange when yanked.
 
-Navigation, search, mode, and selection state belong to a buffer and are shared by every rmux window and attached client showing that buffer. Other buffers keep independent state. The screen history available to navigation, search, selection, and yanks is limited to the most recent 2,000 rows per buffer; rmux layout dividers and padding are not buffer contents.
+Navigation, search, mode, and selection state belong to a buffer and are shared by every rmux window and attached client showing that buffer. Other buffers keep independent state. The screen history available to navigation, search, selection, and yanks is limited to the most recent 2,000 scrollback rows per buffer plus the current screen; rmux layout dividers and padding are not buffer contents.
 
 Vim actions can be bound in `[bindings]` like rmux window actions. The configuration is read by each client at startup. For example, to use `n` and `N` for search-result navigation:
 

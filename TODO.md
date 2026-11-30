@@ -85,11 +85,11 @@
       - [x] TODO: Test existing local and remote workflows [latency_existing](#latency_existing)
       - [x] TODO: Test explicit prediction and cache limits [latency_limits](#latency_limits)
       - [x] TODO: Compare prediction modes under delay [latency_compare](#latency_compare)
-  - [ ] TODO: Document and version prediction [prediction_release](#prediction_release)
-    - [ ] TODO: Prepare user-facing release artifacts [release_artifacts](#release_artifacts)
-      - [ ] TODO: Document prediction behavior and safety [prediction_docs](#prediction_docs)
-      - [ ] TODO: Document reproducible latency comparisons [latency_docs](#latency_docs)
-      - [ ] TODO: Update package version [prediction_version](#prediction_version)
+  - [x] TODO: Document and version prediction [prediction_release](#prediction_release)
+    - [x] TODO: Prepare user-facing release artifacts [release_artifacts](#release_artifacts)
+      - [x] TODO: Document prediction behavior and safety [prediction_docs](#prediction_docs)
+      - [x] TODO: Document reproducible latency comparisons [latency_docs](#latency_docs)
+      - [x] TODO: Update package version [prediction_version](#prediction_version)
 
 ## headless_session_input
 
