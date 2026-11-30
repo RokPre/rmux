@@ -107,6 +107,7 @@ impl Default for Config {
             ("split_horizontal", "alt+b"),
             ("close_window", "alt+w"),
             ("equalize", "alt+="),
+            ("prediction_toggle", "alt+p"),
         ]
         .into_iter()
         .map(|(key, value)| (key.into(), value.into()))
@@ -505,6 +506,7 @@ const ACTIONS: &[&str] = &[
     "split_horizontal",
     "close_window",
     "equalize",
+    "prediction_toggle",
     "vim_left",
     "vim_insert",
     "vim_normal",

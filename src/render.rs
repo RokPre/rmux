@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
@@ -16,6 +16,58 @@ pub(crate) const BUFFER_SNAPSHOT: u8 = 4;
 pub(crate) const BUFFER_OUTPUT: u8 = 5;
 pub(crate) const VIM_STATE: u8 = crate::server::VIM_STATE;
 pub(crate) const VIM_CURSOR_STATE: u8 = crate::server::VIM_CURSOR;
+
+struct RowFrameCursorScreen<'a> {
+    frame: &'a crate::row_state::RowFrame,
+    first_row: usize,
+    last_row: usize,
+}
+
+impl<'a> RowFrameCursorScreen<'a> {
+    fn new(frame: &'a crate::row_state::RowFrame, first_row: usize) -> Option<Self> {
+        if frame.rows == 0 || frame.cols == 0 {
+            return None;
+        }
+        let complete = frame.cells.len() == usize::from(frame.rows)
+            && frame.cells.iter().enumerate().all(|(index, row)| {
+                usize::from(row.index) == index
+                    && row.start_col == 0
+                    && row.cells.len() == usize::from(frame.cols)
+            });
+        if !complete {
+            return None;
+        }
+        let last_row = first_row.checked_add(usize::from(frame.rows) - 1)?;
+        Some(Self {
+            frame,
+            first_row,
+            last_row,
+        })
+    }
+}
+
+impl crate::vim::CursorScreen for RowFrameCursorScreen<'_> {
+    fn dimensions(&self) -> (u16, u16) {
+        (self.frame.rows, self.frame.cols)
+    }
+
+    fn cursor_range(&self) -> (usize, usize) {
+        (self.first_row, self.last_row)
+    }
+    fn missing_rows_above(&self) -> bool {
+        true
+    }
+
+    fn wide_continuation(&mut self, row: usize, col: u16) -> Option<bool> {
+        let index = row.checked_sub(self.first_row)?;
+        self.frame
+            .cells
+            .get(index)?
+            .cells
+            .get(usize::from(col))
+            .map(|cell| cell.continuation)
+    }
+}
 
 #[derive(Clone, Debug, serde::Deserialize)]
 struct VimView {
@@ -63,6 +115,30 @@ fn incremental_view(view: &VimView) -> bool {
         && view.scrollback == 0
 }
 
+fn cursor_prediction_view_eligible(
+    view: &VimView,
+    checkpoint: Option<&InitialCheckpoint>,
+) -> bool {
+    !view.app_control
+        && view.mode == "normal"
+        && view.scrollback == 0
+        && view.selection.is_none()
+        && view.operator_pending.is_none()
+        && view.yank_selection.is_none()
+        && view.matches.is_empty()
+        && view.prompt.is_none()
+        && !view.operator_count_started
+        && view.continuation_eligible
+        && view.screen_start == view.history_len
+        && view.screen_end > view.screen_start
+        && checkpoint.is_some_and(|checkpoint| {
+            checkpoint.continuation_eligible
+                && checkpoint.screen_range == (view.screen_start, view.screen_end)
+                && checkpoint.server_retained_history_range
+                    == (view.server_retained_history_start, view.server_retained_history_end)
+        })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InitialCheckpoint {
     pub(crate) version: u16,
@@ -78,6 +154,17 @@ struct PendingRowFrame {
     total_bytes: usize,
 }
 
+#[derive(Clone, Copy)]
+struct PendingCursorPrediction {
+    sequence: u64,
+    buffer: u64,
+    focus: u64,
+    epoch: u64,
+    key: char,
+}
+
+pub(crate) const MAX_PENDING_CURSOR_PREDICTIONS: usize = 64;
+
 pub(crate) struct Renderer {
     snapshot: Option<LayoutSnapshot>,
     parsers: HashMap<u64, Parser>,
@@ -89,6 +176,24 @@ pub(crate) struct Renderer {
     vim: HashMap<u64, VimView>,
     initial_checkpoints: HashMap<u64, InitialCheckpoint>,
     operator_sync_pending: HashSet<u64>,
+    pending_cursor_predictions: VecDeque<PendingCursorPrediction>,
+    cursor_prediction_requested: bool,
+    cursor_prediction_ready: bool,
+    cursor_prediction_suspended: bool,
+    cursor_prediction_checkpoint_armed: bool,
+    cursor_prediction_checkpoint_active: bool,
+    cursor_prediction_resize_waiting: bool,
+    resume_prediction_on_revision: bool,
+    fenced_prediction_sequence: u64,
+    acknowledged_prediction: (u64, u64),
+    cursor_prediction_barrier: u64,
+    cursor_prediction_barrier_requires_checkpoint: bool,
+    installed_revision: u64,
+    cursor_overlay: Option<(u64, crate::vim::Position)>,
+    prediction_resync_requested: bool,
+    checkpoint_request_ids_supported: bool,
+    next_checkpoint_request_id: u64,
+    expected_checkpoint_request_id: Option<u64>,
     prompt: Option<(String, usize)>,
     bracketed_paste: Option<bool>,
     config: crate::config::Config,
@@ -124,6 +229,24 @@ impl Renderer {
             vim: HashMap::new(),
             initial_checkpoints: HashMap::new(),
             operator_sync_pending: HashSet::new(),
+            cursor_prediction_requested: false,
+            pending_cursor_predictions: VecDeque::new(),
+            prediction_resync_requested: false,
+            checkpoint_request_ids_supported: false,
+            next_checkpoint_request_id: 0,
+            expected_checkpoint_request_id: None,
+            cursor_prediction_ready: false,
+            cursor_prediction_suspended: false,
+            resume_prediction_on_revision: false,
+            cursor_prediction_checkpoint_armed: false,
+            cursor_prediction_checkpoint_active: false,
+            fenced_prediction_sequence: 0,
+            acknowledged_prediction: (0, 0),
+            cursor_prediction_resize_waiting: false,
+            installed_revision: 0,
+            cursor_overlay: None,
+            cursor_prediction_barrier: 0,
+            cursor_prediction_barrier_requires_checkpoint: false,
             prompt: None,
             bracketed_paste: None,
             config,
@@ -133,6 +256,392 @@ impl Renderer {
     }
     pub(crate) fn initial_checkpoint(&self, buffer: u64) -> Option<&InitialCheckpoint> {
         self.initial_checkpoints.get(&buffer)
+    }
+
+    pub(crate) fn toggle_cursor_prediction(&mut self) -> bool {
+        self.toggle_cursor_prediction_with_settled_input(false)
+    }
+
+    pub(crate) fn toggle_cursor_prediction_with_settled_input(
+        &mut self,
+        input_settled: bool,
+    ) -> bool {
+        self.cursor_prediction_requested = !self.cursor_prediction_requested;
+        if !self.cursor_prediction_requested {
+            self.discard_cursor_predictions();
+        } else if self.cursor_prediction_ready {
+            let coherent = input_settled
+                && self.pending_cursor_predictions.is_empty()
+                && !self.cursor_prediction_barrier_requires_checkpoint
+                && !self.cursor_prediction_resize_waiting
+                && self.installed_revision >= self.acknowledged_prediction.1
+                && self.fenced_prediction_sequence >= self.acknowledged_prediction.0;
+            if coherent {
+                self.cursor_overlay = None;
+                self.cursor_prediction_suspended = false;
+                self.resume_prediction_on_revision = false;
+                self.prediction_resync_requested = false;
+            } else {
+                self.clear_cursor_predictions();
+                self.prediction_resync_requested = true;
+                self.cursor_prediction_barrier_requires_checkpoint = true;
+            }
+        }
+        self.cursor_prediction_requested
+    }
+
+    pub(crate) fn cursor_prediction_requested(&self) -> bool {
+        self.cursor_prediction_requested
+    }
+    pub(crate) fn set_checkpoint_request_ids_supported(&mut self, supported: bool) {
+        self.checkpoint_request_ids_supported = supported;
+    }
+    pub(crate) fn checkpoint_request_outstanding(&self) -> bool {
+        self.expected_checkpoint_request_id.is_some()
+    }
+
+    pub(crate) fn checkpoint_request_payload(&mut self) -> Vec<u8> {
+        if !self.checkpoint_request_ids_supported {
+            self.expected_checkpoint_request_id = None;
+            return Vec::new();
+        }
+        self.next_checkpoint_request_id = self.next_checkpoint_request_id.saturating_add(1);
+        self.expected_checkpoint_request_id = Some(self.next_checkpoint_request_id);
+        self.next_checkpoint_request_id.to_be_bytes().to_vec()
+    }
+
+    pub(crate) fn start_cursor_prediction_checkpoint_for_payload(&mut self, payload: &[u8]) {
+        let correlated = payload.len() == 8
+            && self.expected_checkpoint_request_id
+                == Some(u64::from_be_bytes(payload.try_into().unwrap()));
+        if correlated {
+            self.expected_checkpoint_request_id = None;
+        }
+        self.cursor_prediction_checkpoint_active = correlated
+            && std::mem::take(&mut self.cursor_prediction_checkpoint_armed);
+    }
+
+    pub(crate) fn set_cursor_prediction_ready(&mut self, ready: bool) {
+        self.cursor_prediction_ready = ready;
+        if !ready {
+            self.clear_cursor_predictions();
+        }
+    }
+
+    pub(crate) fn clear_cursor_predictions(&mut self) {
+        if let Some(prediction) = self.pending_cursor_predictions.back() {
+            self.cursor_prediction_barrier =
+                self.cursor_prediction_barrier.max(prediction.sequence);
+            self.cursor_prediction_barrier_requires_checkpoint = true;
+        }
+        self.pending_cursor_predictions.clear();
+        self.cursor_overlay = None;
+        self.cursor_prediction_suspended = true;
+        self.resume_prediction_on_revision = false;
+        self.update_prediction_resync_request();
+    }
+    pub(crate) fn reject_uncommitted_prediction_state(&mut self) {
+        self.clear_cursor_predictions();
+        self.cursor_prediction_checkpoint_active = false;
+        self.cursor_prediction_checkpoint_armed = false;
+        self.expected_checkpoint_request_id = None;
+    }
+
+    pub(crate) fn clear_cursor_predictions_until_revision(&mut self) {
+        self.clear_cursor_predictions();
+        self.resume_prediction_on_revision = true;
+        self.expected_checkpoint_request_id = None;
+        self.cursor_prediction_barrier_requires_checkpoint = true;
+        self.cursor_prediction_resize_waiting = true;
+        self.cursor_prediction_checkpoint_armed = false;
+        self.cursor_prediction_checkpoint_active = false;
+        self.update_prediction_resync_request();
+    }
+
+    pub(crate) fn acknowledge_cursor_resize(&mut self) {
+        self.cursor_prediction_resize_waiting = false;
+        self.prediction_resync_requested = true;
+        self.update_prediction_resync_request();
+    }
+
+    pub(crate) fn allow_ordered_resize_checkpoint_fallback(&mut self) {
+        self.cursor_prediction_resize_waiting = false;
+        self.prediction_resync_requested = false;
+    }
+
+    pub(crate) fn suspend_cursor_prediction_for_context_change(&mut self) -> bool {
+        let requested = self.cursor_prediction_requested;
+        self.clear_cursor_predictions();
+        self.cursor_prediction_barrier_requires_checkpoint = true;
+        self.cursor_prediction_checkpoint_active = false;
+        self.cursor_prediction_checkpoint_armed = false;
+        self.expected_checkpoint_request_id = None;
+        self.prediction_resync_requested = requested;
+        requested
+    }
+
+    pub(crate) fn arm_prediction_checkpoint(&mut self) {
+        if !self.cursor_prediction_resize_waiting
+            && (!self.cursor_prediction_barrier_requires_checkpoint
+                || self.cursor_prediction_barrier <= self.acknowledged_prediction.0)
+        {
+            self.cursor_prediction_checkpoint_armed = true;
+        }
+    }
+
+    pub(crate) fn start_cursor_prediction_checkpoint(&mut self) {
+        self.cursor_prediction_checkpoint_active =
+            std::mem::take(&mut self.cursor_prediction_checkpoint_armed);
+    }
+
+    fn discard_cursor_predictions(&mut self) {
+        if let Some(prediction) = self.pending_cursor_predictions.back() {
+            self.cursor_prediction_barrier =
+                self.cursor_prediction_barrier.max(prediction.sequence);
+            self.cursor_prediction_barrier_requires_checkpoint = true;
+            self.cursor_prediction_checkpoint_active = false;
+            self.cursor_prediction_checkpoint_armed = false;
+        }
+        self.pending_cursor_predictions.clear();
+        self.cursor_overlay = None;
+        self.cursor_prediction_suspended = true;
+        self.update_prediction_resync_request();
+    }
+
+    fn record_cursor_prediction_barrier(&mut self, sequence: u64) {
+        self.cursor_prediction_barrier = self.cursor_prediction_barrier.max(sequence);
+        self.cursor_prediction_barrier_requires_checkpoint = true;
+        self.cursor_prediction_checkpoint_active = false;
+        self.cursor_prediction_checkpoint_armed = false;
+        self.pending_cursor_predictions.clear();
+        self.cursor_overlay = None;
+        self.cursor_prediction_suspended = true;
+        self.update_prediction_resync_request();
+    }
+
+    fn update_prediction_resync_request(&mut self) {
+        let acknowledged_sequence = self.acknowledged_prediction.0;
+        if self.cursor_prediction_requested
+            && self.cursor_prediction_ready
+            && !self.cursor_prediction_resize_waiting
+            && self.cursor_prediction_barrier_requires_checkpoint
+            && self.cursor_prediction_barrier <= acknowledged_sequence
+        {
+            self.prediction_resync_requested = true;
+        }
+    }
+
+    pub(crate) fn take_prediction_resync_request(&mut self) -> bool {
+        std::mem::take(&mut self.prediction_resync_requested)
+    }
+
+    pub(crate) fn cursor_prediction_suspended(&self) -> bool {
+        self.cursor_prediction_suspended
+    }
+
+    pub(crate) fn acknowledge_cursor_prediction(
+        &mut self,
+        sequence: u64,
+        revision: u64,
+    ) -> bool {
+        let previous_overlay = self.cursor_overlay;
+        let (acknowledged_sequence, acknowledged_revision) = self.acknowledged_prediction;
+        if sequence > acknowledged_sequence {
+            self.acknowledged_prediction = (sequence, revision);
+        } else if sequence == acknowledged_sequence {
+            self.acknowledged_prediction = (sequence, acknowledged_revision.max(revision));
+        }
+        self.update_prediction_resync_request();
+        self.reconcile_cursor_predictions();
+        previous_overlay != self.cursor_overlay
+    }
+
+    pub(crate) fn commit_cursor_revision(&mut self, revision: u64, checkpoint: bool) -> bool {
+        self.installed_revision = self.installed_revision.max(revision);
+        if checkpoint {
+            self.cursor_prediction_ready = true;
+        }
+        let previous_overlay = self.cursor_overlay;
+        self.reconcile_cursor_predictions();
+        if checkpoint {
+            let fresh_checkpoint =
+                std::mem::take(&mut self.cursor_prediction_checkpoint_active);
+            if fresh_checkpoint
+                && !self.cursor_prediction_resize_waiting
+                && self.cursor_prediction_barrier <= self.fenced_prediction_sequence
+            {
+                self.cursor_prediction_barrier = 0;
+                self.cursor_prediction_barrier_requires_checkpoint = false;
+                self.cursor_prediction_suspended = false;
+                self.resume_prediction_on_revision = false;
+                self.prediction_resync_requested = false;
+            } else if !fresh_checkpoint
+                && self.cursor_prediction_barrier == 0
+                && !self.cursor_prediction_barrier_requires_checkpoint
+                && !self.resume_prediction_on_revision
+            {
+                self.cursor_prediction_suspended = false;
+            }
+            self.update_prediction_resync_request();
+        }
+        previous_overlay != self.cursor_overlay
+    }
+
+    fn reconcile_cursor_predictions(&mut self) {
+        let (acknowledged_sequence, acknowledged_revision) = self.acknowledged_prediction;
+        let fence_advanced = self.installed_revision >= acknowledged_revision
+            && acknowledged_sequence > self.fenced_prediction_sequence;
+        if fence_advanced {
+            self.fenced_prediction_sequence = acknowledged_sequence;
+        }
+        while self.pending_cursor_predictions.front().is_some_and(|prediction| {
+            prediction.sequence <= self.fenced_prediction_sequence
+        }) {
+            self.pending_cursor_predictions.pop_front();
+        }
+        if self.pending_cursor_predictions.is_empty() {
+            self.cursor_overlay = None;
+        } else if fence_advanced {
+            self.rebuild_cursor_overlay();
+        } else if !self.cursor_prediction_context_matches() {
+            if let Some(prediction) = self.pending_cursor_predictions.back() {
+                self.cursor_prediction_barrier =
+                    self.cursor_prediction_barrier.max(prediction.sequence);
+                self.cursor_prediction_barrier_requires_checkpoint = true;
+            }
+            self.discard_cursor_predictions();
+            self.cursor_prediction_suspended = true;
+            self.update_prediction_resync_request();
+        }
+    }
+
+    /// Queue only after the original frame has been written successfully.
+    pub(crate) fn predict_cursor_bytes(&mut self, bytes: &[u8], sequence: u64) -> bool {
+        let previous_overlay = self.cursor_overlay;
+        let supported_motion = !bytes.is_empty()
+            && bytes
+                .iter()
+                .all(|byte| matches!(*byte, b'h' | b'j' | b'k' | b'l'));
+        if !self.cursor_prediction_requested {
+            if !supported_motion || self.cursor_prediction_barrier_requires_checkpoint {
+                self.record_cursor_prediction_barrier(sequence);
+            }
+            return previous_overlay != self.cursor_overlay;
+        }
+        if !self.cursor_prediction_ready
+            || self.cursor_prediction_suspended
+            || !supported_motion
+            || bytes.len() > MAX_PENDING_CURSOR_PREDICTIONS
+                .saturating_sub(self.pending_cursor_predictions.len())
+        {
+            self.record_cursor_prediction_barrier(sequence);
+            return previous_overlay != self.cursor_overlay;
+        }
+        if !self.cursor_prediction_context_matches() {
+            self.record_cursor_prediction_barrier(sequence);
+            return previous_overlay != self.cursor_overlay;
+        }
+        let current_overlay = self.cursor_overlay;
+        let Some((buffer, focus, epoch, position)) = (|| {
+            let snapshot = self.snapshot.as_ref()?;
+            let buffer = snapshot.active_buffer?;
+            let focus = snapshot.focused_window;
+            let view = self.vim.get(&buffer)?;
+            let frame = self.row_screens.get(&buffer)?;
+            let mut position = if self.pending_cursor_predictions.is_empty() {
+                crate::vim::Position {
+                    row: view.cursor_row,
+                    col: view.cursor_col,
+                }
+            } else {
+                current_overlay.filter(|(overlay_buffer, _)| *overlay_buffer == buffer)?.1
+            };
+            let mut screen = RowFrameCursorScreen::new(frame, view.history_len)?;
+            for &byte in bytes {
+                let key = char::from(byte);
+                let vim = crate::vim::Vim::from_cursor_checkpoint(crate::vim::Mode::Normal, position);
+                position = vim.predicted_cursor_motion(&mut screen, key)?;
+            }
+            Some((buffer, focus, frame.epoch, position))
+        })() else {
+            self.record_cursor_prediction_barrier(sequence);
+            return previous_overlay != self.cursor_overlay;
+        };
+        for &byte in bytes {
+            self.pending_cursor_predictions.push_back(PendingCursorPrediction {
+                sequence,
+                buffer,
+                focus,
+                epoch,
+                key: char::from(byte),
+            });
+        }
+        self.cursor_overlay = Some((buffer, position));
+        previous_overlay != self.cursor_overlay
+    }
+
+    fn cursor_prediction_context_matches(&self) -> bool {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return false;
+        };
+        let Some(buffer) = snapshot.active_buffer else {
+            return false;
+        };
+        let Some(view) = self.vim.get(&buffer) else {
+            return false;
+        };
+        let view_eligible =
+            cursor_prediction_view_eligible(view, self.initial_checkpoints.get(&buffer));
+        if !self.cursor_prediction_requested
+            || !self.cursor_prediction_ready
+            || self.cursor_prediction_suspended
+            || !view_eligible
+        {
+            return false;
+        }
+        let Some(frame) = self.row_screens.get(&buffer) else {
+            return false;
+        };
+        if frame.alternate
+            || frame.buffer != buffer
+            || usize::from(frame.rows) != view.screen_end.saturating_sub(view.screen_start)
+            || RowFrameCursorScreen::new(frame, view.history_len).is_none()
+        {
+            return false;
+        }
+        self.pending_cursor_predictions.iter().all(|prediction| {
+            prediction.buffer == buffer
+                && prediction.focus == snapshot.focused_window
+                && prediction.epoch == frame.epoch
+        }) && (self.pending_cursor_predictions.is_empty() || self.cursor_overlay.is_some())
+    }
+
+    fn rebuild_cursor_overlay(&mut self) {
+        let overlay = (|| {
+            if !self.cursor_prediction_context_matches() {
+                return None;
+            }
+            let snapshot = self.snapshot.as_ref()?;
+            let buffer = snapshot.active_buffer?;
+            let view = self.vim.get(&buffer)?;
+            let frame = self.row_screens.get(&buffer)?;
+            let mut screen = RowFrameCursorScreen::new(frame, view.history_len)?;
+            let mut position = crate::vim::Position {
+                row: view.cursor_row,
+                col: view.cursor_col,
+            };
+            for prediction in &self.pending_cursor_predictions {
+                let vim =
+                    crate::vim::Vim::from_cursor_checkpoint(crate::vim::Mode::Normal, position);
+                position = vim.predicted_cursor_motion(&mut screen, prediction.key)?;
+            }
+            Some((buffer, position))
+        })();
+        if let Some(overlay) = overlay {
+            self.cursor_overlay = Some(overlay);
+        } else {
+            self.discard_cursor_predictions();
+        }
     }
     #[cfg(test)]
     pub(crate) fn test_row_screen(&self, buffer: u64) -> Option<&crate::row_state::RowFrame> {
@@ -201,7 +710,6 @@ impl Renderer {
                     .ok_or_else(|| invalid_frame("Vim cursor delta before state"))?;
                 view.cursor_row = row;
                 view.cursor_col = col;
-                self.initial_checkpoints.remove(&buffer);
             }
             crate::server::HISTORY_SNAPSHOT => {
                 self.safe_output = None;
@@ -210,7 +718,6 @@ impl Renderer {
                     return Err(invalid_frame("short history snapshot"));
                 }
                 let buffer = read_u64(payload, 0);
-                self.initial_checkpoints.remove(&buffer);
                 let rows = std::num::NonZeroU16::new(read_u16(payload, 8))
                     .ok_or_else(|| invalid_frame("zero-sized history snapshot"))?;
                 let cols = std::num::NonZeroU16::new(read_u16(payload, 10))
@@ -218,6 +725,9 @@ impl Renderer {
                 let offset = u32::from_be_bytes(payload[12..16].try_into().unwrap());
                 let continuation = offset & (1 << 31) != 0;
                 let offset = offset & !(1 << 31);
+                if offset != 0 {
+                    self.initial_checkpoints.remove(&buffer);
+                }
                 if continuation {
                     let parser = self
                         .history_parsers
@@ -249,7 +759,7 @@ impl Renderer {
                 }
             }
             VIM_STATE | crate::server::INITIAL_CHECKPOINT => {
-                let view: VimView = serde_json::from_slice(payload)
+                let mut view: VimView = serde_json::from_slice(payload)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                 if kind == crate::server::INITIAL_CHECKPOINT && view.checkpoint_version != Some(1) {
                     return Err(invalid_frame("unsupported initial checkpoint version"));
@@ -270,8 +780,17 @@ impl Renderer {
                             screen_range: (view.screen_start, view.screen_end),
                         },
                     );
-                } else {
-                    self.initial_checkpoints.remove(&view.buffer);
+                }
+                if kind == VIM_STATE
+                    && let Some(checkpoint) = self.initial_checkpoints.get(&view.buffer)
+                {
+                    view.continuation_eligible = checkpoint.continuation_eligible;
+                    view.server_retained_history_start =
+                        checkpoint.server_retained_history_range.0;
+                    view.server_retained_history_end =
+                        checkpoint.server_retained_history_range.1;
+                    view.screen_start = checkpoint.screen_range.0;
+                    view.screen_end = checkpoint.screen_range.1;
                 }
                 let preserve = self.vim.get(&view.buffer).is_some_and(|previous| {
                     incremental_view(previous)
@@ -679,7 +1198,6 @@ impl Renderer {
             current.cursor_visible = frame.cursor_visible;
             current.bracketed_paste = frame.bracketed_paste;
         }
-        self.initial_checkpoints.remove(&buffer);
         Ok(())
     }
     pub(crate) fn set_layout(&mut self, snapshot: LayoutSnapshot) {
@@ -707,7 +1225,8 @@ impl Renderer {
             .values()
             .map(|pending| pending.total_bytes)
             .sum();
-        self.initial_checkpoints.clear();
+        self.initial_checkpoints
+            .retain(|buffer, _| snapshot.buffers.contains(buffer));
         self.operator_sync_pending
             .retain(|buffer| snapshot.buffers.contains(buffer));
         self.snapshot = Some(snapshot);
@@ -824,6 +1343,12 @@ impl Renderer {
                 )?;
             } else {
                 draw_buffer_line(output, snapshot, cols, &geometry, &self.config)?;
+                draw_prediction_status(
+                    output,
+                    cols,
+                    self.cursor_prediction_requested,
+                    &self.config,
+                )?;
             }
         }
         let can_cache = self.prompt.is_none()
@@ -981,7 +1506,7 @@ impl Renderer {
                             "normal" | "visual" | "visual-line" | "visual-block"
                         )
                 });
-                let (cursor_row, cursor_col) = if let Some(view) = vim_cursor {
+                let (mut cursor_row, mut cursor_col) = if let Some(view) = vim_cursor {
                     let offset = self
                         .history_offsets
                         .get(&placement.buffer)
@@ -999,6 +1524,24 @@ impl Renderer {
                         usize::from(col.min(size.1.get().saturating_sub(1))),
                     )
                 };
+                if let Some((_, position)) = self
+                    .cursor_overlay
+                    .filter(|(buffer, _)| *buffer == placement.buffer)
+                {
+                    let offset = vim_cursor
+                        .map(|view| {
+                            self.history_offsets
+                                .get(&placement.buffer)
+                                .copied()
+                                .unwrap_or(view.scrollback)
+                        })
+                        .unwrap_or(0);
+                    let view_top = vim_cursor
+                        .map(|view| view.history_len.saturating_sub(offset))
+                        .unwrap_or(0);
+                    cursor_row = position.row.saturating_sub(view_top);
+                    cursor_col = usize::from(position.col);
+                }
                 let native_cursor_visible = vim_cursor.is_some()
                     || (!self.history_parsers.contains_key(&placement.buffer)
                         && !screen.hide_cursor());
@@ -1023,7 +1566,7 @@ impl Renderer {
                             "normal" | "visual" | "visual-line" | "visual-block"
                         )
                 });
-                let (cursor_row, cursor_col) = vim_cursor.map_or(
+                let (mut cursor_row, mut cursor_col) = vim_cursor.map_or(
                     (
                         usize::from(frame.cursor_row),
                         usize::from(frame.cursor_col.min(frame.cols.saturating_sub(1))),
@@ -1041,6 +1584,24 @@ impl Renderer {
                         )
                     },
                 );
+                if let Some((_, position)) = self
+                    .cursor_overlay
+                    .filter(|(buffer, _)| *buffer == placement.buffer)
+                {
+                    let offset = vim_cursor
+                        .map(|view| {
+                            self.history_offsets
+                                .get(&placement.buffer)
+                                .copied()
+                                .unwrap_or(view.scrollback)
+                        })
+                        .unwrap_or(0);
+                    let view_top = vim_cursor
+                        .map(|view| view.history_len.saturating_sub(offset))
+                        .unwrap_or(0);
+                    cursor_row = position.row.saturating_sub(view_top);
+                    cursor_col = usize::from(position.col);
+                }
                 if (vim_cursor.is_some() || frame.cursor_visible)
                     && cursor_row < usize::from(height)
                     && cursor_col < usize::from(width)
@@ -1204,6 +1765,44 @@ fn draw_clipped_text(
         *width += char_width;
     }
     Ok(true)
+}
+
+fn draw_prediction_status(
+    output: &mut impl Write,
+    cols: u16,
+    requested: bool,
+    config: &crate::config::Config,
+) -> io::Result<()> {
+    if !requested {
+        return Ok(());
+    }
+    let label = "Predict on (inactive)";
+    let width = label.len();
+    if width > usize::from(cols) {
+        return Ok(());
+    }
+    let foreground = config
+        .buffer_line
+        .rename_foreground
+        .as_deref()
+        .unwrap_or(&config.buffer_line.focused_foreground);
+    let background = config
+        .buffer_line
+        .rename_background
+        .as_deref()
+        .unwrap_or(&config.buffer_line.background);
+    queue!(
+        output,
+        MoveTo(cols - width as u16, 0),
+        SetForegroundColor(crate::config::parse_color(foreground).unwrap()),
+        SetBackgroundColor(crate::config::parse_color(background).unwrap()),
+        SetAttribute(if config.buffer_line.bold {
+            Attribute::Bold
+        } else {
+            Attribute::NormalIntensity
+        }),
+        Print(label)
+    )
 }
 
 fn draw_header_line(
@@ -1854,6 +2453,7 @@ fn invalid_frame(message: &'static str) -> io::Error {
 mod tests {
     use super::*;
     use crate::server::INITIAL_CHECKPOINT;
+    use crate::vim::CursorScreen;
     fn row_cell(contents: &str, wide: bool, continuation: bool) -> crate::row_state::CellRecord {
         crate::row_state::CellRecord {
             contents: contents.to_owned(),
@@ -1867,6 +2467,510 @@ mod tests {
             underline: true,
             inverse: false,
         }
+    }
+    fn prediction_view(app_control: bool) -> VimView {
+        VimView {
+            buffer: 1,
+            mode: "normal".into(),
+            cursor_row: 12,
+            cursor_col: 0,
+            selection: None,
+            yank_selection: None,
+            yank_mode: None,
+            selection_mode: None,
+            matches: Vec::new(),
+            active_match: None,
+            prompt: None,
+            app_control,
+            history_len: 12,
+            scrollback: 0,
+            operator_pending: None,
+            operator_count_started: false,
+            checkpoint_version: Some(1),
+            continuation_eligible: true,
+            server_retained_history_start: 0,
+            server_retained_history_end: 12,
+            screen_start: 12,
+            screen_end: 15,
+        }
+    }
+    fn ready_prediction_renderer() -> Renderer {
+        let mut renderer = Renderer::default();
+        renderer.snapshot = Some(LayoutSnapshot {
+            tree: crate::layout::WindowNode::Window { id: 1, buffer: 1 },
+            focused_window: 1,
+            active_buffer: Some(1),
+            buffers: vec![1],
+            buffer_names: HashMap::new(),
+        });
+        renderer.vim.insert(1, prediction_view(false));
+        renderer.initial_checkpoints.insert(
+            1,
+            InitialCheckpoint {
+                version: 1,
+                mode: "normal".into(),
+                cursor_row: 12,
+                cursor_col: 0,
+                continuation_eligible: true,
+                server_retained_history_range: (0, 12),
+                screen_range: (12, 15),
+            },
+        );
+        renderer.row_screens.insert(
+            1,
+            crate::row_state::RowFrame {
+                buffer: 1,
+                epoch: 2,
+                origin: 100,
+                rows: 3,
+                cols: 4,
+                alternate: false,
+                cursor_row: 0,
+                cursor_col: 0,
+                cursor_visible: true,
+                bracketed_paste: false,
+                checkpoint: true,
+                cells: (0u16..3)
+                    .map(|index| crate::row_state::RowRecord {
+                        id: 100 + u64::from(index),
+                        index,
+                        wrapped: false,
+                        start_col: 0,
+                        cells: (0..4)
+                            .map(|_| row_cell(" ", false, false))
+                            .collect(),
+                    })
+                    .collect(),
+            },
+        );
+        renderer.toggle_cursor_prediction();
+        renderer.cursor_prediction_ready = true;
+        renderer
+    }
+
+    #[test]
+    fn predictions_reconcile_only_after_ack_revision_fence() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(renderer.predict_cursor_bytes(b"l", 1));
+        assert_eq!(renderer.vim[&1].cursor_col, 0);
+        assert_eq!(renderer.cursor_overlay.unwrap().1.col, 1);
+
+        renderer.acknowledge_cursor_prediction(1, 8);
+        assert_eq!(renderer.pending_cursor_predictions.len(), 1);
+        renderer.commit_cursor_revision(7, false);
+        assert_eq!(renderer.pending_cursor_predictions.len(), 1);
+        renderer.commit_cursor_revision(8, false);
+        assert!(renderer.pending_cursor_predictions.is_empty());
+        assert!(renderer.cursor_overlay.is_none());
+    }
+
+    #[test]
+    fn cumulative_ack_fences_multiple_in_flight_keys() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(renderer.predict_cursor_bytes(b"l", 1));
+        assert!(renderer.predict_cursor_bytes(b"l", 2));
+        renderer.acknowledge_cursor_prediction(2, 12);
+        assert_eq!(renderer.pending_cursor_predictions.len(), 2);
+        renderer.commit_cursor_revision(11, false);
+        assert_eq!(renderer.pending_cursor_predictions.len(), 2);
+        renderer.commit_cursor_revision(12, false);
+        assert!(renderer.pending_cursor_predictions.is_empty());
+        assert!(renderer.cursor_overlay.is_none());
+    }
+
+    #[test]
+    fn state_before_ack_keeps_matching_cursor_stable() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(renderer.predict_cursor_bytes(b"l", 1));
+        renderer.vim.get_mut(&1).unwrap().cursor_col = 1;
+        renderer.commit_cursor_revision(8, false);
+        assert_eq!(renderer.cursor_overlay.unwrap().1.col, 1);
+        renderer.acknowledge_cursor_prediction(1, 8);
+        assert!(renderer.cursor_overlay.is_none());
+        assert_eq!(renderer.vim[&1].cursor_col, 1);
+    }
+
+    #[test]
+    fn earlier_authoritative_prefix_before_ack_does_not_replay_twice() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(renderer.predict_cursor_bytes(b"l", 1));
+        assert!(renderer.predict_cursor_bytes(b"l", 2));
+        assert_eq!(renderer.cursor_overlay.unwrap().1.col, 2);
+        renderer.vim.get_mut(&1).unwrap().cursor_col = 1;
+        renderer.commit_cursor_revision(6, false);
+        assert_eq!(renderer.cursor_overlay.unwrap().1.col, 2);
+        assert_eq!(renderer.vim[&1].cursor_col, 1);
+        renderer.acknowledge_cursor_prediction(1, 6);
+        assert_eq!(renderer.pending_cursor_predictions.len(), 1);
+        assert_eq!(renderer.cursor_overlay.unwrap().1.col, 2);
+    }
+    #[test]
+    fn later_input_replays_without_replaying_effectful_input() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(renderer.predict_cursor_bytes(b"l", 1));
+        renderer.vim.get_mut(&1).unwrap().cursor_col = 1;
+        renderer.commit_cursor_revision(4, false);
+        assert_eq!(renderer.cursor_overlay.unwrap().1.col, 1);
+        assert!(renderer.predict_cursor_bytes(b"l", 2));
+        assert_eq!(renderer.cursor_overlay.unwrap().1.col, 2);
+        assert!(renderer.predict_cursor_bytes(b"paste", 3));
+        assert_eq!(renderer.vim[&1].cursor_col, 1);
+        assert!(renderer.pending_cursor_predictions.is_empty());
+        assert!(renderer.cursor_overlay.is_none());
+        assert!(!renderer.take_prediction_resync_request());
+        renderer.acknowledge_cursor_prediction(3, 4);
+        assert!(renderer.take_prediction_resync_request());
+    }
+    #[test]
+    fn coalesced_motion_batch_replays_in_order_under_one_ack() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(renderer.predict_cursor_bytes(b"hhhl", 1));
+        assert_eq!(renderer.pending_cursor_predictions.len(), 4);
+        assert!(
+            renderer
+                .pending_cursor_predictions
+                .iter()
+                .all(|prediction| prediction.sequence == 1)
+        );
+        assert_eq!(renderer.cursor_overlay.unwrap().1.col, 1);
+
+        renderer.vim.get_mut(&1).unwrap().cursor_col = 1;
+        renderer.commit_cursor_revision(5, false);
+        renderer.acknowledge_cursor_prediction(1, 5);
+        assert!(renderer.pending_cursor_predictions.is_empty());
+        assert!(renderer.cursor_overlay.is_none());
+        assert_eq!(renderer.vim[&1].cursor_col, 1);
+    }
+
+    #[test]
+    fn other_client_revision_does_not_guess_input_attribution() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(renderer.predict_cursor_bytes(b"l", 1));
+        assert!(renderer.predict_cursor_bytes(b"l", 2));
+        assert_eq!(renderer.cursor_overlay.unwrap().1.col, 2);
+        let view = renderer.vim.get_mut(&1).unwrap();
+        view.cursor_row = 14;
+        view.cursor_col = 1;
+        renderer.commit_cursor_revision(9, false);
+        assert_eq!(renderer.cursor_overlay.unwrap().1.col, 2);
+        assert_eq!(renderer.pending_cursor_predictions.len(), 2);
+    }
+
+    #[test]
+    fn unsupported_prefixes_wait_for_ack_and_fresh_checkpoint() {
+        for prefix in [b"3".as_slice(), b"i".as_slice()] {
+            let mut renderer = ready_prediction_renderer();
+            assert!(!renderer.predict_cursor_bytes(prefix, 1));
+            assert!(!renderer.predict_cursor_bytes(b"l", 2));
+            assert!(renderer.pending_cursor_predictions.is_empty());
+            assert!(renderer.cursor_overlay.is_none());
+            assert!(!renderer.take_prediction_resync_request());
+
+            renderer.start_cursor_prediction_checkpoint();
+            renderer.acknowledge_cursor_prediction(2, 5);
+            assert!(renderer.take_prediction_resync_request());
+            renderer.commit_cursor_revision(5, true);
+            assert!(renderer.cursor_prediction_suspended);
+            renderer.arm_prediction_checkpoint();
+            renderer.start_cursor_prediction_checkpoint();
+            renderer.commit_cursor_revision(5, true);
+            assert!(!renderer.cursor_prediction_suspended);
+        }
+        let mut renderer = ready_prediction_renderer();
+        assert!(!renderer.predict_cursor_bytes(b"3l", 1));
+        assert!(renderer.pending_cursor_predictions.is_empty());
+        assert!(renderer.cursor_overlay.is_none());
+        renderer.acknowledge_cursor_prediction(1, 5);
+        assert!(renderer.take_prediction_resync_request());
+    }
+
+
+
+    #[test]
+    fn focus_mismatch_preserves_unacknowledged_sequence_barrier() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(renderer.predict_cursor_bytes(b"l", 1));
+        renderer.snapshot.as_mut().unwrap().focused_window = 2;
+        renderer.commit_cursor_revision(5, false);
+        assert!(renderer.pending_cursor_predictions.is_empty());
+        assert!(renderer.cursor_overlay.is_none());
+        assert!(renderer.cursor_prediction_suspended);
+        assert!(!renderer.take_prediction_resync_request());
+        renderer.acknowledge_cursor_prediction(1, 5);
+        assert!(renderer.take_prediction_resync_request());
+    }
+
+    #[test]
+    fn prediction_bounds_and_row_epoch_reset_fail_closed() {
+        let mut renderer = ready_prediction_renderer();
+        for sequence in 1..=MAX_PENDING_CURSOR_PREDICTIONS as u64 {
+            renderer.predict_cursor_bytes(b"l", sequence);
+        }
+        assert_eq!(
+            renderer.pending_cursor_predictions.len(),
+            MAX_PENDING_CURSOR_PREDICTIONS
+        );
+        assert!(renderer.predict_cursor_bytes(b"l", 65));
+        assert!(renderer.pending_cursor_predictions.is_empty());
+        assert!(!renderer.take_prediction_resync_request());
+        assert!(renderer.cursor_overlay.is_none());
+
+        renderer.acknowledge_cursor_prediction(65, 10);
+        assert!(renderer.take_prediction_resync_request());
+        renderer.arm_prediction_checkpoint();
+        renderer.start_cursor_prediction_checkpoint();
+        renderer.commit_cursor_revision(10, true);
+        assert!(renderer.predict_cursor_bytes(b"l", 66));
+        renderer.row_screens.get_mut(&1).unwrap().epoch += 1;
+        renderer.commit_cursor_revision(11, false);
+        assert!(renderer.pending_cursor_predictions.is_empty());
+        assert!(renderer.cursor_overlay.is_none());
+        assert!(renderer.cursor_prediction_suspended);
+        assert!(!renderer.take_prediction_resync_request());
+        renderer.acknowledge_cursor_prediction(66, 11);
+        assert!(renderer.take_prediction_resync_request());
+        renderer.arm_prediction_checkpoint();
+        renderer.start_cursor_prediction_checkpoint();
+        renderer.commit_cursor_revision(11, true);
+        assert!(!renderer.cursor_prediction_suspended);
+        assert!(renderer.predict_cursor_bytes(b"l", 67));
+    }
+
+    #[test]
+    fn resize_waits_for_fresh_checkpoint_not_unrelated_revision() {
+        let mut renderer = ready_prediction_renderer();
+        renderer.clear_cursor_predictions_until_revision();
+        assert!(!renderer.take_prediction_resync_request());
+        renderer.commit_cursor_revision(5, false);
+        assert!(renderer.cursor_prediction_suspended);
+        renderer.arm_prediction_checkpoint();
+        renderer.start_cursor_prediction_checkpoint();
+        renderer.commit_cursor_revision(5, true);
+        assert!(renderer.cursor_prediction_suspended);
+
+        renderer.acknowledge_cursor_resize();
+        assert!(renderer.take_prediction_resync_request());
+        renderer.arm_prediction_checkpoint();
+        renderer.start_cursor_prediction_checkpoint();
+        renderer.commit_cursor_revision(5, true);
+        assert!(!renderer.cursor_prediction_suspended);
+    }
+
+    #[test]
+    fn ordered_resize_checkpoint_fallback_reenables_prediction() {
+        let mut renderer = ready_prediction_renderer();
+        renderer.clear_cursor_predictions_until_revision();
+        renderer.commit_cursor_revision(5, false);
+        assert!(renderer.cursor_prediction_suspended);
+        renderer.allow_ordered_resize_checkpoint_fallback();
+        renderer.arm_prediction_checkpoint();
+        renderer.start_cursor_prediction_checkpoint();
+        renderer.commit_cursor_revision(5, true);
+        assert!(!renderer.cursor_prediction_suspended);
+    }
+
+    #[test]
+    fn interleaved_old_checkpoint_cannot_release_new_context_barrier() {
+        let mut renderer = ready_prediction_renderer();
+        renderer.set_checkpoint_request_ids_supported(true);
+        assert!(renderer.suspend_cursor_prediction_for_context_change());
+        assert!(renderer.take_prediction_resync_request());
+        let older_request = renderer.checkpoint_request_payload();
+        renderer.arm_prediction_checkpoint();
+
+        assert!(renderer.suspend_cursor_prediction_for_context_change());
+        assert!(renderer.take_prediction_resync_request());
+        let current_request = renderer.checkpoint_request_payload();
+        renderer.arm_prediction_checkpoint();
+
+        renderer.start_cursor_prediction_checkpoint_for_payload(&older_request);
+        renderer.commit_cursor_revision(5, true);
+        assert!(renderer.cursor_prediction_suspended);
+        assert!(renderer.checkpoint_request_outstanding());
+        assert!(renderer.cursor_prediction_checkpoint_armed);
+
+        renderer.start_cursor_prediction_checkpoint_for_payload(&current_request);
+        assert!(!renderer.checkpoint_request_outstanding());
+        renderer.commit_cursor_revision(5, true);
+        assert!(!renderer.cursor_prediction_suspended);
+    }
+
+    #[test]
+    fn focus_context_change_clears_overlay_before_resync() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(renderer.predict_cursor_bytes(b"l", 1));
+        assert!(renderer.cursor_overlay.is_some());
+        assert!(renderer.suspend_cursor_prediction_for_context_change());
+        assert!(renderer.cursor_overlay.is_none());
+        assert!(renderer.pending_cursor_predictions.is_empty());
+        assert!(renderer.cursor_prediction_suspended);
+        assert!(renderer.take_prediction_resync_request());
+        assert!(!renderer.cursor_prediction_checkpoint_armed);
+        renderer.acknowledge_cursor_prediction(1, 5);
+        assert!(renderer.take_prediction_resync_request());
+    }
+
+    #[test]
+    fn uncommitted_state_rejection_clears_overlay_and_preserves_barrier() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(renderer.predict_cursor_bytes(b"l", 1));
+        renderer.arm_prediction_checkpoint();
+        renderer.start_cursor_prediction_checkpoint();
+        renderer.reject_uncommitted_prediction_state();
+        assert!(renderer.cursor_overlay.is_none());
+        assert!(renderer.pending_cursor_predictions.is_empty());
+        assert!(renderer.cursor_prediction_suspended);
+        assert!(!renderer.cursor_prediction_checkpoint_active);
+        assert!(!renderer.take_prediction_resync_request());
+        renderer.acknowledge_cursor_prediction(1, 5);
+        assert!(renderer.take_prediction_resync_request());
+    }
+
+    #[test]
+    fn checkpoint_started_before_barrier_ack_cannot_release_prediction() {
+        let mut renderer = ready_prediction_renderer();
+        renderer.arm_prediction_checkpoint();
+        renderer.start_cursor_prediction_checkpoint();
+        renderer.predict_cursor_bytes(b"i", 1);
+        renderer.acknowledge_cursor_prediction(1, 8);
+        assert!(renderer.take_prediction_resync_request());
+        renderer.commit_cursor_revision(8, true);
+        assert!(renderer.cursor_prediction_suspended);
+        renderer.arm_prediction_checkpoint();
+        renderer.start_cursor_prediction_checkpoint();
+        renderer.commit_cursor_revision(8, true);
+        assert!(!renderer.cursor_prediction_suspended);
+    }
+
+    #[test]
+    fn cursor_prediction_rejects_app_control_and_untrusted_checkpoints() {
+        let checkpoint = InitialCheckpoint {
+            version: 1,
+            mode: "normal".into(),
+            cursor_row: 12,
+            cursor_col: 0,
+            continuation_eligible: true,
+            server_retained_history_range: (0, 12),
+            screen_range: (12, 15),
+        };
+        assert!(cursor_prediction_view_eligible(
+            &prediction_view(false),
+            Some(&checkpoint)
+        ));
+        assert!(!cursor_prediction_view_eligible(
+            &prediction_view(true),
+            Some(&checkpoint)
+        ));
+        let mut untrusted = checkpoint;
+        untrusted.continuation_eligible = false;
+        assert!(!cursor_prediction_view_eligible(
+            &prediction_view(false),
+            Some(&untrusted)
+        ));
+    }
+
+    #[test]
+    fn borrowed_row_screen_maps_only_complete_current_rows() {
+        let frame = crate::row_state::RowFrame {
+            buffer: 1,
+            epoch: 2,
+            origin: 7,
+            rows: 1,
+            cols: 2,
+            alternate: false,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            bracketed_paste: false,
+            checkpoint: true,
+            cells: vec![crate::row_state::RowRecord {
+                id: 7,
+                index: 0,
+                wrapped: false,
+                start_col: 0,
+                cells: vec![row_cell("界", true, false), row_cell("", false, true)],
+            }],
+        };
+        let mut screen = RowFrameCursorScreen::new(&frame, 12).unwrap();
+        assert_eq!(screen.cursor_range(), (12, 12));
+        assert_eq!(screen.wide_continuation(12, 1), Some(true));
+        assert_eq!(screen.wide_continuation(11, 1), None);
+        assert_eq!(
+            crate::vim::cursor_motion(
+                &mut screen,
+                crate::vim::Position { row: 12, col: 0 },
+                'k',
+                1,
+            ),
+            None
+        );
+
+        let mut incomplete = frame.clone();
+        incomplete.cells[0].cells.pop();
+        assert!(RowFrameCursorScreen::new(&incomplete, 12).is_none());
+    }
+
+    #[test]
+    fn settled_toggle_enables_from_coherent_authoritative_state() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(!renderer.toggle_cursor_prediction());
+        assert!(renderer.cursor_prediction_suspended);
+        assert!(renderer.toggle_cursor_prediction_with_settled_input(true));
+        assert!(!renderer.cursor_prediction_suspended);
+        assert!(!renderer.take_prediction_resync_request());
+        assert!(renderer.predict_cursor_bytes(b"l", 1));
+    }
+    #[test]
+    fn disabled_unsupported_input_requires_correlated_checkpoint_before_toggle() {
+        let mut renderer = ready_prediction_renderer();
+        renderer.set_checkpoint_request_ids_supported(true);
+        assert!(!renderer.toggle_cursor_prediction());
+        assert!(!renderer.predict_cursor_bytes(b"3", 1));
+        renderer.acknowledge_cursor_prediction(1, 5);
+        renderer.commit_cursor_revision(5, false);
+        assert!(renderer.cursor_prediction_barrier_requires_checkpoint);
+        assert!(renderer.toggle_cursor_prediction_with_settled_input(true));
+        assert!(renderer.cursor_prediction_suspended);
+        assert!(renderer.take_prediction_resync_request());
+
+        let checkpoint_id = renderer.checkpoint_request_payload();
+        renderer.arm_prediction_checkpoint();
+        renderer.start_cursor_prediction_checkpoint_for_payload(&checkpoint_id);
+        renderer.commit_cursor_revision(5, true);
+        renderer.initial_checkpoints.get_mut(&1).unwrap().continuation_eligible = false;
+        assert!(!renderer.predict_cursor_bytes(b"l", 2));
+        assert!(renderer.cursor_overlay.is_none());
+    }
+
+    #[test]
+    fn disabled_layout_change_blocks_fast_toggle_until_checkpoint() {
+        let mut renderer = ready_prediction_renderer();
+        renderer.set_checkpoint_request_ids_supported(true);
+        let stale_request = renderer.checkpoint_request_payload();
+        renderer.arm_prediction_checkpoint();
+        assert!(!renderer.toggle_cursor_prediction());
+        assert!(!renderer.suspend_cursor_prediction_for_context_change());
+        assert!(renderer.cursor_prediction_barrier_requires_checkpoint);
+        assert!(!renderer.checkpoint_request_outstanding());
+        assert!(!renderer.take_prediction_resync_request());
+
+        assert!(renderer.toggle_cursor_prediction_with_settled_input(true));
+        assert!(renderer.cursor_prediction_suspended);
+        assert!(renderer.take_prediction_resync_request());
+        assert_ne!(renderer.checkpoint_request_payload(), stale_request);
+        assert!(!renderer.predict_cursor_bytes(b"h", 1));
+        assert!(renderer.cursor_overlay.is_none());
+    }
+
+    #[test]
+    fn toggle_records_intent_without_enabling_unreconciled_prediction() {
+        let mut renderer = Renderer::default();
+        assert!(!renderer.cursor_prediction_requested());
+        assert!(renderer.toggle_cursor_prediction());
+        assert!(renderer.cursor_prediction_requested());
+        assert!(!renderer.predict_cursor_bytes(b"l", 1));
+        assert!(!renderer.toggle_cursor_prediction());
+        assert!(!renderer.predict_cursor_bytes(b"l", 2));
     }
 
     #[test]
@@ -2146,7 +3250,7 @@ mod tests {
     }
 
     #[test]
-    fn initial_checkpoint_reports_retained_availability_and_invalidates_on_vim_update() {
+    fn initial_checkpoint_remains_separate_from_live_vim_cursor() {
         let mut renderer = Renderer::default();
         let payload = serde_json::json!({
             "buffer": 7,
@@ -2198,7 +3302,7 @@ mod tests {
             .apply_frame(VIM_STATE, &serde_json::to_vec(&live_state).unwrap())
             .unwrap();
         assert_eq!(renderer.vim.get(&7).unwrap().cursor_row, 5);
-        assert!(renderer.initial_checkpoint(7).is_none());
+        assert!(renderer.initial_checkpoint(7).is_some());
 
         let mut unsupported = payload;
         unsupported["checkpoint_version"] = serde_json::json!(2);
@@ -2210,7 +3314,7 @@ mod tests {
     }
 
     #[test]
-    fn later_screen_output_history_vim_or_layout_invalidates_checkpoint() {
+    fn screen_output_and_history_invalidate_checkpoint_but_vim_and_layout_updates_preserve_it() {
         let mut renderer = Renderer::default();
         let mut screen = Vec::from(7u64.to_be_bytes());
         screen.extend_from_slice(&2u16.to_be_bytes());
@@ -2250,7 +3354,7 @@ mod tests {
         renderer
             .apply_frame(VIM_STATE, &serde_json::to_vec(&live_state).unwrap())
             .unwrap();
-        assert!(renderer.initial_checkpoint(7).is_none());
+        assert!(renderer.initial_checkpoint(7).is_some());
 
         attach(&mut renderer);
         let mut history = Vec::from(7u64.to_be_bytes());
@@ -2259,6 +3363,12 @@ mod tests {
         history.extend_from_slice(&0u32.to_be_bytes());
         renderer
             .apply_frame(crate::server::HISTORY_SNAPSHOT, &history)
+            .unwrap();
+        assert!(renderer.initial_checkpoint(7).is_some());
+        let mut scrolled_history = history;
+        scrolled_history[12..16].copy_from_slice(&1u32.to_be_bytes());
+        renderer
+            .apply_frame(crate::server::HISTORY_SNAPSHOT, &scrolled_history)
             .unwrap();
         assert!(renderer.initial_checkpoint(7).is_none());
 
@@ -2270,7 +3380,7 @@ mod tests {
             buffers: vec![7],
             buffer_names: HashMap::new(),
         });
-        assert!(renderer.initial_checkpoint(7).is_none());
+        assert!(renderer.initial_checkpoint(7).is_some());
     }
     #[test]
     fn bracketed_paste_follows_focused_buffer_and_rename_prompt() {

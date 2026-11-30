@@ -6,6 +6,7 @@ use crate::server::{
     RESIZE_WINDOW, SPLIT_HORIZONTAL, SPLIT_VERTICAL, VIM_KEY,
 };
 
+pub(crate) const TOGGLE_CURSOR_PREDICTION: u8 = 0;
 const SEQUENCE_TIMEOUT: Duration = Duration::from_millis(40);
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
 const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
@@ -25,6 +26,12 @@ pub(crate) enum InputContext {
     Operator,
     Search,
 }
+
+const PREDICTION_TOGGLE_CONTEXTS: &[InputContext] = &[
+    InputContext::Normal,
+    InputContext::Visual,
+    InputContext::Operator,
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum InputAction {
@@ -193,9 +200,11 @@ fn configured_bindings(config: &crate::config::Config) -> Vec<Binding> {
             bindings.push(Binding {
                 sequence,
                 command: InputCommand { kind, payload },
-                vim_contexts: action
-                    .starts_with("vim_")
-                    .then_some(action_contexts(action)),
+                vim_contexts: if action == "prediction_toggle" {
+                    Some(PREDICTION_TOGGLE_CONTEXTS)
+                } else {
+                    action.starts_with("vim_").then_some(action_contexts(action))
+                },
                 vim_action: action.starts_with("vim_").then_some(action.clone()),
             });
         }
@@ -261,6 +270,7 @@ fn action_command(action: &str) -> Option<(u8, &'static [u8])> {
         "split_horizontal" => (SPLIT_HORIZONTAL, b""),
         "close_window" => (CLOSE_WINDOW, b""),
         "equalize" => (EQUALIZE_WINDOWS, b""),
+        "prediction_toggle" => (TOGGLE_CURSOR_PREDICTION, b""),
         "vim_left" => (VIM_KEY, b"h"),
         "vim_down" => (VIM_KEY, b"j"),
         "vim_up" => (VIM_KEY, b"k"),
@@ -1039,6 +1049,31 @@ mod tests {
                 "sequence {sequence:?}"
             );
         }
+    }
+
+    #[test]
+    fn prediction_toggle_is_scoped_to_rmux_vim_contexts() {
+        let config = crate::config::Config::default();
+        let mut decoder = InputDecoder::configured(&config);
+        assert_eq!(
+            decoder.feed_with_context(b"\x1bp", InputContext::Normal),
+            vec![InputAction::Command(InputCommand {
+                kind: TOGGLE_CURSOR_PREDICTION,
+                payload: b"",
+            })]
+        );
+
+        let mut app_passthrough = InputDecoder::configured(&config);
+        assert_eq!(
+            app_passthrough.feed_with_context(b"\x1bp", InputContext::AppDisabled),
+            vec![InputAction::Bytes(b"\x1bp".to_vec())]
+        );
+
+        let mut insert_passthrough = InputDecoder::configured(&config);
+        assert_eq!(
+            insert_passthrough.feed_with_context(b"\x1bp", InputContext::Insert),
+            vec![InputAction::Bytes(b"\x1bp".to_vec())]
+        );
     }
 
     #[test]

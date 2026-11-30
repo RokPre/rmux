@@ -23,6 +23,75 @@ pub struct Position {
     pub col: u16,
 }
 
+/// Screen data needed by the shared, bounded cursor-motion path.
+///
+/// `None` means the cell is not covered by this source; it must never be
+/// interpreted as a blank cell by a predictor.
+pub(crate) trait CursorScreen {
+    fn dimensions(&self) -> (u16, u16);
+    fn cursor_range(&self) -> (usize, usize);
+    fn wide_continuation(&mut self, row: usize, col: u16) -> Option<bool>;
+    fn missing_rows_above(&self) -> bool {
+        false
+    }
+}
+
+pub(crate) fn cursor_motion(
+    screen: &mut impl CursorScreen,
+    mut position: Position,
+    key: char,
+    count: usize,
+) -> Option<Position> {
+    let (rows, cols) = screen.dimensions();
+    if rows == 0 || cols == 0 || count == 0 {
+        return None;
+    }
+    let (first_row, last_row) = screen.cursor_range();
+    if first_row > last_row
+        || position.row < first_row
+        || position.row > last_row
+        || position.col >= cols
+    {
+        return None;
+    }
+    if key == 'k'
+        && screen.missing_rows_above()
+        && position.row.saturating_sub(count) < first_row
+    {
+        return None;
+    }
+    match key {
+        'h' | 'l' => {
+            for _ in 0..count.min(usize::from(cols - 1)) {
+                let previous = position;
+                if key == 'h' && position.col > 0 {
+                    position.col -= 1;
+                } else if key == 'l' && position.col + 1 < cols {
+                    position.col += 1;
+                }
+                if screen.wide_continuation(position.row, position.col)? {
+                    if key == 'h' && position.col > 0 {
+                        position.col -= 1;
+                    } else if key == 'l' && position.col + 1 < cols {
+                        position.col += 1;
+                    }
+                }
+                if previous == position {
+                    break;
+                }
+            }
+        }
+        'j' => position.row = position.row.saturating_add(count).min(last_row),
+        'k' => position.row = position.row.saturating_sub(count).max(first_row),
+        _ => return None,
+    }
+    if position.col > 0 && screen.wide_continuation(position.row, position.col)? {
+        position.col -= 1;
+    }
+    Some(position)
+}
+
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct YankFlash {
     pub range: CellRange,
@@ -188,6 +257,30 @@ impl Vim {
             end: a.max(b),
         })
     }
+
+    pub(crate) fn predicted_cursor_motion(
+        &self,
+        screen: &mut impl CursorScreen,
+        key: char,
+    ) -> Option<Position> {
+        if self.mode != Mode::Normal
+            || self.cursor.is_none()
+            || self.count != 0
+            || self.pending_count != 0
+            || !self.pending.is_empty()
+        {
+            return None;
+        }
+        cursor_motion(screen, self.cursor?, key, 1)
+    }
+
+    pub(crate) fn from_cursor_checkpoint(mode: Mode, cursor: Position) -> Self {
+        let mut vim = Self::new();
+        vim.mode = mode;
+        vim.cursor = Some(cursor);
+        vim
+    }
+
 
     /// Decode raw terminal input. Search mode retains incomplete UTF-8 between reads.
     pub fn handle_bytes(&mut self, screen: &mut Screen, bytes: &[u8]) -> Vec<Effect> {
@@ -656,18 +749,11 @@ impl Vim {
             return;
         };
         match key {
-            'h' | 'l' => {
-                let forward = key == 'l';
-                for _ in 0..count.min(usize::from(screen.size().1.get() - 1)) {
-                    let previous = p;
-                    step_horizontal(screen, &mut p, forward);
-                    if p == previous {
-                        break;
-                    }
+            'h' | 'j' | 'k' | 'l' => {
+                if let Some(next) = cursor_motion(&mut VtCursorScreen(screen), p, key, count) {
+                    p = next;
                 }
             }
-            'j' => p.row = p.row.saturating_add(count),
-            'k' => p.row = p.row.saturating_sub(count),
             '0' => p.col = 0,
             '^' => p.col = first_nonblank(screen, p),
             '$' => p.col = last_column(screen, p),
@@ -1427,6 +1513,31 @@ fn utf8_char_len(first: u8) -> usize {
         1
     }
 }
+struct VtCursorScreen<'a>(&'a mut Screen);
+
+impl CursorScreen for VtCursorScreen<'_> {
+    fn dimensions(&self) -> (u16, u16) {
+        let (rows, cols) = self.0.size();
+        (rows.get(), cols.get())
+    }
+
+    fn cursor_range(&self) -> (usize, usize) {
+        (0, last_row(self.0))
+    }
+
+    fn wide_continuation(&mut self, row: usize, col: u16) -> Option<bool> {
+        let old = self.0.scrollback();
+        let (offset, visible_row) = row_in_screen(self.0, row);
+        self.0.set_scrollback(offset);
+        let result = self
+            .0
+            .cell(visible_row, col)
+            .map(|cell| cell.is_wide_continuation());
+        self.0.set_scrollback(old);
+        result
+    }
+}
+
 fn top_visible_row(screen: &Screen) -> usize {
     screen.scrollback_len().saturating_sub(screen.scrollback())
 }
@@ -1787,6 +1898,55 @@ mod tests {
             vt100::Parser::new(NonZeroU16::new(3).unwrap(), NonZeroU16::new(8).unwrap(), 20);
         parser.process(b"one two\r\nABC def\r\nwide \xe7\x95\x8c\x1b[1;1H");
         parser.screen().clone()
+    }
+
+    #[test]
+    fn shared_cursor_motion_matches_the_authoritative_vim_engine() {
+        for key in ['h', 'j', 'k', 'l'] {
+            let mut screen = test_screen();
+            let mut vim = Vim::new();
+            vim.handle_key(&mut screen, Key::AltEscape);
+            vim.handle_key(&mut screen, Key::Char('l'));
+            vim.handle_key(&mut screen, Key::Char('j'));
+            let start = vim.cursor(&mut screen);
+            let mut adapter = VtCursorScreen(&mut screen);
+            let expected = cursor_motion(&mut adapter, start, key, 1).unwrap();
+
+            vim.handle_key(&mut screen, Key::Char(key));
+
+            assert_eq!(vim.cursor(&mut screen), expected, "motion {key}");
+        }
+    }
+
+    struct IncompleteCursorScreen;
+
+    impl CursorScreen for IncompleteCursorScreen {
+        fn dimensions(&self) -> (u16, u16) {
+            (3, 8)
+        }
+        fn cursor_range(&self) -> (usize, usize) {
+            (10, 12)
+        }
+        fn wide_continuation(&mut self, _row: usize, _col: u16) -> Option<bool> {
+            None
+        }
+    }
+
+    #[test]
+    fn cursor_motion_falls_back_for_unavailable_cell_or_row() {
+        let mut screen = IncompleteCursorScreen;
+        assert_eq!(
+            cursor_motion(&mut screen, Position { row: 10, col: 0 }, 'l', 1),
+            None
+        );
+        assert_eq!(
+            cursor_motion(&mut screen, Position { row: 9, col: 0 }, 'j', 1),
+            None
+        );
+        assert_eq!(
+            cursor_motion(&mut screen, Position { row: 10, col: 0 }, 'x', 1),
+            None
+        );
     }
 
     #[test]

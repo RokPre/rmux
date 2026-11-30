@@ -21,6 +21,7 @@ use crate::{Request, Response};
 
 pub(crate) const INPUT: u8 = 1;
 pub(crate) const RESIZE: u8 = 2;
+pub(crate) const RESIZE_ACK: u8 = 34;
 const DETACH: u8 = 3;
 pub(crate) const NEW_BUFFER: u8 = 4;
 pub(crate) const CLOSE_BUFFER: u8 = 5;
@@ -79,7 +80,8 @@ pub(crate) enum Outgoing {
     Layout(Vec<u8>),
     Revision(u64),
     CheckpointEnd(u64),
-    CheckpointStart,
+    CheckpointStart(Option<u64>),
+    ResizeAck(u64),
     StateEventEnd(u64),
     Refresh,
     Close,
@@ -94,10 +96,14 @@ struct Client {
     initial_attach: bool,
     row_attach: bool,
     state_sync: bool,
+    state_revision_version: u16,
+    pending_checkpoint_id: Option<u64>,
+    resize_ack: bool,
     vim_baselines: HashSet<u64>,
     snapshot_only: Arc<AtomicBool>,
     refresh_pending: Arc<AtomicBool>,
     last_input_seq: Option<u64>,
+    resize_sequence: u64,
     pending_yanks: Vec<Vec<u8>>,
 }
 
@@ -1395,8 +1401,9 @@ fn broadcast(state: &mut SessionState, message: Outgoing) {
                     ))
                 }
                 Outgoing::Revision(_)
-                | Outgoing::CheckpointStart
+                | Outgoing::CheckpointStart(_)
                 | Outgoing::CheckpointEnd(_)
+                | Outgoing::ResizeAck(_)
                 | Outgoing::StateEventEnd(_)
                 | Outgoing::BufferSnapshot(_)
                 | Outgoing::BufferOutput(_)
@@ -1549,7 +1556,8 @@ fn attach_client(
     response.initial_attach_version = request.initial_attach_version.filter(|version| matches!(version, 1 | 2));
     response.state_revision_version = request
         .state_revision_version
-        .filter(|version| *version == 2);
+        .filter(|version| matches!(version, 2 | 3));
+    response.resize_ack_version = request.resize_ack_version.filter(|version| *version == 1);
     write_response(&stream, &response)?;
 
     {
@@ -1564,12 +1572,16 @@ fn attach_client(
                 resize_step: request.resize_step.clamp(1, 50),
                 initial_attach: initial_attach_requested(request.initial_attach_version),
                 row_attach: row_attach_requested(request.initial_attach_version),
-                state_sync: request.state_revision_version == Some(2),
+                state_revision_version: request.state_revision_version.unwrap_or(0),
+                pending_checkpoint_id: None,
+                state_sync: matches!(request.state_revision_version, Some(2 | 3)),
+                resize_ack: request.resize_ack_version == Some(1),
                 vim_baselines: HashSet::new(),
                 snapshot_only: Arc::clone(&snapshot_only),
                 refresh_pending: Arc::clone(&refresh_pending),
                 last_input_seq: None,
                 pending_yanks: Vec::new(),
+                resize_sequence: 0,
             },
         );
         resize_visible_buffers(&mut state);
@@ -1687,32 +1699,52 @@ fn attach_client(
                     acknowledge_input(&mut state, id, input_seq);
                 }
             }
-            STATE_RESYNC if payload.is_empty() => {
-                let state = lock_state(&session);
-                if let Some(client) = state.clients.get(&id) {
-                    if client.state_sync {
-                        client.snapshot_only.store(true, Ordering::Release);
-                        client.refresh_pending.store(true, Ordering::Release);
-                        let _ = client.sender.try_send(Outgoing::Refresh);
+            STATE_RESYNC if payload.is_empty() || payload.len() == 8 => {
+                let mut state = lock_state(&session);
+                if let Some(client) = state.clients.get_mut(&id)
+                    && client.state_sync
+                    && (payload.is_empty() || client.state_revision_version >= 3)
+                {
+                    if payload.len() == 8 {
+                        client.pending_checkpoint_id =
+                            Some(u64::from_be_bytes(payload.try_into().unwrap()));
                     }
+                    client.snapshot_only.store(true, Ordering::Release);
+                    client.refresh_pending.store(true, Ordering::Release);
+                    let _ = client.sender.try_send(Outgoing::Refresh);
                 }
             }
             RESIZE if payload.len() == 4 => {
                 let mut state = lock_state(&session);
-                if let Some(client) = state.clients.get_mut(&id) {
+                let resize_ack_sequence = if let Some(client) = state.clients.get_mut(&id) {
                     client.rows = u16::from_be_bytes([payload[0], payload[1]]).max(1);
                     client.cols = u16::from_be_bytes([payload[2], payload[3]]).max(1);
+                    client.resize_sequence = client.resize_sequence.saturating_add(1);
                     crate::debug_log(format_args!(
                         "client resize client={id} size={}x{}",
                         client.cols, client.rows
                     ));
-                }
+                    client.resize_ack.then_some(client.resize_sequence)
+                } else {
+                    None
+                };
                 for buffer in state.buffers.values_mut() {
                     buffer.vim.clear_yank_flash();
                     buffer.yank_flash_deadline = None;
                 }
                 resize_visible_buffers(&mut state);
                 send_visible_buffer_snapshots(&mut state);
+                if let Some(sequence) = resize_ack_sequence {
+                    if let Some(client) = state.clients.get(&id) {
+                        if let Err(TrySendError::Full(_)) =
+                            client.sender.try_send(Outgoing::ResizeAck(sequence))
+                        {
+                            client.snapshot_only.store(true, Ordering::Release);
+                            client.refresh_pending.store(true, Ordering::Release);
+                            let _ = client.sender.try_send(Outgoing::Refresh);
+                        }
+                    }
+                }
             }
             HISTORY_VIEW if payload.len() == 12 => {
                 let buffer = u64::from_be_bytes(payload[..8].try_into().unwrap());
@@ -2568,10 +2600,14 @@ fn write_message(stream: &mut UnixStream, message: Outgoing) -> io::Result<()> {
         Outgoing::Revision(revision) => {
             write_frame(stream, STATE_REVISION, &revision.to_be_bytes())
         }
-        Outgoing::CheckpointStart => write_frame(stream, STATE_CHECKPOINT_START, &[]),
+        Outgoing::CheckpointStart(Some(id)) => {
+            write_frame(stream, STATE_CHECKPOINT_START, &id.to_be_bytes())
+        }
+        Outgoing::CheckpointStart(None) => write_frame(stream, STATE_CHECKPOINT_START, &[]),
         Outgoing::CheckpointEnd(revision) => {
             write_frame(stream, STATE_CHECKPOINT_END, &revision.to_be_bytes())
         }
+        Outgoing::ResizeAck(sequence) => write_frame(stream, RESIZE_ACK, &sequence.to_be_bytes()),
         Outgoing::StateEventEnd(revision) => {
             write_frame(stream, STATE_EVENT_END, &revision.to_be_bytes())
         }
@@ -2676,7 +2712,11 @@ fn recovery_snapshot(state: &mut SessionState, client_id: u64) -> Vec<Outgoing> 
         .is_some_and(|client| client.state_sync);
     let mut messages = Vec::new();
     if state_sync {
-        messages.push(Outgoing::CheckpointStart);
+        let checkpoint_id = state
+            .clients
+            .get_mut(&client_id)
+            .and_then(|client| client.pending_checkpoint_id.take());
+        messages.push(Outgoing::CheckpointStart(checkpoint_id));
         messages.push(Outgoing::Revision(revision));
     }
     messages.push(Outgoing::Layout(
@@ -2790,6 +2830,14 @@ fn recovery_snapshot(state: &mut SessionState, client_id: u64) -> Vec<Outgoing> 
         .and_then(|client| client.last_input_seq)
     {
         messages.push(Outgoing::InputAck(sequence, revision, state_sync));
+    }
+    if let Some((resize_ack, sequence)) = state
+        .clients
+        .get(&client_id)
+        .map(|client| (client.resize_ack, client.resize_sequence))
+        && resize_ack
+    {
+        messages.push(Outgoing::ResizeAck(sequence));
     }
     if state_sync {
         messages.push(Outgoing::CheckpointEnd(revision));
@@ -2944,6 +2992,7 @@ fn identity_response(name: &str) -> Response {
         supports_input_ack: true,
         initial_attach_version: Some(1),
         state_revision_version: Some(2),
+        resize_ack_version: Some(1),
     }
 }
 
@@ -2959,6 +3008,7 @@ fn error_response(error: &str) -> Response {
         supports_input_ack: false,
         initial_attach_version: Some(1),
         state_revision_version: None,
+        resize_ack_version: None,
     }
 }
 
@@ -3763,10 +3813,14 @@ mod history_tests {
             initial_attach: false,
             row_attach: false,
             state_sync,
+            state_revision_version: if state_sync { 2 } else { 0 },
+            pending_checkpoint_id: None,
+            resize_ack: false,
             vim_baselines: HashSet::new(),
             snapshot_only: Arc::new(AtomicBool::new(false)),
             refresh_pending: Arc::new(AtomicBool::new(false)),
             last_input_seq: None,
+            resize_sequence: 0,
             pending_yanks: Vec::new(),
         };
         let clients = HashMap::from([
@@ -3814,10 +3868,14 @@ mod history_tests {
             initial_attach: row_attach,
             row_attach,
             state_sync: false,
+            state_revision_version: 0,
+            pending_checkpoint_id: None,
+            resize_ack: false,
             vim_baselines: HashSet::new(),
             snapshot_only: Arc::new(AtomicBool::new(false)),
             refresh_pending: Arc::new(AtomicBool::new(false)),
             last_input_seq: None,
+            resize_sequence: 0,
             pending_yanks: Vec::new(),
         };
         let mut state = SessionState {
@@ -3870,10 +3928,14 @@ mod history_tests {
                 initial_attach: false,
                 row_attach: false,
                 state_sync: true,
+                state_revision_version: 2,
+                pending_checkpoint_id: None,
+                resize_ack: false,
                 vim_baselines: HashSet::new(),
                 snapshot_only: Arc::new(AtomicBool::new(false)),
                 refresh_pending: Arc::new(AtomicBool::new(false)),
                 last_input_seq: None,
+                resize_sequence: 0,
                 pending_yanks: Vec::new(),
             },
         )]);
@@ -3936,10 +3998,14 @@ mod history_tests {
                 initial_attach: false,
                 row_attach: false,
                 state_sync: true,
+                state_revision_version: 3,
+                pending_checkpoint_id: Some(77),
+                resize_ack: true,
                 vim_baselines: HashSet::new(),
                 snapshot_only: Arc::new(AtomicBool::new(true)),
                 refresh_pending: Arc::new(AtomicBool::new(false)),
                 last_input_seq: Some(8),
+                resize_sequence: 3,
                 pending_yanks: Vec::new(),
             },
         )]);
@@ -3958,13 +4024,14 @@ mod history_tests {
         let messages = recovery_snapshot(&mut state, client_id);
         assert!(matches!(
             messages.first(),
-            Some(Outgoing::CheckpointStart)
+            Some(Outgoing::CheckpointStart(Some(77)))
         ));
         assert!(matches!(messages.get(1), Some(Outgoing::Revision(4))));
         assert!(matches!(
             messages.get(3),
             Some(Outgoing::InputAck(8, 4, true))
         ));
+        assert!(matches!(messages.get(4), Some(Outgoing::ResizeAck(3))));
         assert!(matches!(
             messages.last(),
             Some(Outgoing::CheckpointEnd(4))
@@ -4420,10 +4487,14 @@ mod history_tests {
                 initial_attach: false,
                 row_attach: false,
                 state_sync: false,
+                state_revision_version: 0,
+                pending_checkpoint_id: None,
+                resize_ack: false,
                 vim_baselines: HashSet::new(),
                 snapshot_only: Arc::new(AtomicBool::new(true)),
                 refresh_pending: Arc::new(AtomicBool::new(false)),
                 last_input_seq: None,
+                resize_sequence: 0,
                 pending_yanks: vec![b"newer".to_vec()],
             },
         );
@@ -4480,10 +4551,14 @@ mod history_tests {
                 initial_attach: false,
                 row_attach: false,
                 state_sync: false,
+                state_revision_version: 0,
+                pending_checkpoint_id: None,
+                resize_ack: false,
                 vim_baselines: HashSet::new(),
                 snapshot_only: Arc::new(AtomicBool::new(true)),
                 refresh_pending: Arc::new(AtomicBool::new(false)),
                 last_input_seq: None,
+                resize_sequence: 0,
                 pending_yanks: vec![b"pending".to_vec()],
             },
         );
@@ -4564,10 +4639,14 @@ mod history_tests {
                 initial_attach: false,
                 row_attach: false,
                 state_sync: false,
+                state_revision_version: 0,
+                pending_checkpoint_id: None,
+                resize_ack: false,
                 vim_baselines: HashSet::new(),
                 snapshot_only: Arc::new(AtomicBool::new(true)),
                 refresh_pending: Arc::new(AtomicBool::new(false)),
                 last_input_seq: Some(17),
+                resize_sequence: 0,
                 pending_yanks: Vec::new(),
             },
         );
@@ -4611,10 +4690,14 @@ mod history_tests {
                 initial_attach: false,
                 row_attach: false,
                 state_sync: false,
+                state_revision_version: 0,
+                pending_checkpoint_id: None,
+                resize_ack: false,
                 vim_baselines: HashSet::new(),
                 snapshot_only: Arc::new(AtomicBool::new(true)),
                 refresh_pending: Arc::new(AtomicBool::new(false)),
                 last_input_seq: None,
+                resize_sequence: 0,
                 pending_yanks: Vec::new(),
             },
         );
