@@ -14,6 +14,84 @@ pub enum Mode {
     Visual(VisualKind),
     Search,
 }
+pub(crate) fn enter_visual_mode(mode: Mode, kind: VisualKind) -> Option<Mode> {
+    matches!(mode, Mode::Normal | Mode::Visual(_)).then_some(Mode::Visual(kind))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VisualPrediction {
+    pub(crate) mode: Mode,
+    pub(crate) anchor: Position,
+    pub(crate) cursor: Position,
+    pub(crate) count: usize,
+}
+
+/// Apply the safe, row-backed subset of Vim's visual-mode transitions.
+/// Unsupported commands return `None`, leaving the authoritative path intact.
+pub(crate) fn predict_visual_key(
+    screen: &mut impl CursorScreen,
+    mut state: VisualPrediction,
+    key: char,
+) -> Option<VisualPrediction> {
+    if let Some(count) = accumulate_count(state.count, key) {
+        state.count = count;
+        return Some(state);
+    }
+    match key {
+        'v' | 'V' | '\u{16}' => {
+            let kind = match key {
+                'v' => VisualKind::Character,
+                'V' => VisualKind::Line,
+                _ => VisualKind::Block,
+            };
+            state.mode = enter_visual_mode(state.mode, kind)?;
+        }
+        't' if matches!(state.mode, Mode::Visual(_)) => {
+            state.mode = match state.mode {
+                Mode::Visual(VisualKind::Character) => Mode::Visual(VisualKind::Line),
+                Mode::Visual(VisualKind::Line) => Mode::Visual(VisualKind::Block),
+                Mode::Visual(VisualKind::Block) => Mode::Visual(VisualKind::Character),
+                _ => return None,
+            };
+        }
+        'o' if matches!(state.mode, Mode::Visual(_)) => {
+            std::mem::swap(&mut state.anchor, &mut state.cursor);
+        }
+        'h' | 'j' | 'k' | 'l' if matches!(state.mode, Mode::Visual(_)) => {
+            state.cursor = cursor_motion(screen, state.cursor, key, state.count.max(1))?;
+            state.count = 0;
+        }
+        _ => return None,
+    }
+    Some(state)
+}
+
+pub(crate) fn visual_prediction_escape(
+    state: VisualPrediction,
+) -> Option<VisualPrediction> {
+    matches!(state.mode, Mode::Visual(_)).then_some(VisualPrediction {
+        mode: Mode::Normal,
+        count: 0,
+        ..state
+    })
+}
+
+pub(crate) fn visual_prediction_range(
+    state: VisualPrediction,
+) -> (CellRange, VisualKind) {
+    let kind = match state.mode {
+        Mode::Visual(kind) => kind,
+        _ => VisualKind::Character,
+    };
+    (
+        CellRange {
+            start: state.anchor.min(state.cursor),
+            end: state.anchor.max(state.cursor),
+        },
+        kind,
+    )
+}
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Position {
@@ -34,6 +112,186 @@ pub(crate) trait CursorScreen {
     fn missing_rows_above(&self) -> bool {
         false
     }
+}
+
+pub(crate) trait SearchScreen {
+    fn search_dimensions(&self) -> (u16, u16);
+    fn search_range(&self) -> (usize, usize);
+    fn search_cell(&mut self, row: usize, col: u16) -> Option<(String, bool)>;
+    fn search_row_wrapped(&mut self, row: usize) -> Option<bool>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SearchDirection {
+    Forward,
+    Backward,
+}
+
+pub(crate) fn preview_search(
+    screen: &mut impl SearchScreen,
+    query: &str,
+    origin: Position,
+    direction: SearchDirection,
+) -> Option<(Vec<Vec<Position>>, Option<usize>)> {
+    let matches = scan_search_matches(screen, query)?;
+    let active = (!matches.is_empty())
+        .then(|| next_match(&matches, origin, direction.into(), false))
+        .flatten();
+    Some((matches, active))
+}
+pub(crate) struct SearchPreviewState {
+    pub(crate) prompt: Option<String>,
+    pub(crate) query: String,
+    pub(crate) search_mode: bool,
+    pub(crate) direction: SearchDirection,
+    pub(crate) prompt_direction: SearchDirection,
+    pub(crate) origin: Option<Position>,
+    pub(crate) matches: Vec<Vec<Position>>,
+    pub(crate) active_match: Option<usize>,
+    pub(crate) cursor: Position,
+}
+
+impl SearchPreviewState {
+    pub(crate) fn apply_byte(
+        &mut self,
+        screen: &mut impl SearchScreen,
+        byte: u8,
+    ) -> Option<()> {
+        if self.search_mode {
+            match byte {
+                0x1b => {
+                    self.cursor = self.origin.unwrap_or(self.cursor);
+                    self.prompt = None;
+                    self.search_mode = false;
+                    self.query.clear();
+                    self.matches.clear();
+                    self.active_match = None;
+                }
+                b'\r' | b'\n' => {
+                    let preview_cursor = self.cursor;
+                    self.query = self.prompt.clone().unwrap_or_default();
+                    self.matches = scan_search_matches(screen, &self.query)?;
+                    self.active_match = confirm_search_match(
+                        &self.matches,
+                        preview_cursor,
+                        self.origin.unwrap_or(self.cursor),
+                        self.prompt_direction,
+                    );
+                    self.direction = self.prompt_direction;
+                    if self.matches.is_empty() {
+                        self.cursor = self.origin.unwrap_or(self.cursor);
+                    } else {
+                        self.set_active_cursor();
+                    }
+                    self.prompt = None;
+                    self.search_mode = false;
+                }
+                0x08 | 0x7f => {
+                    if let Some(prompt) = self.prompt.as_mut() {
+                        prompt.pop();
+                        let (matches, active) = preview_search(
+                            screen,
+                            prompt,
+                            self.origin.unwrap_or(self.cursor),
+                            self.prompt_direction,
+                        )?;
+                        self.matches = matches;
+                        self.active_match = active;
+                        self.set_active_cursor();
+                    }
+                }
+                0x20..=0x7e => {
+                    if let Some(prompt) = self.prompt.as_mut() {
+                        prompt.push(char::from(byte));
+                        let (matches, active) = preview_search(
+                            screen,
+                            prompt,
+                            self.origin.unwrap_or(self.cursor),
+                            self.prompt_direction,
+                        )?;
+                        self.matches = matches;
+                        self.active_match = active;
+                        self.set_active_cursor();
+                    }
+                }
+                _ => return None,
+            }
+        } else if matches!(byte, b'/' | b'?') {
+            self.prompt_direction = if byte == b'/' {
+                SearchDirection::Forward
+            } else {
+                SearchDirection::Backward
+            };
+            self.origin = Some(self.cursor);
+            self.prompt = Some(String::new());
+            self.search_mode = true;
+            self.matches.clear();
+            self.active_match = None;
+        } else if matches!(byte, b'n' | b'N') && !self.query.is_empty() {
+            self.matches = scan_search_matches(screen, &self.query)?;
+            self.active_match =
+                next_search_match(&self.matches, self.cursor, self.direction, byte == b'N');
+            self.set_active_cursor();
+        } else {
+            return None;
+        }
+        Some(())
+    }
+
+    fn set_active_cursor(&mut self) {
+        if let Some(position) = self
+            .active_match
+            .and_then(|index| self.matches.get(index))
+            .and_then(|positions| positions.first())
+        {
+            self.cursor = *position;
+        }
+    }
+}
+
+impl From<SearchDirection> for Direction {
+    fn from(direction: SearchDirection) -> Self {
+        match direction {
+            SearchDirection::Forward => Self::Forward,
+            SearchDirection::Backward => Self::Backward,
+        }
+    }
+}
+
+
+/// Apply the viewport and cursor portion of `K`/`J` without changing a screen.
+/// `top` is the viewport's first absolute row; cached history bounds speculation.
+pub(crate) fn cursor_scroll(
+    position: Position,
+    top: usize,
+    history_len: usize,
+    rows: u16,
+    known_first_row: usize,
+    delta: i32,
+) -> Option<(Position, usize)> {
+    if rows == 0 || top > history_len || known_first_row > history_len {
+        return None;
+    }
+    let old = history_len - top;
+    let max = history_len - known_first_row;
+    let new = (old as i128 + i128::from(delta)).clamp(0, max as i128) as usize;
+    let next_top = history_len - new;
+    let shift = old as i128 - new as i128;
+    let bottom = next_top.checked_add(usize::from(rows) - 1)?;
+    let next_row = (position.row as i128 + shift)
+        .clamp(next_top as i128, bottom as i128) as usize;
+    Some((Position { row: next_row, ..position }, next_top))
+}
+
+
+pub(crate) fn normalize_cursor_cell(
+    screen: &mut impl CursorScreen,
+    mut position: Position,
+) -> Option<Position> {
+    if position.col > 0 && screen.wide_continuation(position.row, position.col)? {
+        position.col -= 1;
+    }
+    Some(position)
 }
 
 pub(crate) fn cursor_motion(
@@ -90,6 +348,14 @@ pub(crate) fn cursor_motion(
     }
     Some(position)
 }
+pub(crate) fn accumulate_count(count: usize, key: char) -> Option<usize> {
+    (key.is_ascii_digit() && (key != '0' || count != 0)).then(|| {
+        count
+            .saturating_mul(10)
+            .saturating_add(key.to_digit(10).unwrap() as usize)
+    })
+}
+
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,6 +471,17 @@ impl Vim {
             || (matches!(self.mode, Mode::Normal | Mode::Visual(_))
                 && (self.count != 0 || self.pending_count != 0 || !self.pending.is_empty()))
     }
+    pub(crate) fn continuation_count(&self) -> Option<usize> {
+        (matches!(self.mode, Mode::Normal | Mode::Visual(_))
+            && !self.escape_pending
+            && self.pending.is_empty()
+            && self.pending_count == 0
+            && self.insert_pending.is_empty()
+            && !self.bracketed_paste
+            && self.search_utf8.is_empty())
+        .then_some(self.count)
+    }
+
 
     pub(crate) fn cancel_pending_sequence(&mut self) {
         self.count = 0;
@@ -215,6 +492,10 @@ impl Vim {
         self.search_utf8.clear();
         self.escape_pending = false;
     }
+    pub(crate) fn selection_anchor(&self) -> Option<Position> {
+        self.anchor
+    }
+
     pub fn search_text(&self) -> &str {
         &self.search
     }
@@ -223,6 +504,21 @@ impl Vim {
     }
     pub fn prompt_text(&self) -> &str {
         &self.prompt
+    }
+    pub(crate) fn search_origin(&self) -> Option<Position> {
+        self.search_origin
+    }
+    pub(crate) fn search_direction(&self) -> SearchDirection {
+        match self.search_direction {
+            Direction::Forward => SearchDirection::Forward,
+            Direction::Backward => SearchDirection::Backward,
+        }
+    }
+    pub(crate) fn prompt_direction(&self) -> SearchDirection {
+        match self.prompt_direction {
+            Direction::Forward => SearchDirection::Forward,
+            Direction::Backward => SearchDirection::Backward,
+        }
     }
     pub fn yank_flash(&self) -> Option<YankFlash> {
         self.yank_flash
@@ -673,11 +969,8 @@ impl Vim {
                 self.anchor = None;
                 text.map(Effect::Yank).into_iter().collect()
             }
-            Key::Char(c) if c.is_ascii_digit() && (c != '0' || self.count != 0) => {
-                self.count = self
-                    .count
-                    .saturating_mul(10)
-                    .saturating_add(c.to_digit(10).unwrap() as usize);
+            Key::Char(c) if accumulate_count(self.count, c).is_some() => {
+                self.count = accumulate_count(self.count, c).unwrap();
                 Vec::new()
             }
             Key::Char(c) => {
@@ -1070,19 +1363,14 @@ impl Vim {
                 } else {
                     self.return_mode
                 };
-                let preview_match = preview_cursor.and_then(|cursor| {
-                    self.matches
-                        .iter()
-                        .position(|positions| positions.first() == Some(&cursor))
-                });
-                if let Some(index) = preview_match.or_else(|| {
-                    next_match(
-                        &self.matches,
-                        self.search_origin.unwrap_or(Position { row: 0, col: 0 }),
-                        self.search_direction,
-                        false,
-                    )
-                }) {
+                if let Some(index) = confirm_search_match(
+                    &self.matches,
+                    preview_cursor.unwrap_or_else(|| {
+                        self.search_origin.unwrap_or(Position { row: 0, col: 0 })
+                    }),
+                    self.search_origin.unwrap_or(Position { row: 0, col: 0 }),
+                    self.search_direction(),
+                ) {
                     self.active_match = Some(index);
                     if let Some(position) = self.matches[index].first().copied() {
                         self.set_cursor(screen, position);
@@ -1161,7 +1449,10 @@ impl Vim {
         if !matches!(self.mode, Mode::Visual(_)) {
             self.anchor = self.cursor;
         }
-        self.mode = Mode::Visual(kind);
+        let Some(mode) = enter_visual_mode(self.mode, kind) else {
+            return Vec::new();
+        };
+        self.mode = mode;
         Vec::new()
     }
 
@@ -1286,17 +1577,18 @@ impl Vim {
     }
 
     fn scroll(&mut self, screen: &mut Screen, delta: i32) {
-        let old = screen.scrollback() as i64;
-        let max = screen.scrollback_len() as i64;
-        let new = (old + i64::from(delta)).clamp(0, max) as usize;
-        screen.set_scrollback(new);
-        let shift = (old - new as i64) as isize;
+        let history_len = screen.scrollback_len();
         let (rows, _) = screen.size();
         let top = top_visible_row(screen);
-        let bottom = top + usize::from(rows.get()) - 1;
-        if let Some(mut p) = self.cursor {
-            p.row = p.row.saturating_add_signed(shift).clamp(top, bottom);
-            self.cursor = Some(p);
+        let position = self.cursor.unwrap_or(Position { row: top, col: 0 });
+        let Some((next, next_top)) =
+            cursor_scroll(position, top, history_len, rows.get(), 0, delta)
+        else {
+            return;
+        };
+        screen.set_scrollback(history_len - next_top);
+        if self.cursor.is_some() {
+            self.cursor = Some(next);
             self.clamp_cursor(screen);
         }
         self.clamp_anchor(screen);
@@ -1537,6 +1829,39 @@ impl CursorScreen for VtCursorScreen<'_> {
         result
     }
 }
+struct VtSearchScreen<'a>(&'a mut Screen);
+
+impl SearchScreen for VtSearchScreen<'_> {
+    fn search_dimensions(&self) -> (u16, u16) {
+        let (rows, cols) = self.0.size();
+        (rows.get(), cols.get())
+    }
+
+    fn search_range(&self) -> (usize, usize) {
+        (0, last_row(self.0))
+    }
+
+    fn search_cell(&mut self, row: usize, col: u16) -> Option<(String, bool)> {
+        let old = self.0.scrollback();
+        let (offset, visible_row) = row_in_screen(self.0, row);
+        self.0.set_scrollback(offset);
+        let value = self.0.cell(visible_row, col).map(|cell| {
+            (cell.contents().to_owned(), cell.is_wide_continuation())
+        });
+        self.0.set_scrollback(old);
+        value
+    }
+
+    fn search_row_wrapped(&mut self, row: usize) -> Option<bool> {
+        let old = self.0.scrollback();
+        let (offset, visible_row) = row_in_screen(self.0, row);
+        self.0.set_scrollback(offset);
+        let wrapped = self.0.row_wrapped(visible_row);
+        self.0.set_scrollback(old);
+        Some(wrapped)
+    }
+}
+
 
 fn top_visible_row(screen: &Screen) -> usize {
     screen.scrollback_len().saturating_sub(screen.scrollback())
@@ -1830,33 +2155,63 @@ fn next_match(
             .or(Some(matches.len() - 1)),
     }
 }
+pub(crate) fn next_search_match(
+    matches: &[Vec<Position>],
+    from: Position,
+    direction: SearchDirection,
+    reverse: bool,
+) -> Option<usize> {
+    next_match(matches, from, direction.into(), reverse)
+}
+pub(crate) fn confirm_search_match(
+    matches: &[Vec<Position>],
+    preview_cursor: Position,
+    origin: Position,
+    direction: SearchDirection,
+) -> Option<usize> {
+    matches
+        .iter()
+        .position(|positions| positions.first() == Some(&preview_cursor))
+        .or_else(|| next_search_match(matches, origin, direction, false))
+}
+
 fn scan_matches(screen: &mut Screen, query: &str) -> Vec<Vec<Position>> {
+    scan_search_matches(&mut VtSearchScreen(screen), query).unwrap_or_default()
+}
+
+fn scan_search_matches(
+    screen: &mut impl SearchScreen,
+    query: &str,
+) -> Option<Vec<Vec<Position>>> {
     if query.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    let old = screen.scrollback();
-    let total_rows = screen.scrollback_len() + usize::from(screen.size().0.get());
+    let (rows, cols) = screen.search_dimensions();
+    let (first_row, last_row) = screen.search_range();
+    if rows == 0 || cols == 0 || first_row > last_row {
+        return None;
+    }
     let q: Vec<char> = query.chars().collect();
     let insensitive = !query.chars().any(char::is_uppercase);
     let mut chars = Vec::<(char, Position)>::new();
-    for row in 0..total_rows {
-        let (offset, visible_row) = row_in_screen(screen, row);
-        screen.set_scrollback(offset);
-        for col in 0..screen.size().1.get() {
-            match screen.cell(visible_row, col) {
-                Some(cell) if cell.is_wide_continuation() => {}
-                Some(cell) if !cell.contents().is_empty() => {
-                    chars.extend(cell.contents().chars().map(|c| (c, Position { row, col })));
-                }
-                _ => chars.push((' ', Position { row, col })),
+    for row in first_row..=last_row {
+        for col in 0..cols {
+            let (contents, continuation) = screen.search_cell(row, col)?;
+            if continuation {
+                continue;
+            }
+            if contents.is_empty() {
+                chars.push((' ', Position { row, col }));
+            } else {
+                chars.extend(contents.chars().map(|c| (c, Position { row, col })));
             }
         }
-        if row + 1 < total_rows && !screen.row_wrapped(visible_row) {
+        if row < last_row && !screen.search_row_wrapped(row)? {
             chars.push((
                 '\n',
                 Position {
                     row,
-                    col: screen.size().1.get(),
+                    col: cols,
                 },
             ));
         }
@@ -1885,8 +2240,7 @@ fn scan_matches(screen: &mut Screen, query: &str) -> Vec<Vec<Position>> {
             );
         }
     }
-    screen.set_scrollback(old);
-    found
+    Some(found)
 }
 
 #[cfg(test)]
@@ -1898,6 +2252,110 @@ mod tests {
             vt100::Parser::new(NonZeroU16::new(3).unwrap(), NonZeroU16::new(8).unwrap(), 20);
         parser.process(b"one two\r\nABC def\r\nwide \xe7\x95\x8c\x1b[1;1H");
         parser.screen().clone()
+    }
+    struct MissingSearchScreen;
+
+    impl SearchScreen for MissingSearchScreen {
+        fn search_dimensions(&self) -> (u16, u16) {
+            (1, 3)
+        }
+
+        fn search_range(&self) -> (usize, usize) {
+            (0, 0)
+        }
+
+        fn search_cell(&mut self, _row: usize, col: u16) -> Option<(String, bool)> {
+            (col < 2).then(|| (String::new(), false))
+        }
+
+        fn search_row_wrapped(&mut self, _row: usize) -> Option<bool> {
+            Some(false)
+        }
+    }
+
+    #[test]
+    fn shared_search_matcher_requires_complete_rows() {
+        let mut screen = test_screen();
+        let mut adapter = VtSearchScreen(&mut screen);
+        let (matches, active) = preview_search(
+            &mut adapter,
+            "ABC",
+            Position { row: 0, col: 0 },
+            SearchDirection::Forward,
+        )
+        .unwrap();
+        assert_eq!(matches.first().and_then(|items| items.first()), Some(&Position { row: 1, col: 0 }));
+        assert_eq!(active, Some(0));
+
+        let mut screen = test_screen();
+        let (wide_matches, _) = preview_search(
+            &mut VtSearchScreen(&mut screen),
+            "界",
+            Position { row: 0, col: 0 },
+            SearchDirection::Forward,
+        )
+        .unwrap();
+        assert_eq!(
+            wide_matches,
+            vec![vec![Position { row: 2, col: 5 }]],
+            "wide-cell continuation columns must not become duplicate matches"
+        );
+
+        let mut incomplete = MissingSearchScreen;
+        assert!(preview_search(
+            &mut incomplete,
+            "x",
+            Position { row: 0, col: 0 },
+            SearchDirection::Forward,
+        )
+        .is_none());
+    }
+    #[test]
+    fn search_preview_state_matches_authoritative_prompt_and_confirmation() {
+        let mut screen = test_screen();
+        let mut vim = Vim::new();
+        vim.handle_key(&mut screen, Key::AltEscape);
+        let origin = vim.cursor(&mut screen);
+        let mut state = SearchPreviewState {
+            prompt: None,
+            query: String::new(),
+            search_mode: false,
+            direction: SearchDirection::Forward,
+            prompt_direction: SearchDirection::Forward,
+            origin: None,
+            matches: Vec::new(),
+            active_match: None,
+            cursor: origin,
+        };
+        {
+            let mut adapter = VtSearchScreen(&mut screen);
+            for byte in b"/ABC\r" {
+                state.apply_byte(&mut adapter, *byte).unwrap();
+            }
+        }
+        vim.handle_bytes(&mut screen, b"/ABC\r");
+        assert_eq!(state.query, vim.search_text());
+        assert_eq!(state.matches.as_slice(), vim.search_matches());
+        assert_eq!(state.cursor, vim.cursor(&mut screen));
+        assert!(!state.search_mode);
+    }
+
+    #[test]
+    fn search_confirmation_keeps_preview_match_after_new_earlier_match() {
+        let matches = vec![
+            vec![Position { row: 2, col: 0 }],
+            vec![Position { row: 5, col: 0 }],
+        ];
+        let preview = Position { row: 5, col: 0 };
+        let origin = Position { row: 8, col: 0 };
+        assert_eq!(
+            confirm_search_match(&matches, preview, origin, SearchDirection::Forward),
+            Some(1)
+        );
+        assert_eq!(
+            next_search_match(&matches, origin, SearchDirection::Forward, false),
+            Some(0)
+        );
     }
 
     #[test]
@@ -1916,6 +2374,89 @@ mod tests {
 
             assert_eq!(vim.cursor(&mut screen), expected, "motion {key}");
         }
+    }
+    #[test]
+    fn shared_visual_prediction_tracks_counts_orientation_and_transitions() {
+        let mut screen = test_screen();
+        let mut vim = Vim::new();
+        vim.handle_key(&mut screen, Key::AltEscape);
+        let anchor = vim.cursor(&mut screen);
+        let mut predicted = VisualPrediction {
+            mode: Mode::Normal,
+            anchor,
+            cursor: anchor,
+            count: 0,
+        };
+        {
+            let mut adapter = VtCursorScreen(&mut screen);
+            predicted = predict_visual_key(&mut adapter, predicted, 'v').unwrap();
+            predicted = predict_visual_key(&mut adapter, predicted, '3').unwrap();
+            predicted = predict_visual_key(&mut adapter, predicted, 'l').unwrap();
+            predicted = predict_visual_key(&mut adapter, predicted, 'o').unwrap();
+        }
+
+        vim.handle_key(&mut screen, Key::Char('v'));
+        vim.handle_key(&mut screen, Key::Char('3'));
+        vim.handle_key(&mut screen, Key::Char('l'));
+        vim.handle_key(&mut screen, Key::Char('o'));
+
+        assert_eq!(predicted.mode, vim.mode());
+        assert_eq!(predicted.anchor, vim.selection_anchor().unwrap());
+        assert_eq!(predicted.cursor, vim.cursor(&mut screen));
+        assert_eq!(
+            visual_prediction_range(predicted).0,
+            vim.selection(&mut screen).unwrap()
+        );
+
+        {
+            let mut adapter = VtCursorScreen(&mut screen);
+            predicted = predict_visual_key(&mut adapter, predicted, 'V').unwrap();
+        }
+        assert_eq!(predicted.mode, Mode::Visual(VisualKind::Line));
+        {
+            let mut adapter = VtCursorScreen(&mut screen);
+            predicted = predict_visual_key(&mut adapter, predicted, 't').unwrap();
+        }
+        assert_eq!(predicted.mode, Mode::Visual(VisualKind::Block));
+        assert_eq!(
+            visual_prediction_escape(predicted).unwrap().mode,
+            Mode::Normal
+        );
+        let mut count_transition = VisualPrediction {
+            mode: Mode::Normal,
+            anchor,
+            cursor: anchor,
+            count: 0,
+        };
+        {
+            let mut adapter = VtCursorScreen(&mut screen);
+            count_transition = predict_visual_key(&mut adapter, count_transition, 'v').unwrap();
+            count_transition = predict_visual_key(&mut adapter, count_transition, '2').unwrap();
+            count_transition = predict_visual_key(&mut adapter, count_transition, 't').unwrap();
+            count_transition = predict_visual_key(&mut adapter, count_transition, 'o').unwrap();
+            count_transition = predict_visual_key(&mut adapter, count_transition, 'V').unwrap();
+            assert_eq!(count_transition.count, 2);
+            let mut authoritative_screen = test_screen();
+            let mut authoritative = Vim::new();
+            authoritative.handle_key(&mut authoritative_screen, Key::AltEscape);
+            for key in ['v', '2', 't', 'o', 'V'] {
+                authoritative.handle_key(&mut authoritative_screen, Key::Char(key));
+            }
+            assert_eq!(count_transition.count, authoritative.count);
+            count_transition = predict_visual_key(&mut adapter, count_transition, 'l').unwrap();
+        }
+        assert_eq!(count_transition.count, 0);
+    }
+    #[test]
+    fn visual_prediction_falls_back_when_row_cells_are_incomplete() {
+        let mut screen = IncompleteCursorScreen;
+        let visual = VisualPrediction {
+            mode: Mode::Visual(VisualKind::Character),
+            anchor: Position { row: 10, col: 0 },
+            cursor: Position { row: 10, col: 0 },
+            count: 0,
+        };
+        assert_eq!(predict_visual_key(&mut screen, visual, 'l'), None);
     }
 
     struct IncompleteCursorScreen;
@@ -2255,9 +2796,14 @@ mod tests {
         assert!(vim.handle_bytes(&mut screen, b"\x1b").is_empty());
         vim.handle_bytes(&mut screen, b"\x1b");
         assert_eq!(vim.mode(), Mode::Normal);
+        assert_eq!(vim.continuation_count(), Some(0));
         vim.handle_key(&mut screen, Key::Char('2'));
+        assert_eq!(vim.continuation_count(), Some(2));
+        assert!(vim.has_pending_sequence());
         vim.handle_key(&mut screen, Key::Char('l'));
+        assert_eq!(vim.continuation_count(), Some(0));
         assert_eq!(vim.cursor(&mut screen).col, 2);
+
     }
     #[test]
     fn smart_case_search_tracks_history_coordinates() {

@@ -23,8 +23,11 @@ from relay_core import DirectionGate, UnixStreamRelay
 
 INPUT_SYNC = 21
 VIM_STATE = 7
+INITIAL_CHECKPOINT = 24
+ROW_CHECKPOINT = 31
+ROW_UPDATE = 32
+YANK = 8
 INPUT_ACK = 9
-
 
 class CursorTerminal:
     """Track cursor positions exposed by completed, visible terminal redraws."""
@@ -135,6 +138,20 @@ class PredictionLatency(unittest.TestCase):
         self.env = dict(os.environ, XDG_RUNTIME_DIR=str(self.server_runtime),
                         XDG_CONFIG_HOME=str(config), HOME=str(self.root), TERM="xterm")
         self.client_env = dict(self.env, XDG_RUNTIME_DIR=str(self.client_runtime))
+        self.clipboard_log = self.root / "clipboard-writes.jsonl"
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir()
+        fake_xclip = fake_bin / "xclip"
+        fake_xclip.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "payload = sys.stdin.buffer.read()\n"
+            "with open(os.environ['RMUX_CLIPBOARD_LOG'], 'a', encoding='utf-8') as log:\n"
+            "    log.write(json.dumps({'args': sys.argv[1:], 'payload': payload.decode()}) + '\\n')\n"
+        )
+        fake_xclip.chmod(0o700)
+        self.client_env["PATH"] = str(fake_bin) + os.pathsep + self.client_env.get("PATH", "")
+        self.client_env["RMUX_CLIPBOARD_LOG"] = str(self.clipboard_log)
         self.name = f"predict-{os.getpid()}"
         self.ready_file = self.root / "app-ready"
         self.capture = self.root / "pty-input"
@@ -143,6 +160,10 @@ class PredictionLatency(unittest.TestCase):
         self.output_bytes = 0
         self.controls = []
         self.states = {}
+        self.control_responses = []
+        self.yanks = []
+        self.checkpoints = []
+        self.row_frames = []
         self.acks = set()
         self.condition = threading.Condition()
         self.terminal = CursorTerminal()
@@ -153,7 +174,10 @@ class PredictionLatency(unittest.TestCase):
     def _start_session(self):
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-        if self._testMethodName == "test_lazy_history_prediction_fetches_once_and_reconciles":
+        if self._testMethodName in (
+            "test_lazy_history_prediction_fetches_once_and_reconciles",
+            "test_search_with_incomplete_retained_history_stays_authoritative",
+        ):
             history = b"".join(f"HISTORY-{row:03d}\r\n".encode() for row in range(64))
             initial_output = history + b"\x1b[2J\x1b[Habcdef\x1b[H"
         else:
@@ -183,16 +207,16 @@ class PredictionLatency(unittest.TestCase):
 
         relay_socket = self.client_runtime / "rmux-v2" / "sessions" / f"{self.name}.sock"
         self.relay = RelayThread(relay_socket, server_socket)
+        self.observer = self.attach_control(self.server_runtime)
+        self.wait_for(lambda: bool(self.states), "observer received no Vim state")
+        self.direct_input(1, b"\x1b\x1b")
+        self.wait_for(lambda: self.latest_state().get("mode") == "normal",
+                      "control input did not establish a Normal baseline")
         self.target, self.target_fd = self._start_client(
             "attach", self.name, env=self.client_env, capture_terminal=True
         )
         self.wait_for(lambda: self.terminal.column() is not None,
                       "target PTY did not render an absolute cursor position")
-        self.observer = self.attach_control(self.server_runtime)
-        self.wait_for(lambda: bool(self.states), "observer received no Vim state")
-        self.target_input(b"\x1b\x1b")
-        self.wait_for(lambda: self.latest_state().get("mode") == "normal",
-                      "target did not enter normal mode")
         self.wait_for(lambda: self.terminal.column() == self.latest_state()["cursor_col"],
                       "initial rendered cursor disagrees with Vim state")
 
@@ -236,15 +260,17 @@ class PredictionLatency(unittest.TestCase):
         self._start_reader(master, reader)
         return process, master
 
-    def attach_control(self, runtime):
+    def attach_control(self, runtime, **capabilities):
         path = runtime / "rmux-v2" / "sessions" / f"{self.name}.sock"
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(8)
         sock.connect(str(path))
-        request = json.dumps({"op": "attach", "name": self.name, "rows": 24,
-                              "cols": 80, "resize_step": 5}).encode() + b"\n"
-        sock.sendall(request)
-        self.assertTrue(json.loads(self._readline(sock))["ok"])
+        request = {"op": "attach", "name": self.name, "rows": 24,
+                   "cols": 80, "resize_step": 5, **capabilities}
+        sock.sendall(json.dumps(request).encode() + b"\n")
+        response = json.loads(self._readline(sock))
+        self.assertTrue(response["ok"])
+        self.control_responses.append(response)
         self.controls.append(sock)
         self._start_reader(sock.fileno(), self._read_control, sock)
         return sock
@@ -286,6 +312,12 @@ class PredictionLatency(unittest.TestCase):
                     if kind == VIM_STATE:
                         state = json.loads(payload)
                         self.states[state["buffer"]] = state
+                    elif kind == INITIAL_CHECKPOINT:
+                        self.checkpoints.append(json.loads(payload))
+                    elif kind in (ROW_CHECKPOINT, ROW_UPDATE):
+                        self.row_frames.append(kind)
+                    elif kind == YANK:
+                        self.yanks.append(payload)
                     elif kind == INPUT_ACK and len(payload) == 8:
                         self.acks.add(int.from_bytes(payload, "big"))
                     self.condition.notify_all()
@@ -523,7 +555,296 @@ class PredictionLatency(unittest.TestCase):
         self.assertFalse(self.capture.exists() and self.capture.read_bytes(),
                          "normal-mode history motions leaked to the application's PTY")
 
+        # Cached complete history permits counted movement and one-line
+        # scroll prediction while the authoritative reply is held.
+        before_count = self.latest_state()["cursor_row"]
+        with self.condition:
+            before_count_output = self.output_bytes
+        self.target_input(b"2")
+        self.wait_for(
+            lambda: self.latest_state().get("count") == 2,
+            "server did not retain the partial Vim count",
+        )
+        self.target_input(b"k")
+        self.wait_for(
+            lambda: self.output_bytes > before_count_output,
+            "counted motion did not predict before its authoritative reply",
+        )
+        self.wait_for(
+            lambda: self.latest_state().get("cursor_row") == before_count - 2,
+            "server did not apply the counted motion exactly once",
+        )
+        counted_row = self.latest_state()["cursor_row"]
+        with self.condition:
+            counted_prediction_output = self.output_bytes
+        self.set_gate(True)
+        self.wait_for(
+            lambda: self.output_bytes > counted_prediction_output,
+            "counted motion reply did not reconcile",
+        )
 
+        before_scroll = self.latest_state()["cursor_row"]
+        before_scrollback = self.latest_state()["scrollback"]
+        with self.condition:
+            before_scroll_output = self.output_bytes
+        self.set_gate(False)
+        self.target_input(b"K")
+        self.wait_for(
+            lambda: self.output_bytes > before_scroll_output,
+            "cached-history scroll did not predict before its reply",
+        )
+        self.wait_for(
+            lambda: self.latest_state().get("scrollback", before_scrollback)
+            == before_scrollback + 1,
+            "server did not apply scroll exactly once",
+        )
+        self.assertEqual(
+            self.latest_state()["cursor_row"],
+            before_scroll - 1,
+            "scroll cursor displacement did not match the Vim engine",
+        )
+        with self.condition:
+            scroll_prediction_output = self.output_bytes
+        self.set_gate(True)
+        self.wait_for(
+            lambda: self.output_bytes > scroll_prediction_output,
+            "scroll reply did not reconcile",
+        )
+        self.assertEqual(self.latest_state()["cursor_row"], before_scroll - 1)
+        self.assertEqual(counted_row, before_count - 2)
+
+        with self.condition:
+            before_visual_output = self.output_bytes
+        self.set_gate(False)
+        self.target_input(b"v")
+        self.wait_for(
+            lambda: self.output_bytes > before_visual_output,
+            "Normal -> Visual entry did not render before its server reply",
+        )
+        with self.condition:
+            visual_prediction_output = self.output_bytes
+        self.wait_for(
+            lambda: self.latest_state().get("mode") == "visual",
+            "server did not accept Visual entry",
+        )
+        self.set_gate(True)
+        self.wait_for(
+            lambda: self.output_bytes > visual_prediction_output,
+            "Visual entry did not reconcile to authoritative mode",
+        )
+
+        self.set_gate(False)
+        self.target_input(b"\x1b")
+        self.wait_for(
+            lambda: self.latest_state().get("mode") == "normal",
+            "Visual Escape did not return to Normal mode",
+        )
+        self.set_gate(True)
+
+        # An unsupported Normal -> Insert transition is a prediction barrier;
+        # subsequent text is still forwarded once by the authoritative path.
+        self.set_gate(False)
+        self.target_input(b"i")
+        self.wait_for(
+            lambda: self.latest_state().get("mode") == "insert",
+            "mode transition was not applied by the server",
+        )
+        self.target_input(b"Z")
+        self.wait_for(lambda: self.capture.exists(),
+                      "insert text did not reach the application")
+        self.assertEqual(self.capture.read_bytes(), b"Z",
+                         "speculative mode transition duplicated PTY input")
+        self.set_gate(True)
+
+
+
+
+    def test_visual_yank_previews_safely_and_copies_confirmed_text_once(self):
+        # Prime prediction with replies flowing, then hold authoritative updates
+        # while the selection and yank are being previewed.
+        self.target_input(b"\x1bp")
+        self.target_input(b"l")
+        self.wait_for(lambda: self.latest_state().get("cursor_col") == 1,
+                      "prediction did not become active")
+        self.wait_for(lambda: self.terminal.column() == 1,
+                      "prediction setup did not render")
+        self.target_input(b"h")
+        self.wait_for(lambda: self.latest_state().get("cursor_col") == 0,
+                      "cursor did not reset before visual selection")
+        self.wait_for(lambda: self.terminal.column() == 0,
+                      "cursor reset did not render")
+
+        self.set_gate(False)
+        before = self.output_bytes
+        for key in (b"v", b"3", b"l"):
+            self.target_input(key)
+            self.wait_for(
+                lambda: self.output_bytes > before,
+                f"Visual input {key!r} did not render before server confirmation",
+            )
+            before = self.output_bytes
+        self.wait_for(
+            lambda: self.latest_state().get("mode") == "visual"
+            and self.latest_state().get("cursor_col") == 3,
+            "server did not accept counted Visual movement",
+        )
+        self.assertEqual(self.terminal.column(), 3,
+                         "predicted selection cursor did not move while replies were held")
+        self.assertEqual(self.latest_state().get("selection_anchor"), [0, 0])
+
+        self.target_input(b"o")
+        self.wait_for(
+            lambda: self.latest_state().get("selection_anchor") == [0, 3]
+            and self.latest_state().get("cursor_col") == 0,
+            "Visual 'o' did not reverse selection orientation",
+        )
+        self.target_input(b"2")
+        self.target_input(b"l")
+        self.wait_for(
+            lambda: self.latest_state().get("selection_anchor") == [0, 3]
+            and self.latest_state().get("cursor_col") == 2,
+            "reverse counted movement lost the anchor orientation",
+        )
+        self.target_input(b"V")
+        self.wait_for(lambda: self.latest_state().get("mode") == "visual-line",
+                      "linewise Visual transition was not authoritative")
+        self.target_input(b"\x16")
+        self.wait_for(lambda: self.latest_state().get("mode") == "visual-block",
+                      "blockwise Visual transition was not authoritative")
+        self.target_input(b"t")
+        self.wait_for(lambda: self.latest_state().get("mode") == "visual",
+                      "Visual shape cycle did not return to characterwise mode")
+
+        self.direct_input(1, b"h")
+        self.wait_for(lambda: self.latest_state().get("cursor_col") == 1,
+                      "competing client did not change authoritative selection")
+        self.target_input(b"y")
+        self.wait_for(lambda: self.latest_state().get("mode") == "insert",
+                      "server did not confirm visual yank")
+        self.assertFalse(self.clipboard_log.exists(),
+                         "clipboard changed before the delayed YANK frame arrived")
+        self.assertFalse(self.capture.exists() and self.capture.read_bytes(),
+                         "visual selection or yank leaked speculative PTY input")
+
+        self.set_gate(True)
+        self.wait_for(
+            lambda: self.clipboard_log.exists()
+            and len(self.clipboard_log.read_text().splitlines()) == 2,
+            "confirmed yank did not finish both clipboard selection writes",
+        )
+        writes = [json.loads(line) for line in self.clipboard_log.read_text().splitlines()]
+        self.assertEqual(len(writes), 2,
+                         f"confirmed yank produced {len(writes)} clipboard selection writes")
+        self.assertEqual([write["args"] for write in writes],
+                         [["-selection", "clipboard"], ["-selection", "primary"]])
+        self.assertEqual([write["payload"] for write in writes], ["bcd", "bcd"],
+                         "clipboard did not use the server-authoritative selection exactly once")
+        self.assertFalse(self.yanks, "non-initiating attached client received YANK")
+        self.assertFalse(self.capture.exists() and self.capture.read_bytes(),
+                         "visual selection or yank leaked speculative PTY input")
+        self.target_input(b"x")
+        self.wait_for(lambda: self.capture.exists()
+                      and self.capture.read_bytes() == b"x",
+                      "post-yank Insert input was remapped instead of reaching the PTY")
+    def test_row_attach_v2_count_checkpoint_eligibility_is_negotiated(self):
+        self.target_input(b"2")
+        self.wait_for(lambda: self.latest_state().get("count") == 2,
+                      "server did not retain the pending count")
+
+        legacy_start = len(self.checkpoints)
+        self.attach_control(self.server_runtime, initial_attach_version=2)
+        legacy_response = self.control_responses[-1]
+        self.assertEqual(legacy_response.get("initial_attach_version"), 2)
+        self.assertIsNone(legacy_response.get("continuation_version"))
+        self.wait_for(lambda: len(self.checkpoints) > legacy_start,
+                      "legacy row attach received no initial Vim checkpoint")
+        self.wait_for(lambda: ROW_CHECKPOINT in self.row_frames,
+                      "initial_attach_version=2 did not retain row checkpoint framing")
+        legacy_checkpoint = self.checkpoints[legacy_start]
+        self.assertEqual(legacy_checkpoint.get("checkpoint_version"), 1)
+        self.assertEqual(legacy_checkpoint.get("count"), 2)
+        self.assertIsNone(legacy_checkpoint.get("continuation_version"))
+        self.assertFalse(legacy_checkpoint["continuation_eligible"],
+                         "legacy checkpoint treated an unreported count as safe")
+
+        continuation_start = len(self.checkpoints)
+        self.attach_control(
+            self.server_runtime,
+            initial_attach_version=2,
+            continuation_version=2,
+        )
+        continuation_response = self.control_responses[-1]
+        self.assertEqual(continuation_response.get("initial_attach_version"), 2)
+        self.assertEqual(continuation_response.get("continuation_version"), 2)
+        self.wait_for(lambda: len(self.checkpoints) > continuation_start,
+                      "continuation-capable attach received no checkpoint")
+        continuation_checkpoint = self.checkpoints[continuation_start]
+        self.assertEqual(continuation_checkpoint.get("checkpoint_version"), 1)
+        self.assertEqual(continuation_checkpoint.get("continuation_version"), 2)
+        self.assertEqual(continuation_checkpoint.get("count"), 2)
+        self.assertTrue(continuation_checkpoint["continuation_eligible"])
+
+    def test_search_prompt_match_and_navigation_predict_before_delayed_ack(self):
+        before_toggle = self.output_bytes
+        self.target_input(b"\x1bp")
+        self.wait_for(lambda: self.output_bytes > before_toggle,
+                      "prediction toggle was not processed by the target")
+        self.set_gate(False)
+        start = len(self.terminal.data)
+        self.target_input(b"/")
+        self.wait_for(lambda: self.latest_state().get("mode") == "search",
+                      "server did not enter search mode")
+        self.wait_for(lambda: b"/" in self.terminal.data[start:],
+                      "predicted search prompt was not rendered before ACK")
+        self.target_input(b"c")
+        self.wait_for(lambda: self.latest_state().get("prompt") == "c",
+                      "server did not receive the search query")
+        try:
+            self.wait_for(lambda: b"/c" in self.terminal.data[start:],
+                          "predicted search prompt was not rendered before ACK")
+        except AssertionError:
+            self.fail(f"predicted search prompt was not rendered before ACK; "
+                      f"terminal tail={bytes(self.terminal.data[start:])[-256:]!r}")
+        self.target_input(b"\r")
+        self.wait_for(lambda: self.latest_state().get("mode") == "normal"
+                      and self.latest_state().get("search") == "c",
+                      "server did not commit the search")
+        self.wait_for(lambda: self.terminal.column() == 2,
+                      "search preview did not move to the matching cell before ACK")
+        self.target_input(b"n")
+        self.wait_for(lambda: self.terminal.column() == 2,
+                      "match navigation was not predicted before ACK")
+        self.set_gate(True)
+        self.wait_for(lambda: self.latest_state().get("cursor_col") == 2,
+                      "authoritative search state did not reconcile")
+        self.assertFalse(self.capture.exists() and self.capture.read_bytes(),
+                         "search keys were duplicated to the application's PTY")
+
+    def test_search_with_incomplete_retained_history_stays_authoritative(self):
+        self.target_input(b"\x1bp")
+        self.wait_for(lambda: self.latest_state().get("mode") == "normal",
+                      "prediction toggle did not leave the target in Normal mode")
+        self.set_gate(False)
+        start = len(self.terminal.data)
+        self.target_input(b"/")
+        self.wait_for(lambda: self.latest_state().get("mode") == "search",
+                      "server did not enter search mode")
+        self.target_input(b"HISTORY")
+        self.wait_for(lambda: self.latest_state().get("prompt") == "HISTORY",
+                      "server did not receive incomplete-history search input")
+        self.target_input("é".encode())
+        self.wait_for(lambda: self.latest_state().get("prompt") == "HISTORYé",
+                      "server did not preserve UTF-8 search input across byte events")
+        self.assertNotIn(
+            b"/HISTORY",
+            bytes(self.terminal.data[start:]),
+            "an incomplete history cache must not speculate a search prompt",
+        )
+        self.set_gate(True)
+        self.wait_for(lambda: b"/HISTORY\xc3\xa9" in self.terminal.data,
+                      "authoritative UTF-8 search prompt did not render after gate release")
+        self.assertFalse(self.capture.exists() and self.capture.read_bytes(),
+                         "search keys were duplicated to the application's PTY")
 
 
 if __name__ == "__main__":

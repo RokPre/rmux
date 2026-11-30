@@ -82,6 +82,14 @@ impl<'a> RowFrameCursorScreen<'a> {
             && record.cells.len() == usize::from(self.frame.cols))
         .then_some(record)
     }
+    fn viewport_complete(&self, top: usize, rows: u16) -> bool {
+        let Some(end) = top.checked_add(usize::from(rows)) else {
+            return false;
+        };
+        (top..end.min(self.screen_start)).all(|row| self.historical_row(row).is_some())
+            && end <= self.last_row.saturating_add(1)
+    }
+
 }
 
 impl crate::vim::CursorScreen for RowFrameCursorScreen<'_> {
@@ -114,6 +122,326 @@ impl crate::vim::CursorScreen for RowFrameCursorScreen<'_> {
         Some(continuation)
     }
 }
+impl crate::vim::SearchScreen for RowFrameCursorScreen<'_> {
+    fn search_dimensions(&self) -> (u16, u16) {
+        (self.frame.rows, self.frame.cols)
+    }
+
+    fn search_range(&self) -> (usize, usize) {
+        (self.first_row, self.last_row)
+    }
+
+    fn search_cell(
+        &mut self,
+        row: usize,
+        col: u16,
+    ) -> Option<(String, bool)> {
+        let cell = if row < self.screen_start {
+            self.historical_row(row)?.cells.get(usize::from(col))?
+        } else {
+            self.frame
+                .cells
+                .get(row.checked_sub(self.screen_start)?)?
+                .cells
+                .get(usize::from(col))?
+        };
+        Some((cell.contents.clone(), cell.continuation))
+    }
+
+    fn search_row_wrapped(&mut self, row: usize) -> Option<bool> {
+        if row < self.screen_start {
+            Some(self.historical_row(row)?.wrapped)
+        } else {
+            self.frame
+                .cells
+                .get(row.checked_sub(self.screen_start)?)?
+                .wrapped
+                .into()
+        }
+    }
+}
+fn apply_prediction_key(
+    screen: &mut RowFrameCursorScreen<'_>,
+    position: &mut crate::vim::Position,
+    viewport_top: &mut usize,
+    history_len: usize,
+    rows: u16,
+    key: char,
+    count: usize,
+) -> bool {
+    if matches!(key, 'h' | 'j' | 'k' | 'l') {
+        let Some(next) = crate::vim::cursor_motion(screen, *position, key, count) else {
+            return false;
+        };
+        *position = next;
+        *viewport_top =
+            advance_cursor_viewport(*viewport_top, next, history_len, rows);
+        return true;
+    }
+    if matches!(key, 'K' | 'J') {
+        let delta = count.min(i32::MAX as usize) as i32 * if key == 'K' { 1 } else { -1 };
+        if delta > 0 {
+            let known_max = history_len.saturating_sub(screen.cursor_range().0);
+            let requested = history_len
+                .saturating_sub(*viewport_top)
+                .saturating_add(delta as usize);
+            if requested > known_max {
+                return false;
+            }
+        }
+        let Some((next, top)) = crate::vim::cursor_scroll(
+            *position,
+            *viewport_top,
+            history_len,
+            rows,
+            screen.cursor_range().0,
+            delta,
+        ) else {
+            return false;
+        };
+        let Some(next) = crate::vim::normalize_cursor_cell(screen, next) else {
+            return false;
+        };
+        if !screen.viewport_complete(top, rows) {
+            return false;
+        }
+        *position = next;
+        *viewport_top = top;
+        return true;
+    }
+    false
+}
+fn visual_mode_name(kind: crate::vim::VisualKind) -> &'static str {
+    match kind {
+        crate::vim::VisualKind::Character => "visual",
+        crate::vim::VisualKind::Line => "visual-line",
+        crate::vim::VisualKind::Block => "visual-block",
+    }
+}
+
+fn predict_visual_sequence(
+    screen: &mut RowFrameCursorScreen<'_>,
+    view: &VimView,
+    buffer: u64,
+    mut position: crate::vim::Position,
+    mut viewport_top: usize,
+    mut count: usize,
+    existing: Option<PredictedVisual>,
+    bytes: &[u8],
+    missing_history_target: &mut Option<usize>,
+ ) -> Option<(crate::vim::Position, usize, usize, Option<PredictedVisual>)> {
+    let mut predicted_mode = existing.map_or(view.mode.as_str(), |predicted| {
+        if predicted.yank_pending { "insert" } else { predicted.mode }
+    });
+    let mut visual = existing
+        .filter(|predicted| {
+            !predicted.yank_pending
+                && matches!(predicted.mode, "visual" | "visual-line" | "visual-block")
+        })
+        .map(|predicted| {
+            let kind = match predicted.mode {
+                "visual" => crate::vim::VisualKind::Character,
+                "visual-line" => crate::vim::VisualKind::Line,
+                _ => crate::vim::VisualKind::Block,
+            };
+            crate::vim::VisualPrediction {
+                mode: crate::vim::Mode::Visual(kind),
+                anchor: predicted.anchor,
+                cursor: position,
+                count,
+            }
+        });
+    if visual.is_none()
+        && existing.is_none()
+        && matches!(view.mode.as_str(), "visual" | "visual-line" | "visual-block")
+    {
+        let (row, col) = view.selection_anchor?;
+        let kind = match view.mode.as_str() {
+            "visual" => crate::vim::VisualKind::Character,
+            "visual-line" => crate::vim::VisualKind::Line,
+            _ => crate::vim::VisualKind::Block,
+        };
+        visual = Some(crate::vim::VisualPrediction {
+            mode: crate::vim::Mode::Visual(kind),
+            anchor: crate::vim::Position { row, col },
+            cursor: position,
+            count,
+        });
+    }
+    if let Some(state) = visual {
+        screen.wide_continuation(state.anchor.row, state.anchor.col)?;
+        screen.wide_continuation(state.cursor.row, state.cursor.col)?;
+    }
+    let mut preview = existing;
+    if preview.is_none() {
+        if let Some(state) = visual {
+            if let crate::vim::Mode::Visual(kind) = state.mode {
+                preview = Some(PredictedVisual {
+                    buffer,
+                    anchor: state.anchor,
+                    cursor: state.cursor,
+                    mode: visual_mode_name(kind),
+                    yank_pending: false,
+                });
+            }
+        }
+    }
+    if existing.is_some_and(|predicted| predicted.yank_pending) && !bytes.is_empty() {
+        preview = None;
+    }
+    let mut yanked = false;
+    if let Some(state) = visual
+        && let crate::vim::Mode::Visual(kind) = state.mode
+    {
+        predicted_mode = visual_mode_name(kind);
+    }
+    let rows = screen.frame.rows;
+    for &byte in bytes {
+        if visual.is_some_and(|state| state.mode == crate::vim::Mode::Normal) {
+            visual = None;
+        }
+        let key = char::from(byte);
+        if yanked {
+            return None;
+        }
+        if let Some(state) = visual {
+            if key == 'y' {
+                let (_, kind) = crate::vim::visual_prediction_range(state);
+                preview = Some(PredictedVisual {
+                    buffer,
+                    anchor: state.anchor,
+                    cursor: state.cursor,
+                    mode: visual_mode_name(kind),
+                    yank_pending: true,
+                });
+                visual = None;
+                predicted_mode = "normal";
+                yanked = true;
+                continue;
+            }
+            if byte == 0x1b {
+                let escaped = crate::vim::visual_prediction_escape(state)?;
+                visual = Some(escaped);
+                predicted_mode = "normal";
+                preview = Some(PredictedVisual {
+                    buffer,
+                    anchor: escaped.anchor,
+                    cursor: escaped.cursor,
+                    mode: "normal",
+                    yank_pending: false,
+                });
+                count = 0;
+                continue;
+            }
+            let Some(next) = crate::vim::predict_visual_key(screen, state, key) else {
+                if key == 'k'
+                    && screen.missing_rows_above()
+                    && state.cursor.row <= screen.cursor_range().0
+                {
+                    *missing_history_target = state.cursor.row.checked_sub(1);
+                }
+                return None;
+            };
+            position = next.cursor;
+            count = next.count;
+            viewport_top = advance_cursor_viewport(
+                viewport_top,
+                position,
+                view.history_len,
+                rows,
+            );
+            visual = Some(next);
+            if let crate::vim::Mode::Visual(kind) = next.mode {
+                predicted_mode = visual_mode_name(kind);
+                preview = Some(PredictedVisual {
+                    buffer,
+                    anchor: next.anchor,
+                    cursor: next.cursor,
+                    mode: visual_mode_name(kind),
+                    yank_pending: false,
+                });
+            }
+            continue;
+        }
+        if let Some(next_count) = crate::vim::accumulate_count(count, key) {
+            count = next_count;
+            continue;
+        }
+        let kind = match key {
+            'v' => Some(crate::vim::VisualKind::Character),
+            'V' => Some(crate::vim::VisualKind::Line),
+            '\u{16}' => Some(crate::vim::VisualKind::Block),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            if predicted_mode != "normal"
+                && !matches!(predicted_mode, "visual" | "visual-line" | "visual-block")
+            {
+                return None;
+            }
+            let state = crate::vim::VisualPrediction {
+                mode: crate::vim::enter_visual_mode(crate::vim::Mode::Normal, kind)?,
+                anchor: position,
+                cursor: position,
+                count,
+            };
+            visual = Some(state);
+            predicted_mode = visual_mode_name(kind);
+            preview = Some(PredictedVisual {
+                buffer,
+                anchor: position,
+                cursor: position,
+                mode: visual_mode_name(kind),
+                yank_pending: false,
+            });
+            continue;
+        }
+        if !apply_prediction_key(
+            screen,
+            &mut position,
+            &mut viewport_top,
+            view.history_len,
+            rows,
+            key,
+            count.max(1),
+        ) {
+            if key == 'k'
+                && screen.missing_rows_above()
+                && position.row <= screen.cursor_range().0
+            {
+                *missing_history_target = position.row.checked_sub(1);
+            }
+            return None;
+        }
+        count = 0;
+    }
+    Some((position, viewport_top, count, preview))
+}
+fn pending_prediction_count(
+    initial: usize,
+    predictions: &VecDeque<PendingCursorPrediction>,
+) -> usize {
+    let mut count = initial;
+    for prediction in predictions {
+        if let Some(next) = crate::vim::accumulate_count(count, prediction.key) {
+            count = next;
+        } else if matches!(prediction.key, 'v' | 'V' | '\u{16}' | 't' | 'o') {
+            // Vim carries a pending count through visual-mode changes.
+        } else {
+            count = 0;
+    }
+    }
+    count
+}
+fn search_direction(value: Option<&str>) -> Option<crate::vim::SearchDirection> {
+    match value {
+        Some("forward") => Some(crate::vim::SearchDirection::Forward),
+        Some("backward") => Some(crate::vim::SearchDirection::Backward),
+        _ => None,
+    }
+}
+
+
 fn advance_cursor_viewport(
     top: usize,
     position: crate::vim::Position,
@@ -145,6 +473,8 @@ struct VimView {
     cursor_col: u16,
     selection: Option<(usize, u16, usize, u16)>,
     #[serde(default)]
+    selection_anchor: Option<(usize, u16)>,
+    #[serde(default)]
     yank_selection: Option<(usize, u16, usize, u16)>,
     #[serde(default)]
     yank_mode: Option<String>,
@@ -153,15 +483,27 @@ struct VimView {
     matches: Vec<Vec<(usize, u16)>>,
     active_match: Option<usize>,
     prompt: Option<String>,
+    #[serde(default)]
+    search: String,
+    #[serde(default)]
+    search_origin: Option<(usize, u16)>,
+    #[serde(default)]
+    prompt_direction: Option<String>,
+    #[serde(default)]
+    search_direction: Option<String>,
     app_control: bool,
     history_len: usize,
     scrollback: usize,
+    #[serde(default)]
+    count: usize,
     #[serde(default)]
     operator_pending: Option<String>,
     #[serde(default)]
     operator_count_started: bool,
     #[serde(default)]
     checkpoint_version: Option<u16>,
+    #[serde(default)]
+    continuation_version: Option<u16>,
     #[serde(default)]
     continuation_eligible: bool,
     #[serde(default)]
@@ -187,9 +529,11 @@ fn cursor_prediction_view_eligible(
     view: &VimView,
     checkpoint: Option<&InitialCheckpoint>,
 ) -> bool {
+    let visual = matches!(view.mode.as_str(), "visual" | "visual-line" | "visual-block");
     !view.app_control
-        && view.mode == "normal"
-        && view.selection.is_none()
+        && (view.mode == "normal" || (visual && view.continuation_version == Some(2)))
+        && (!visual || view.selection.is_some() && view.selection_anchor.is_some())
+        && (visual || view.selection.is_none())
         && view.operator_pending.is_none()
         && view.yank_selection.is_none()
         && view.matches.is_empty()
@@ -198,7 +542,10 @@ fn cursor_prediction_view_eligible(
         && view.continuation_eligible
         && view.screen_end > view.screen_start
         && checkpoint.is_some_and(|checkpoint| {
-            checkpoint.continuation_eligible
+            checkpoint.version == view.checkpoint_version.unwrap_or(0)
+                && matches!(checkpoint.continuation_version, Some(1 | 2))
+                && view.continuation_version == checkpoint.continuation_version
+                && checkpoint.continuation_eligible
                 && checkpoint.screen_range == (view.screen_start, view.screen_end)
                 && checkpoint.server_retained_history_range
                     == (view.server_retained_history_start, view.server_retained_history_end)
@@ -213,6 +560,7 @@ pub(crate) struct InitialCheckpoint {
     pub(crate) cursor_col: u16,
     pub(crate) continuation_eligible: bool,
     pub(crate) server_retained_history_range: (usize, usize),
+    pub(crate) continuation_version: Option<u16>,
     pub(crate) screen_range: (usize, usize),
 }
 struct PendingRowFrame {
@@ -227,6 +575,32 @@ struct PendingCursorPrediction {
     focus: u64,
     epoch: u64,
     key: char,
+    base_count: Option<usize>,
+}
+#[derive(Clone)]
+struct PendingSearchPrediction {
+    sequence: u64,
+    buffer: u64,
+    focus: u64,
+    epoch: u64,
+    bytes: Vec<u8>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PredictedVisual {
+    buffer: u64,
+    anchor: crate::vim::Position,
+    cursor: crate::vim::Position,
+    mode: &'static str,
+    yank_pending: bool,
+}
+
+#[derive(Clone)]
+struct PredictedSearch {
+    buffer: u64,
+    prompt: Option<String>,
+    matches: Vec<Vec<(usize, u16)>>,
+    active_match: Option<usize>,
+    cursor: crate::vim::Position,
 }
 
 pub(crate) const MAX_PENDING_CURSOR_PREDICTIONS: usize = 64;
@@ -253,7 +627,10 @@ pub(crate) struct Renderer {
     vim: HashMap<u64, VimView>,
     initial_checkpoints: HashMap<u64, InitialCheckpoint>,
     operator_sync_pending: HashSet<u64>,
+    predicted_visual: Option<PredictedVisual>,
     pending_cursor_predictions: VecDeque<PendingCursorPrediction>,
+    pending_search_predictions: VecDeque<PendingSearchPrediction>,
+    predicted_search: Option<PredictedSearch>,
     cursor_prediction_requested: bool,
     cursor_prediction_ready: bool,
     cursor_prediction_suspended: bool,
@@ -270,6 +647,7 @@ pub(crate) struct Renderer {
     cursor_viewport_top: Option<(u64, u64, usize)>,
     prediction_resync_requested: bool,
     checkpoint_request_ids_supported: bool,
+    continuation_version_supported: bool,
     next_checkpoint_request_id: u64,
     expected_checkpoint_request_id: Option<u64>,
     prompt: Option<(String, usize)>,
@@ -313,10 +691,14 @@ impl Renderer {
             vim: HashMap::new(),
             initial_checkpoints: HashMap::new(),
             operator_sync_pending: HashSet::new(),
+            predicted_visual: None,
             cursor_prediction_requested: false,
             pending_cursor_predictions: VecDeque::new(),
+            pending_search_predictions: VecDeque::new(),
+            predicted_search: None,
             prediction_resync_requested: false,
             checkpoint_request_ids_supported: false,
+            continuation_version_supported: false,
             next_checkpoint_request_id: 0,
             expected_checkpoint_request_id: None,
             cursor_prediction_ready: false,
@@ -363,6 +745,7 @@ impl Renderer {
                 && self.fenced_prediction_sequence >= self.acknowledged_prediction.0;
             if coherent {
                 self.cursor_overlay = None;
+                self.predicted_visual = None;
                 self.cursor_prediction_suspended = false;
                 self.resume_prediction_on_revision = false;
                 self.prediction_resync_requested = false;
@@ -380,6 +763,9 @@ impl Renderer {
     }
     pub(crate) fn set_checkpoint_request_ids_supported(&mut self, supported: bool) {
         self.checkpoint_request_ids_supported = supported;
+    }
+    pub(crate) fn set_continuation_version_supported(&mut self, supported: bool) {
+        self.continuation_version_supported = supported;
     }
     pub(crate) fn checkpoint_request_outstanding(&self) -> bool {
         self.expected_checkpoint_request_id.is_some()
@@ -422,6 +808,7 @@ impl Renderer {
         self.pending_cursor_predictions.clear();
         self.cursor_overlay = None;
         self.cursor_viewport_top = None;
+        self.predicted_visual = None;
         self.cursor_prediction_suspended = true;
         self.resume_prediction_on_revision = false;
         self.update_prediction_resync_request();
@@ -489,8 +876,11 @@ impl Renderer {
             self.cursor_prediction_checkpoint_armed = false;
         }
         self.pending_cursor_predictions.clear();
+        self.pending_search_predictions.clear();
+        self.predicted_search = None;
         self.cursor_overlay = None;
         self.cursor_viewport_top = None;
+        self.predicted_visual = None;
         self.cursor_prediction_suspended = true;
         self.update_prediction_resync_request();
     }
@@ -501,8 +891,11 @@ impl Renderer {
         self.cursor_prediction_checkpoint_active = false;
         self.cursor_prediction_checkpoint_armed = false;
         self.pending_cursor_predictions.clear();
+        self.pending_search_predictions.clear();
+        self.predicted_search = None;
         self.cursor_overlay = None;
         self.cursor_viewport_top = None;
+        self.predicted_visual = None;
         self.cursor_prediction_suspended = true;
         self.update_prediction_resync_request();
     }
@@ -527,12 +920,7 @@ impl Renderer {
         self.cursor_prediction_suspended
     }
 
-    pub(crate) fn acknowledge_cursor_prediction(
-        &mut self,
-        sequence: u64,
-        revision: u64,
-    ) -> bool {
-        let previous_overlay = self.cursor_overlay;
+    pub(crate) fn record_cursor_prediction_ack(&mut self, sequence: u64, revision: u64) {
         let (acknowledged_sequence, acknowledged_revision) = self.acknowledged_prediction;
         if sequence > acknowledged_sequence {
             self.acknowledged_prediction = (sequence, revision);
@@ -540,6 +928,15 @@ impl Renderer {
             self.acknowledged_prediction = (sequence, acknowledged_revision.max(revision));
         }
         self.update_prediction_resync_request();
+    }
+
+    pub(crate) fn acknowledge_cursor_prediction(
+        &mut self,
+        sequence: u64,
+        revision: u64,
+    ) -> bool {
+        let previous_overlay = self.cursor_overlay;
+        self.record_cursor_prediction_ack(sequence, revision);
         self.reconcile_cursor_predictions();
         previous_overlay != self.cursor_overlay
     }
@@ -587,9 +984,15 @@ impl Renderer {
         }) {
             self.pending_cursor_predictions.pop_front();
         }
+        if fence_advanced {
+            if let Some(prediction) = self.pending_cursor_predictions.front_mut() {
+                prediction.base_count = self.vim.get(&prediction.buffer).map(|view| view.count);
+            }
+        }
         if self.pending_cursor_predictions.is_empty() {
             self.cursor_overlay = None;
             self.cursor_viewport_top = None;
+            self.predicted_visual = None;
         } else if fence_advanced {
             self.rebuild_cursor_overlay();
         } else if !self.cursor_prediction_context_matches() {
@@ -602,15 +1005,235 @@ impl Renderer {
             self.cursor_prediction_suspended = true;
             self.update_prediction_resync_request();
         }
+        while self.pending_search_predictions.front().is_some_and(|prediction| {
+            prediction.sequence <= self.fenced_prediction_sequence
+        }) {
+            self.pending_search_predictions.pop_front();
+        }
+        if !self.rebuild_search_overlay() {
+            self.pending_search_predictions.clear();
+            self.predicted_search = None;
+        }
     }
+    fn predict_search_bytes(&mut self, bytes: &[u8], sequence: u64) -> Option<bool> {
+        let snapshot = self.snapshot.as_ref()?;
+        let buffer = snapshot.active_buffer?;
+        let view = self.vim.get(&buffer)?;
+        if !self.cursor_prediction_requested
+            || !self.cursor_prediction_ready
+            || self.cursor_prediction_suspended
+            || !self.pending_cursor_predictions.is_empty()
+            || view.app_control
+            || !matches!(view.mode.as_str(), "search" | "normal")
+        {
+            return None;
+        }
+        let awaiting_search_mode = self.pending_search_predictions.iter().any(|prediction| {
+            prediction
+                .bytes
+                .first()
+                .is_some_and(|byte| matches!(*byte, b'/' | b'?'))
+        });
+        let is_search_input = view.mode == "search" || awaiting_search_mode;
+        let prompt_bytes = bytes.iter().all(|b| {
+            b.is_ascii_graphic() || *b == b' ' || matches!(*b, 0x08 | 0x7f | b'\r' | b'\n' | 0x1b)
+        });
+        let opens_search = matches!(bytes.first(), Some(b'/' | b'?'))
+            && bytes[1..].iter().all(|b| {
+                b.is_ascii_graphic() || *b == b' ' || matches!(*b, 0x08 | 0x7f | b'\r' | b'\n' | 0x1b)
+            });
+        let wants_navigation = !is_search_input
+            && !view.search.is_empty()
+            && bytes.iter().all(|b| matches!(*b, b'n' | b'N'));
+        if ((is_search_input || awaiting_search_mode) && !prompt_bytes)
+            || (!is_search_input && !awaiting_search_mode && !wants_navigation && !opens_search)
+        {
+            return None;
+        }
+        let frame = self.row_screens.get(&buffer)?;
+        if frame.alternate
+            || frame.buffer != buffer
+            || view.history_len != view.screen_start
+            || view.server_retained_history_start != 0
+            || view.server_retained_history_end != view.history_len
+        {
+            return None;
+        }
+        let mut screen = RowFrameCursorScreen::with_history(
+            frame,
+            view.history_len,
+            self.history_cache.get(&buffer),
+        )?;
+        if screen.cursor_range().0 != 0 {
+            return None;
+        }
+        let focus = snapshot.focused_window;
+        let history_len = view.history_len;
+        let scrollback = view.scrollback;
+        let frame_epoch = frame.epoch;
+        let frame_rows = frame.rows;
+        let before = self.predicted_search.as_ref().map(|overlay| {
+            (overlay.prompt.clone(), overlay.matches.clone(), overlay.cursor)
+        });
+        self.pending_search_predictions.push_back(PendingSearchPrediction {
+            sequence,
+            buffer,
+            focus,
+            epoch: frame_epoch,
+            bytes: bytes.to_vec(),
+        });
+        drop(screen);
+        if !self.rebuild_search_overlay() {
+            self.pending_search_predictions.pop_back();
+            return None;
+        }
+        let after = self.predicted_search.as_ref().map(|overlay| {
+            (
+                overlay.prompt.clone(),
+                overlay.matches.clone(),
+                overlay.cursor,
+            )
+        });
+        if let Some((_, _, cursor)) = after.as_ref() {
+            let top = self
+                .history_offsets
+                .get(&buffer)
+                .copied()
+                .unwrap_or(scrollback);
+            self.cursor_overlay = Some((buffer, *cursor));
+            self.cursor_viewport_top = Some((
+                buffer,
+                frame_epoch,
+                advance_cursor_viewport(
+                    history_len.saturating_sub(top),
+                    *cursor,
+                    history_len,
+                    frame_rows,
+                ),
+            ));
+        }
+        Some(before != after)
+    }
+
+    fn rebuild_search_overlay(&mut self) -> bool {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            self.predicted_search = None;
+            return false;
+        };
+        let Some(buffer) = snapshot.active_buffer else {
+            self.predicted_search = None;
+            return false;
+        };
+        let Some(view) = self.vim.get(&buffer) else {
+            self.predicted_search = None;
+            return false;
+        };
+        let Some(frame) = self.row_screens.get(&buffer) else {
+            self.predicted_search = None;
+            return false;
+        };
+        if view.app_control
+            || frame.alternate
+            || frame.buffer != buffer
+            || view.history_len != view.screen_start
+            || view.server_retained_history_start != 0
+            || view.server_retained_history_end != view.history_len
+            || self.pending_search_predictions.iter().any(|prediction| {
+                prediction.buffer != buffer
+                    || prediction.focus != snapshot.focused_window
+                    || prediction.epoch != frame.epoch
+            })
+        {
+            self.predicted_search = None;
+            return false;
+        }
+        let Some(mut screen) = RowFrameCursorScreen::with_history(
+            frame,
+            view.history_len,
+            self.history_cache.get(&buffer),
+        ) else {
+            self.predicted_search = None;
+            return false;
+        };
+        if screen.cursor_range().0 != 0 {
+            self.predicted_search = None;
+            return false;
+        }
+        let mut state = crate::vim::SearchPreviewState {
+            prompt: view.prompt.clone(),
+            query: view.search.clone(),
+            search_mode: view.mode == "search",
+            direction: search_direction(view.search_direction.as_deref())
+                .unwrap_or(crate::vim::SearchDirection::Forward),
+            prompt_direction: search_direction(view.prompt_direction.as_deref())
+                .unwrap_or(crate::vim::SearchDirection::Forward),
+            origin: view.search_origin.map(|(row, col)| crate::vim::Position { row, col }),
+            matches: view
+                .matches
+                .iter()
+                .map(|items| items.iter().map(|&(row, col)| crate::vim::Position { row, col }).collect())
+                .collect(),
+            active_match: view.active_match,
+            cursor: crate::vim::Position {
+                row: view.cursor_row,
+                col: view.cursor_col,
+            },
+        };
+        for prediction in &self.pending_search_predictions {
+            for &byte in &prediction.bytes {
+                if state.apply_byte(&mut screen, byte).is_none() {
+                    return false;
+                }
+            }
+        }
+        if self.pending_search_predictions.is_empty() {
+            self.predicted_search = None;
+        } else {
+            self.predicted_search = Some(PredictedSearch {
+                buffer,
+                prompt: state.search_mode.then_some(state.prompt.clone().unwrap_or_default()),
+                matches: state
+                    .matches
+                    .iter()
+                    .map(|items| items.iter().map(|item| (item.row, item.col)).collect())
+                    .collect(),
+                active_match: state.active_match,
+                cursor: state.cursor,
+            });
+        }
+        if let Some(search) = self.predicted_search.as_ref() {
+            let top = self
+                .history_offsets
+                .get(&buffer)
+                .copied()
+                .unwrap_or(view.scrollback);
+            self.cursor_overlay = Some((buffer, search.cursor));
+            self.cursor_viewport_top = Some((
+                buffer,
+                frame.epoch,
+                advance_cursor_viewport(
+                    view.history_len.saturating_sub(top),
+                    search.cursor,
+                    view.history_len,
+                    frame.rows,
+                ),
+            ));
+        }
+        true
+    }
+
 
     /// Queue only after the original frame has been written successfully.
     pub(crate) fn predict_cursor_bytes(&mut self, bytes: &[u8], sequence: u64) -> bool {
         let previous_overlay = self.cursor_overlay;
+        if let Some(changed) = self.predict_search_bytes(bytes, sequence) {
+            return changed;
+        }
         let supported_motion = !bytes.is_empty()
-            && bytes
-                .iter()
-                .all(|byte| matches!(*byte, b'h' | b'j' | b'k' | b'l'));
+            && bytes.iter().all(|byte| {
+                matches!(*byte, b'0'..=b'9' | b'h' | b'j' | b'k' | b'l' | b'K' | b'J'
+                    | b'v' | b'V' | b't' | b'o' | b'y' | 0x16 | 0x1b)
+            });
         if !self.cursor_prediction_requested {
             if !supported_motion || self.cursor_prediction_barrier_requires_checkpoint {
                 self.record_cursor_prediction_barrier(sequence);
@@ -626,13 +1249,17 @@ impl Renderer {
             self.record_cursor_prediction_barrier(sequence);
             return previous_overlay != self.cursor_overlay;
         }
+        if self.pending_cursor_predictions.iter().any(|prediction| prediction.key == 'y') {
+            self.record_cursor_prediction_barrier(sequence);
+            return previous_overlay != self.cursor_overlay;
+        }
         if !self.cursor_prediction_context_matches() {
             self.record_cursor_prediction_barrier(sequence);
             return previous_overlay != self.cursor_overlay;
         }
         let current_overlay = self.cursor_overlay;
         let mut missing_history_target = None;
-        let Some((buffer, focus, epoch, position, viewport_top)) = (|| {
+        let Some((buffer, focus, epoch, position, viewport_top, predicted_visual)) = (|| {
             let snapshot = self.snapshot.as_ref()?;
             let buffer = snapshot.active_buffer?;
             let focus = snapshot.focused_window;
@@ -666,40 +1293,60 @@ impl Renderer {
                 view.history_len,
                 self.history_cache.get(&buffer),
             )?;
-            for &byte in bytes {
-                let key = char::from(byte);
-                let vim = crate::vim::Vim::from_cursor_checkpoint(crate::vim::Mode::Normal, position);
-                let Some(next_position) = vim.predicted_cursor_motion(&mut screen, key) else {
-                    if key == 'k'
-                        && screen.missing_rows_above()
-                        && position.row <= screen.cursor_range().0
-                    {
-                        missing_history_target = position.row.checked_sub(1);
-                    }
-                    return None;
-                };
-                position = next_position;
-                viewport_top =
-                    advance_cursor_viewport(viewport_top, position, view.history_len, frame.rows);
-            }
-            Some((buffer, focus, frame.epoch, position, viewport_top))
+            let base_count = self
+                .pending_cursor_predictions
+                .front()
+                .and_then(|prediction| prediction.base_count)
+                .unwrap_or(view.count);
+            let mut count = pending_prediction_count(base_count, &self.pending_cursor_predictions);
+            let existing = self
+                .predicted_visual
+                .filter(|predicted| predicted.buffer == buffer);
+            let (position, viewport_top, count, predicted_visual) = predict_visual_sequence(
+                &mut screen,
+                view,
+                buffer,
+                position,
+                viewport_top,
+                count,
+                existing,
+                bytes,
+                &mut missing_history_target,
+            )?;
+            Some((
+                buffer,
+                focus,
+                frame.epoch,
+                position,
+                viewport_top,
+                predicted_visual,
+            ))
         })() else {
             self.request_history_for_active(missing_history_target);
             self.record_cursor_prediction_barrier(sequence);
             return previous_overlay != self.cursor_overlay;
         };
-        for &byte in bytes {
+        let base_count = self
+            .pending_cursor_predictions
+            .front()
+            .and_then(|prediction| prediction.base_count)
+            .or_else(|| self.vim.get(&buffer).map(|view| view.count));
+        for (index, &byte) in bytes.iter().enumerate() {
             self.pending_cursor_predictions.push_back(PendingCursorPrediction {
                 sequence,
                 buffer,
                 focus,
                 epoch,
                 key: char::from(byte),
+                base_count: (index == 0 && self.pending_cursor_predictions.is_empty())
+                    .then_some(base_count)
+                    .flatten(),
             });
         }
         self.cursor_overlay = Some((buffer, position));
         self.cursor_viewport_top = Some((buffer, epoch, viewport_top));
-        previous_overlay != self.cursor_overlay
+        self.predicted_visual = predicted_visual;
+        previous_overlay != self.cursor_overlay || predicted_visual.is_some()
     }
 
     fn cursor_prediction_context_matches(&self) -> bool {
@@ -771,6 +1418,38 @@ impl Renderer {
             usize::from(height),
         ) == top
     }
+    fn search_prediction_context_matches(&self, buffer: u64) -> bool {
+        if !self.cursor_prediction_requested
+            || self.cursor_prediction_suspended
+            || !self
+                .predicted_search
+                .as_ref()
+                .is_some_and(|search| search.buffer == buffer)
+        {
+            return false;
+        }
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return false;
+        };
+        let Some(view) = self.vim.get(&buffer) else {
+            return false;
+        };
+        let Some(frame) = self.row_screens.get(&buffer) else {
+            return false;
+        };
+        !view.app_control
+            && snapshot.active_buffer == Some(buffer)
+            && !frame.alternate
+            && frame.buffer == buffer
+            && view.server_retained_history_start == 0
+            && view.server_retained_history_end == view.history_len
+            && RowFrameCursorScreen::with_history(
+                frame,
+                view.history_len,
+                self.history_cache.get(&buffer),
+            )
+            .is_some_and(|screen| screen.cursor_range().0 == 0)
+    }
 
     fn rebuild_cursor_overlay(&mut self) {
         let overlay = (|| {
@@ -796,18 +1475,41 @@ impl Renderer {
                 row: view.cursor_row,
                 col: view.cursor_col,
             };
-            for prediction in &self.pending_cursor_predictions {
-                let vim =
-                    crate::vim::Vim::from_cursor_checkpoint(crate::vim::Mode::Normal, position);
-                position = vim.predicted_cursor_motion(&mut screen, prediction.key)?;
-                viewport_top =
-                    advance_cursor_viewport(viewport_top, position, view.history_len, frame.rows);
-            }
-            Some((buffer, frame.epoch, position, viewport_top))
+            let base_count = self
+                .pending_cursor_predictions
+                .front()
+                .and_then(|prediction| prediction.base_count)
+                .unwrap_or(view.count);
+            let mut count = base_count;
+            let keys: Vec<u8> = self
+                .pending_cursor_predictions
+                .iter()
+                .map(|prediction| prediction.key as u8)
+                .collect();
+            let mut ignored_missing_history_target = None;
+            let (position, viewport_top, _, predicted_visual) = predict_visual_sequence(
+                &mut screen,
+                view,
+                buffer,
+                position,
+                viewport_top,
+                count,
+                None,
+                &keys,
+                &mut ignored_missing_history_target,
+            )?;
+            Some((
+                buffer,
+                frame.epoch,
+                position,
+                viewport_top,
+                predicted_visual,
+            ))
         })();
-        if let Some((buffer, epoch, position, viewport_top)) = overlay {
+        if let Some((buffer, epoch, position, viewport_top, predicted_visual)) = overlay {
             self.cursor_overlay = Some((buffer, position));
             self.cursor_viewport_top = Some((buffer, epoch, viewport_top));
+            self.predicted_visual = predicted_visual;
         } else {
             self.discard_cursor_predictions();
         }
@@ -1169,7 +1871,12 @@ impl Renderer {
             VIM_STATE | crate::server::INITIAL_CHECKPOINT => {
                 let mut view: VimView = serde_json::from_slice(payload)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                if kind == crate::server::INITIAL_CHECKPOINT && view.checkpoint_version != Some(1) {
+                if !self.continuation_version_supported {
+                    view.continuation_version = None;
+                }
+                if kind == crate::server::INITIAL_CHECKPOINT
+                    && !matches!(view.checkpoint_version, Some(1 | 2))
+                {
                     return Err(invalid_frame("unsupported initial checkpoint version"));
                 }
                 if kind == crate::server::INITIAL_CHECKPOINT {
@@ -1181,6 +1888,7 @@ impl Renderer {
                             cursor_row: view.cursor_row,
                             cursor_col: view.cursor_col,
                             continuation_eligible: view.continuation_eligible,
+                            continuation_version: view.continuation_version,
                             server_retained_history_range: (
                                 view.server_retained_history_start,
                                 view.server_retained_history_end,
@@ -1192,6 +1900,8 @@ impl Renderer {
                 if kind == VIM_STATE
                     && let Some(checkpoint) = self.initial_checkpoints.get(&view.buffer)
                 {
+                    view.checkpoint_version = Some(checkpoint.version);
+                    view.continuation_version = checkpoint.continuation_version;
                     view.continuation_eligible = checkpoint.continuation_eligible;
                     view.server_retained_history_start =
                         checkpoint.server_retained_history_range.0;
@@ -1733,6 +2443,19 @@ impl Renderer {
         if view.app_control {
             return InputContext::AppDisabled;
         }
+        if let Some(predicted) = self.predicted_visual.filter(|predicted| {
+            self.snapshot.as_ref().and_then(|snapshot| snapshot.active_buffer)
+                == Some(predicted.buffer)
+        }) {
+            if predicted.yank_pending {
+                return InputContext::Insert;
+            }
+            return match predicted.mode {
+                "normal" => InputContext::Normal,
+                "visual" | "visual-line" | "visual-block" => InputContext::Visual,
+                _ => InputContext::AppDisabled,
+            };
+        }
         match view.mode.as_str() {
             "insert" => InputContext::Insert,
             "normal" => InputContext::Normal,
@@ -1791,8 +2514,31 @@ impl Renderer {
         if rows >= 3 {
             if let Some((prompt, _)) = self.prompt.as_ref() {
                 draw_header_line(output, prompt, cols, &self.config)?;
+            } else if let Some(search) = self
+                .predicted_search
+                .as_ref()
+                .filter(|search| snapshot.active_buffer == Some(search.buffer))
+                .and_then(|search| search.prompt.as_ref())
+            {
+                let prefix = snapshot
+                    .active_buffer
+                    .and_then(|buffer| self.vim.get(&buffer))
+                    .and_then(|view| view.prompt_direction.as_deref())
+                    .map_or("/", |direction| if direction == "backward" { "?" } else { "/" });
+                draw_search_prompt_line(
+                    output,
+                    &format!("{prefix}{search}"),
+                    cols,
+                    &self.config,
+                    vim_colors,
+                )?;
             } else if let Some(prompt) = snapshot
                 .active_buffer
+                .filter(|buffer| {
+                    !self.predicted_search.as_ref().is_some_and(|search| {
+                        search.buffer == *buffer && search.prompt.is_none()
+                    })
+                })
                 .and_then(|buffer| self.vim.get(&buffer))
                 .and_then(|view| view.prompt.as_ref())
             {
@@ -1831,7 +2577,55 @@ impl Renderer {
         let mut next_rendered = Vec::new();
         let mut old_rendered = std::mem::take(&mut self.rendered);
         for placement in &geometry.windows {
-            let view = self.vim.get(&placement.buffer);
+            let base_view = self.vim.get(&placement.buffer);
+            let mut predicted_search_view = self
+                .predicted_search
+                .as_ref()
+                .filter(|search| search.buffer == placement.buffer)
+                .and_then(|_| base_view.cloned());
+            if let (Some(view), Some(search)) =
+                (predicted_search_view.as_mut(), self.predicted_search.as_ref())
+            {
+                view.prompt = search.prompt.clone();
+                view.matches = search.matches.clone();
+                view.active_match = search.active_match;
+                view.cursor_row = search.cursor.row;
+                view.cursor_col = search.cursor.col;
+            }
+            let mut predicted_view = self
+                .predicted_visual
+                .filter(|predicted| predicted.buffer == placement.buffer)
+                .and_then(|predicted| {
+                    base_view.map(|view| {
+                        let mut view = view.clone();
+                        let start = predicted.anchor.min(predicted.cursor);
+                        let end = predicted.anchor.max(predicted.cursor);
+                        view.mode = if predicted.yank_pending {
+                            "insert".into()
+                        } else {
+                            predicted.mode.into()
+                        };
+                        view.selection_mode = None;
+                        view.selection = None;
+                        if predicted.yank_pending {
+                            view.yank_selection = Some((start.row, start.col, end.row, end.col));
+                            view.yank_mode = Some(predicted.mode.into());
+                        } else {
+                            view.yank_selection = None;
+                            view.yank_mode = None;
+                            if matches!(predicted.mode, "visual" | "visual-line" | "visual-block") {
+                                view.selection_mode = Some(predicted.mode.into());
+                                view.selection = Some((start.row, start.col, end.row, end.col));
+                            }
+                        }
+                        (view, predicted)
+                    })
+                });
+            let view = predicted_view
+                .as_ref()
+                .map(|(view, _)| view)
+                .or(predicted_search_view.as_ref())
+                .or(base_view);
             let history_offset = self
                 .history_offsets
                 .get(&placement.buffer)
@@ -1842,7 +2636,8 @@ impl Renderer {
             let row_frame_candidate = self.row_screens.get(&placement.buffer);
             let use_cached_row_history = self.cursor_prediction_requested
                 && snapshot.active_buffer == Some(placement.buffer)
-                && self.cursor_prediction_context_matches()
+                && (self.cursor_prediction_context_matches()
+                    || self.search_prediction_context_matches(placement.buffer))
                 && self.cached_history_viewport_ready(placement.buffer, placement.rect);
             let parser = if use_cached_row_history {
                 None
@@ -1967,10 +2762,20 @@ impl Renderer {
                     .min(cols.saturating_sub(1) as usize) as u16;
                 queue!(output, MoveTo(cursor_col, 0), Show)?;
             }
-        } else if let Some(prompt) = snapshot
-            .active_buffer
-            .and_then(|buffer| self.vim.get(&buffer))
-            .and_then(|view| view.prompt.as_ref())
+        } else if let Some(prompt) = self
+            .predicted_search
+            .as_ref()
+            .filter(|search| snapshot.active_buffer == Some(search.buffer))
+            .and_then(|search| search.prompt.as_ref())
+            .or_else(|| {
+                let buffer = snapshot.active_buffer?;
+                if self.predicted_search.as_ref().is_some_and(|search| {
+                    search.buffer == buffer && search.prompt.is_none()
+                }) {
+                    return None;
+                }
+                self.vim.get(&buffer)?.prompt.as_ref()
+            })
         {
             let cursor_col = UnicodeWidthStr::width(prompt.as_str())
                 .saturating_add(1)
@@ -1983,7 +2788,8 @@ impl Renderer {
         {
             let use_cached_row_history = self.cursor_prediction_requested
                 && snapshot.active_buffer == Some(placement.buffer)
-                && self.cursor_prediction_context_matches()
+                && (self.cursor_prediction_context_matches()
+                    || self.search_prediction_context_matches(placement.buffer))
                 && self.cached_history_viewport_ready(placement.buffer, placement.rect);
             let parser = if use_cached_row_history {
                 None
@@ -2057,16 +2863,19 @@ impl Renderer {
             else if let Some(frame) = self.row_screens.get(&placement.buffer) {
                 let (left, top, width, height) =
                     centered_origin(placement.rect, (frame.rows, frame.cols));
-                let vim_cursor = self.vim.get(&placement.buffer).filter(|view| {
-                    !view.app_control
-                        && matches!(
-                            view.mode.as_str(),
-                            "normal" | "visual" | "visual-line" | "visual-block"
-                        )
+                let history_view = self
+                    .vim
+                    .get(&placement.buffer)
+                    .filter(|view| !view.app_control);
+                let vim_cursor = history_view.filter(|view| {
+                    matches!(
+                        view.mode.as_str(),
+                        "normal" | "visual" | "visual-line" | "visual-block"
+                    )
                 });
                 let history = self.history_cache.get(&placement.buffer);
-                let screen_start = vim_cursor.map_or(0, |view| view.history_len);
-                let requested_top = vim_cursor.map_or(0, |view| {
+                let screen_start = history_view.map_or(0, |view| view.history_len);
+                let requested_top = history_view.map_or(0, |view| {
                     let offset = self
                         .history_offsets
                         .get(&placement.buffer)
@@ -2111,7 +2920,13 @@ impl Renderer {
                     cursor_row = position.row.saturating_sub(view_top);
                     cursor_col = usize::from(position.col);
                 }
-                if (vim_cursor.is_some() || frame.cursor_visible)
+                let predicted_search_cursor = self
+                    .predicted_search
+                    .as_ref()
+                    .is_some_and(|search| {
+                        search.buffer == placement.buffer && search.prompt.is_none()
+                    });
+                if (vim_cursor.is_some() || frame.cursor_visible || predicted_search_cursor)
                     && cursor_row < usize::from(height)
                     && cursor_col < usize::from(width)
                 {
@@ -3595,18 +4410,25 @@ mod tests {
             cursor_row: 12,
             cursor_col: 0,
             selection: None,
+            selection_anchor: None,
             yank_selection: None,
             yank_mode: None,
             selection_mode: None,
             matches: Vec::new(),
             active_match: None,
             prompt: None,
+            search: String::new(),
+            search_origin: None,
+            prompt_direction: None,
+            search_direction: None,
             app_control,
             history_len: 12,
             scrollback: 0,
+            count: 0,
             operator_pending: None,
             operator_count_started: false,
             checkpoint_version: Some(1),
+            continuation_version: Some(1),
             continuation_eligible: true,
             server_retained_history_start: 0,
             server_retained_history_end: 12,
@@ -3616,6 +4438,7 @@ mod tests {
     }
     fn ready_prediction_renderer() -> Renderer {
         let mut renderer = Renderer::default();
+        renderer.set_continuation_version_supported(true);
         renderer.snapshot = Some(LayoutSnapshot {
             tree: crate::layout::WindowNode::Window { id: 1, buffer: 1 },
             focused_window: 1,
@@ -3633,6 +4456,7 @@ mod tests {
                 cursor_col: 0,
                 continuation_eligible: true,
                 server_retained_history_range: (0, 12),
+                continuation_version: Some(1),
                 screen_range: (12, 15),
             },
         );
@@ -3666,6 +4490,377 @@ mod tests {
         renderer.toggle_cursor_prediction();
         renderer.cursor_prediction_ready = true;
         renderer
+    }
+    #[test]
+    fn search_prompt_and_matches_replay_after_delayed_ack_only_with_complete_history() {
+        let mut renderer = ready_prediction_renderer();
+        let view = renderer.vim.get_mut(&1).unwrap();
+        view.mode = "search".into();
+        view.prompt = Some(String::new());
+        view.search_origin = Some((12, 0));
+        view.prompt_direction = Some("forward".into());
+        let frame = renderer.row_screens.get_mut(&1).unwrap();
+        for (cell, contents) in frame.cells[0].cells.iter_mut().zip(["a", "b", "c", "d"]) {
+            cell.contents = contents.into();
+        }
+        renderer.history_cache.insert(
+            1,
+            (88..100)
+                .map(|id| {
+                    (
+                        id,
+                        crate::row_state::RowRecord {
+                            id,
+                            index: 0,
+                            wrapped: false,
+                            start_col: 0,
+                            cells: (0..4).map(|_| row_cell(" ", false, false)).collect(),
+                        },
+                    )
+                })
+                .collect(),
+        );
+
+        assert!(renderer.predict_search_bytes(b"a", 10).unwrap());
+        assert!(renderer.predict_search_bytes(b"b", 11).unwrap());
+        let predicted = renderer.predicted_search.as_ref().unwrap();
+        assert_eq!(predicted.prompt.as_deref(), Some("ab"));
+        assert_eq!(predicted.matches.first().and_then(|items| items.first()), Some(&(12, 0)));
+        assert_eq!(predicted.cursor, crate::vim::Position { row: 12, col: 0 });
+        assert!(renderer.search_prediction_context_matches(1));
+        assert!(renderer.cached_history_viewport_ready(
+            1,
+            PaneRect {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 3,
+            },
+        ));
+
+        renderer.vim.get_mut(&1).unwrap().prompt = Some("a".into());
+        renderer.acknowledge_cursor_prediction(10, 1);
+        renderer.commit_cursor_revision(1, false);
+        assert_eq!(
+            renderer.predicted_search.as_ref().and_then(|search| search.prompt.as_deref()),
+            Some("ab"),
+            "the unacknowledged key must replay from the installed server prompt"
+        );
+
+        let mut incomplete = ready_prediction_renderer();
+        let view = incomplete.vim.get_mut(&1).unwrap();
+        view.mode = "search".into();
+        view.prompt = Some(String::new());
+        view.search_origin = Some((12, 0));
+        incomplete.history_cache.insert(
+            1,
+            (89..100)
+                .map(|id| {
+                    (
+                        id,
+                        crate::row_state::RowRecord {
+                            id,
+                            index: 0,
+                            wrapped: false,
+                            start_col: 0,
+                            cells: (0..4).map(|_| row_cell(" ", false, false)).collect(),
+                        },
+                    )
+                })
+                .collect(),
+        );
+        assert!(incomplete.predict_search_bytes(b"a", 20).is_none());
+        assert!(incomplete.predicted_search.is_none());
+        assert!(incomplete.pending_search_predictions.is_empty());
+    }
+
+    #[test]
+    fn search_navigation_replays_from_authoritative_cursor_not_overlay() {
+        let mut renderer = ready_prediction_renderer();
+        let view = renderer.vim.get_mut(&1).unwrap();
+        view.search = "a".into();
+        view.matches = vec![vec![(12, 0)], vec![(13, 0)], vec![(14, 0)]];
+        view.active_match = Some(0);
+        for row in &mut renderer.row_screens.get_mut(&1).unwrap().cells {
+            row.cells[0].contents = "a".into();
+        }
+        renderer.history_cache.insert(
+            1,
+            (88..100)
+                .map(|id| (id, crate::row_state::RowRecord {
+                    id,
+                    index: 0,
+                    wrapped: false,
+                    start_col: 0,
+                    cells: (0..4).map(|_| row_cell(" ", false, false)).collect(),
+                }))
+                .collect(),
+        );
+
+        assert!(renderer.predict_search_bytes(b"n", 1).unwrap());
+        assert!(renderer.predict_search_bytes(b"n", 2).unwrap());
+        assert_eq!(renderer.predicted_search.as_ref().unwrap().cursor.row, 14);
+        renderer.row_screens.get_mut(&1).unwrap().cursor_visible = false;
+        let mut output = Vec::new();
+        renderer.draw(&mut output, 4, 5).unwrap();
+        assert!(output
+            .windows(b"\x1b[?25h".len())
+            .any(|window| window == b"\x1b[?25h"));
+    }
+    #[test]
+    fn confirming_search_retires_only_fenced_input_before_replaying_later_navigation() {
+        let mut renderer = ready_prediction_renderer();
+        let view = renderer.vim.get_mut(&1).unwrap();
+        view.mode = "search".into();
+        view.prompt = Some("a".into());
+        view.search_origin = Some((12, 0));
+        view.matches = vec![vec![(12, 0)], vec![(13, 0)], vec![(14, 0)]];
+        for row in &mut renderer.row_screens.get_mut(&1).unwrap().cells {
+            row.cells[0].contents = "a".into();
+        }
+        renderer.history_cache.insert(
+            1,
+            (88..100)
+                .map(|id| (id, crate::row_state::RowRecord {
+                    id,
+                    index: 0,
+                    wrapped: false,
+                    start_col: 0,
+                    cells: (0..4).map(|_| row_cell(" ", false, false)).collect(),
+                }))
+                .collect(),
+        );
+        assert!(renderer.predict_search_bytes(b"\r", 1).unwrap());
+        assert!(renderer.predict_search_bytes(b"n", 2).unwrap());
+
+        // Record the exact fence without replay, install the authoritative
+        // Enter state, then rebuild the remaining `n` once.
+        renderer.record_cursor_prediction_ack(1, 8);
+        let view = renderer.vim.get_mut(&1).unwrap();
+        view.mode = "normal".into();
+        view.prompt = None;
+        view.cursor_row = 12;
+        view.cursor_col = 0;
+        view.search = "a".into();
+        view.active_match = Some(0);
+        renderer.commit_cursor_revision(8, false);
+        assert_eq!(renderer.pending_search_predictions.len(), 1);
+        assert_eq!(renderer.predicted_search.as_ref().unwrap().cursor.row, 13);
+    }
+
+    #[test]
+    fn historical_search_confirmation_uses_history_view_for_cursor_placement() {
+        let mut renderer = ready_prediction_renderer();
+        let view = renderer.vim.get_mut(&1).unwrap();
+        view.mode = "search".into();
+        view.prompt = Some("x".into());
+        view.search_origin = Some((12, 0));
+        view.prompt_direction = Some("forward".into());
+        renderer.history_cache.insert(
+            1,
+            (88..100)
+                .map(|id| {
+                    let mut cells = (0..4)
+                        .map(|_| row_cell(" ", false, false))
+                        .collect::<Vec<_>>();
+                    if id == 99 {
+                        cells[0].contents = "x".into();
+                    }
+                    (
+                        id,
+                        crate::row_state::RowRecord {
+                            id,
+                            index: 0,
+                            wrapped: false,
+                            start_col: 0,
+                            cells,
+                        },
+                    )
+                })
+                .collect(),
+        );
+        assert!(renderer.predict_search_bytes(b"\r", 1).unwrap());
+        assert_eq!(renderer.predicted_search.as_ref().unwrap().cursor.row, 11);
+
+        renderer.row_screens.get_mut(&1).unwrap().cursor_visible = false;
+        let mut output = Vec::new();
+        renderer.draw(&mut output, 4, 5).unwrap();
+        assert!(output
+            .windows(b"\x1b[?25h".len())
+            .any(|window| window == b"\x1b[?25h"));
+    }
+    #[test]
+    fn retiring_input_waits_for_authoritative_state_before_replaying_next_motion() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(renderer.predict_cursor_bytes(b"l", 1));
+        assert!(renderer.predict_cursor_bytes(b"l", 2));
+        renderer.record_cursor_prediction_ack(1, 6);
+
+        renderer.vim.get_mut(&1).unwrap().cursor_col = 1;
+        renderer.commit_cursor_revision(6, false);
+
+        assert_eq!(renderer.pending_cursor_predictions.len(), 1);
+        assert_eq!(renderer.pending_cursor_predictions.front().unwrap().sequence, 2);
+        assert_eq!(renderer.cursor_overlay.unwrap().1.col, 2);
+    }
+
+
+    #[test]
+    fn search_prompt_open_and_space_are_predicted() {
+        let mut renderer = ready_prediction_renderer();
+        renderer.vim.get_mut(&1).unwrap().mode = "normal".into();
+        let row = &mut renderer.row_screens.get_mut(&1).unwrap().cells[0];
+        for (cell, contents) in row.cells.iter_mut().zip(["a", " ", "b", " "]) {
+            cell.contents = contents.into();
+        }
+        renderer.history_cache.insert(
+            1,
+            (88..100)
+                .map(|id| (id, crate::row_state::RowRecord {
+                    id,
+                    index: 0,
+                    wrapped: false,
+                    start_col: 0,
+                    cells: (0..4).map(|_| row_cell(" ", false, false)).collect(),
+                }))
+                .collect(),
+        );
+        assert!(renderer.predict_search_bytes(b"/", 1).unwrap());
+        assert_eq!(renderer.predicted_search.as_ref().unwrap().prompt.as_deref(), Some(""));
+        assert!(renderer.predict_search_bytes(b"a b", 2).unwrap());
+        assert_eq!(
+            renderer.predicted_search.as_ref().unwrap().prompt.as_deref(),
+            Some("a b")
+        );
+    }
+
+    #[test]
+    fn normal_to_visual_entry_predicts_one_cell_and_visual_context() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(renderer.predict_cursor_bytes(b"v", 1));
+        assert_eq!(
+            renderer.predicted_visual,
+            Some(PredictedVisual {
+                buffer: 1,
+                anchor: crate::vim::Position { row: 12, col: 0 },
+                cursor: crate::vim::Position { row: 12, col: 0 },
+                mode: "visual",
+                yank_pending: false,
+            })
+        );
+        assert_eq!(renderer.input_context(), InputContext::Visual);
+
+        assert!(renderer.predict_cursor_bytes(b"3l", 2));
+        assert_eq!(renderer.cursor_overlay.unwrap().1.col, 3);
+        assert_eq!(renderer.predicted_visual.unwrap().cursor.col, 3);
+    }
+    #[test]
+    fn visual_prediction_preserves_reverse_orientation_and_yank_is_only_previewed() {
+        let mut renderer = ready_prediction_renderer();
+        renderer.vim.get_mut(&1).unwrap().cursor_col = 3;
+        renderer.initial_checkpoints.get_mut(&1).unwrap().cursor_col = 3;
+        renderer.row_screens.get_mut(&1).unwrap().cursor_col = 3;
+
+        assert!(renderer.predict_cursor_bytes(b"V", 1));
+        assert_eq!(renderer.predicted_visual.unwrap().mode, "visual-line");
+        assert!(renderer.predict_cursor_bytes(b"2h", 2));
+        let preview = renderer.predicted_visual.unwrap();
+        assert_eq!(preview.anchor.col, 3);
+        assert_eq!(preview.cursor.col, 1);
+        assert!(renderer.predict_cursor_bytes(b"y", 3));
+        let yanked = renderer.predicted_visual.unwrap();
+        assert_eq!((yanked.anchor.col, yanked.cursor.col), (3, 1));
+        assert!(yanked.yank_pending);
+        assert_eq!(renderer.input_context(), InputContext::Insert);
+        assert_eq!(
+            renderer.pending_cursor_predictions.back().unwrap().key,
+            'y'
+        );
+    }
+
+    #[test]
+    fn visual_count_survives_shape_changes_and_escape_reanchors() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(renderer.predict_cursor_bytes(b"v", 1));
+        assert!(renderer.predict_cursor_bytes(b"2", 2));
+        assert!(renderer.predict_cursor_bytes(b"t", 3));
+        assert!(renderer.predict_cursor_bytes(b"o", 4));
+        assert_eq!(
+            pending_prediction_count(0, &renderer.pending_cursor_predictions),
+            2
+        );
+        assert!(renderer.predict_cursor_bytes(b"l", 5));
+        assert_eq!(renderer.cursor_overlay.unwrap().1.col, 2);
+
+        let mut renderer = ready_prediction_renderer();
+        assert!(renderer.predict_cursor_bytes(b"v", 1));
+        assert!(renderer.predict_cursor_bytes(b"\x1b", 2));
+        assert_eq!(renderer.input_context(), InputContext::Normal);
+        assert!(renderer.predict_cursor_bytes(b"l", 3));
+        assert!(renderer.predict_cursor_bytes(b"v", 4));
+        let preview = renderer.predicted_visual.unwrap();
+        assert_eq!(renderer.input_context(), InputContext::Visual);
+        assert_eq!(preview.anchor.col, 1);
+        assert_eq!(preview.cursor.col, 1);
+    }
+
+    #[test]
+    fn counted_motions_and_scrolls_share_bounded_vim_helpers() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(renderer.predict_cursor_bytes(b"2", 1));
+        assert_eq!(renderer.cursor_overlay.unwrap().1.col, 0);
+        assert!(renderer.predict_cursor_bytes(b"l", 2));
+        assert_eq!(renderer.cursor_overlay.unwrap().1.col, 2);
+
+        let mut renderer = ready_prediction_renderer();
+        renderer.vim.get_mut(&1).unwrap().cursor_col = 1;
+        renderer.initial_checkpoints.get_mut(&1).unwrap().cursor_col = 1;
+        renderer
+            .history_cache
+            .entry(1)
+            .or_default()
+            .insert(
+                99,
+                crate::row_state::RowRecord {
+                    id: 99,
+                    index: 0,
+                    wrapped: false,
+                    start_col: 0,
+                    cells: (0..4)
+                        .map(|col| match col {
+                            0 => row_cell(" ", true, false),
+                            1 => row_cell(" ", false, true),
+                            _ => row_cell(" ", false, false),
+                        })
+                        .collect(),
+                },
+            );
+        assert!(renderer.predict_cursor_bytes(b"K", 1));
+        assert_eq!(renderer.cursor_viewport_top, Some((1, 2, 11)));
+        assert_eq!(renderer.cursor_overlay.unwrap().1.row, 11);
+        assert_eq!(renderer.cursor_overlay.unwrap().1.col, 0);
+        assert!(renderer.predict_cursor_bytes(b"J", 2));
+        assert_eq!(renderer.cursor_viewport_top, Some((1, 2, 12)));
+        assert_eq!(renderer.cursor_overlay.unwrap().1.row, 12);
+    }
+
+    #[test]
+    fn unsupported_mode_transition_cancels_speculation() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(renderer.predict_cursor_bytes(b"l", 1));
+        renderer.predict_cursor_bytes(b"i", 2);
+        assert!(renderer.cursor_overlay.is_none());
+        assert!(renderer.pending_cursor_predictions.is_empty());
+        assert!(renderer.cursor_prediction_suspended);
+    }
+
+    #[test]
+    fn scroll_without_complete_cached_viewport_falls_back() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(!renderer.predict_cursor_bytes(b"K", 1));
+        assert!(renderer.cursor_overlay.is_none());
+        assert!(renderer.pending_cursor_predictions.is_empty());
+        assert!(renderer.cursor_prediction_suspended);
     }
 
     #[test]
@@ -3778,7 +4973,7 @@ mod tests {
 
     #[test]
     fn unsupported_prefixes_wait_for_ack_and_fresh_checkpoint() {
-        for prefix in [b"3".as_slice(), b"i".as_slice()] {
+        for prefix in [b"i".as_slice()] {
             let mut renderer = ready_prediction_renderer();
             assert!(!renderer.predict_cursor_bytes(prefix, 1));
             assert!(!renderer.predict_cursor_bytes(b"l", 2));
@@ -3797,11 +4992,9 @@ mod tests {
             assert!(!renderer.cursor_prediction_suspended);
         }
         let mut renderer = ready_prediction_renderer();
-        assert!(!renderer.predict_cursor_bytes(b"3l", 1));
-        assert!(renderer.pending_cursor_predictions.is_empty());
-        assert!(renderer.cursor_overlay.is_none());
-        renderer.acknowledge_cursor_prediction(1, 5);
-        assert!(renderer.take_prediction_resync_request());
+        assert!(renderer.predict_cursor_bytes(b"3l", 1));
+        assert_eq!(renderer.cursor_overlay.unwrap().1.col, 3);
+        assert_eq!(renderer.pending_cursor_predictions.len(), 2);
     }
 
 
@@ -3971,12 +5164,26 @@ mod tests {
             cursor_col: 0,
             continuation_eligible: true,
             server_retained_history_range: (0, 12),
+            continuation_version: Some(1),
             screen_range: (12, 15),
         };
         assert!(cursor_prediction_view_eligible(
             &prediction_view(false),
             Some(&checkpoint)
         ));
+        let mut legacy = checkpoint.clone();
+        legacy.continuation_version = None;
+        assert!(!cursor_prediction_view_eligible(
+            &prediction_view(false),
+            Some(&legacy)
+        ));
+        let mut row_only = legacy.clone();
+        row_only.version = 2;
+        assert!(!cursor_prediction_view_eligible(
+            &prediction_view(false),
+            Some(&row_only)
+        ));
+
         assert!(!cursor_prediction_view_eligible(
             &prediction_view(true),
             Some(&checkpoint)
@@ -3987,6 +5194,23 @@ mod tests {
             &prediction_view(false),
             Some(&untrusted)
         ));
+    }
+
+    #[test]
+    fn row_attach_v2_without_continuation_capability_uses_safe_fallback() {
+        let mut renderer = ready_prediction_renderer();
+        renderer.set_continuation_version_supported(false);
+        renderer.vim.get_mut(&1).unwrap().continuation_version = None;
+        renderer
+            .initial_checkpoints
+            .get_mut(&1)
+            .unwrap()
+            .continuation_version = None;
+        assert!(!renderer.predict_cursor_bytes(b"2", 1));
+        assert!(renderer.cursor_overlay.is_none());
+        assert!(renderer.pending_cursor_predictions.is_empty());
+        assert!(!renderer.predict_cursor_bytes(b"l", 2));
+        assert!(renderer.cursor_overlay.is_none());
     }
 
     #[test]
@@ -4256,7 +5480,7 @@ mod tests {
         let mut renderer = ready_prediction_renderer();
         renderer.set_checkpoint_request_ids_supported(true);
         assert!(!renderer.toggle_cursor_prediction());
-        assert!(!renderer.predict_cursor_bytes(b"3", 1));
+        assert!(!renderer.predict_cursor_bytes(b"i", 1));
         renderer.acknowledge_cursor_prediction(1, 5);
         renderer.commit_cursor_revision(5, false);
         assert!(renderer.cursor_prediction_barrier_requires_checkpoint);
@@ -4634,15 +5858,21 @@ mod tests {
             .apply_frame(VIM_STATE, &serde_json::to_vec(&live_state).unwrap())
             .unwrap();
         assert_eq!(renderer.vim.get(&7).unwrap().cursor_row, 5);
+        assert_eq!(renderer.vim.get(&7).unwrap().checkpoint_version, Some(1));
         assert!(renderer.initial_checkpoint(7).is_some());
 
         let mut unsupported = payload;
-        unsupported["checkpoint_version"] = serde_json::json!(2);
+        unsupported["checkpoint_version"] = serde_json::json!(3);
         assert!(
             renderer
                 .apply_frame(INITIAL_CHECKPOINT, &serde_json::to_vec(&unsupported).unwrap())
                 .is_err()
         );
+        unsupported["checkpoint_version"] = serde_json::json!(2);
+        renderer
+            .apply_frame(INITIAL_CHECKPOINT, &serde_json::to_vec(&unsupported).unwrap())
+            .unwrap();
+        assert_eq!(renderer.initial_checkpoint(7).unwrap().version, 2);
     }
 
     #[test]
@@ -5566,18 +6796,25 @@ mod tests {
             cursor_row: 8,
             cursor_col: 4,
             selection: Some((4, 2, 8, 4)),
+            selection_anchor: Some((4, 2)),
             yank_selection: None,
             yank_mode: None,
             selection_mode: None,
             matches: Vec::new(),
             active_match: None,
             prompt: None,
+            search: String::new(),
+            search_origin: None,
+            prompt_direction: None,
+            search_direction: None,
             app_control: false,
             history_len: 12,
             scrollback: 6,
+            count: 0,
             operator_pending: None,
             operator_count_started: false,
             checkpoint_version: None,
+            continuation_version: None,
             continuation_eligible: false,
             server_retained_history_start: 0,
             server_retained_history_end: 0,
@@ -5619,18 +6856,25 @@ mod tests {
             cursor_row: 0,
             cursor_col: 0,
             selection: None,
+            selection_anchor: None,
             yank_selection: Some((4, 2, 6, 4)),
             yank_mode: Some("visual-block".into()),
             selection_mode: None,
             matches: Vec::new(),
             active_match: None,
             prompt: None,
+            search: String::new(),
+            search_origin: None,
+            prompt_direction: None,
+            search_direction: None,
             app_control: false,
             history_len: 8,
             scrollback: 4,
+            count: 0,
             operator_pending: None,
             operator_count_started: false,
             checkpoint_version: None,
+            continuation_version: None,
             continuation_eligible: false,
             server_retained_history_start: 0,
             server_retained_history_end: 0,
@@ -5756,16 +7000,23 @@ mod tests {
             selection: Some((0, 2, 0, 3)),
             yank_selection: Some((0, 3, 0, 4)),
             yank_mode: Some("visual".into()),
+            selection_anchor: Some((0, 2)),
             selection_mode: None,
             matches: vec![vec![(0, 1)], vec![(0, 0), (0, 2), (0, 4)]],
             active_match: Some(0),
             prompt: None,
+            search: String::new(),
+            search_origin: None,
+            prompt_direction: None,
+            search_direction: None,
             app_control: false,
             history_len: 0,
             scrollback: 0,
+            count: 0,
             operator_pending: None,
             operator_count_started: false,
             checkpoint_version: None,
+            continuation_version: None,
             continuation_eligible: false,
             server_retained_history_start: 0,
             server_retained_history_end: 0,

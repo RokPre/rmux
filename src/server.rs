@@ -87,7 +87,7 @@ pub(crate) enum Outgoing {
     CheckpointEnd(u64),
     CheckpointStart(Option<u64>),
     ResizeAck(u64),
-    StateEventEnd(u64),
+    StateEventEnd(u64, Option<u64>),
     Refresh,
     Close,
 }
@@ -98,7 +98,8 @@ struct Client {
     rows: u16,
     cols: u16,
     resize_step: u8,
-    initial_attach: bool,
+    initial_attach_version: Option<u16>,
+    continuation_version: Option<u16>,
     row_attach: bool,
     state_sync: bool,
     history_rows: bool,
@@ -358,17 +359,25 @@ struct VimSnapshot {
     cursor_row: usize,
     cursor_col: u16,
     selection: Option<(usize, u16, usize, u16)>,
+    selection_anchor: Option<(usize, u16)>,
     yank_selection: Option<(usize, u16, usize, u16)>,
     yank_mode: Option<String>,
     matches: Vec<Vec<(usize, u16)>>,
     active_match: Option<usize>,
     prompt: Option<String>,
+    search: String,
+    search_origin: Option<(usize, u16)>,
+    prompt_direction: Option<String>,
+    search_direction: Option<String>,
     app_control: bool,
     history_len: usize,
     scrollback: usize,
+    count: usize,
     operator_pending: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     checkpoint_version: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    continuation_version: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     continuation_eligible: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1054,7 +1063,7 @@ fn send_vim_snapshot(state: &mut SessionState, id: u64) {
         let Some(buffer) = state.buffers.get_mut(&id) else {
             return;
         };
-        let payload = vim_snapshot_payload(buffer, id, false);
+        let payload = vim_snapshot_payload(buffer, id, false, None);
         let scrollback = buffer.vim.yank_flash().map_or_else(
             || buffer.parser.screen().scrollback(),
             |flash| flash_scrollback(flash, buffer.parser.screen().scrollback_len()),
@@ -1114,6 +1123,14 @@ fn row_attach_requested(version: Option<u16>) -> bool {
     version == Some(2)
 }
 
+fn continuation_sequence_pending(
+    has_pending_sequence: bool,
+    count: Option<usize>,
+    continuation_version: Option<u16>,
+) -> bool {
+    has_pending_sequence && (continuation_version != Some(2) || count.is_none())
+}
+
 fn checkpoint_continuation_eligible(
     mode: &str,
     pending: bool,
@@ -1123,10 +1140,10 @@ fn checkpoint_continuation_eligible(
     has_search_matches: bool,
     _scrollback: usize,
 ) -> bool {
-    matches!(mode, "insert" | "normal")
+    (matches!(mode, "insert" | "normal") && !has_selection
+        || matches!(mode, "visual" | "visual-line" | "visual-block") && has_selection)
         && !pending
         && !app_control
-        && !has_selection
         && search_text.is_empty()
         && !has_search_matches
 }
@@ -1135,6 +1152,7 @@ fn vim_snapshot_payload(
     buffer: &mut Buffer,
     id: u64,
     include_checkpoint: bool,
+    continuation_version: Option<u16>,
 ) -> Option<Vec<u8>> {
     let flash = buffer.vim.yank_flash();
     let (operator_pending, operator_count_started) = buffer
@@ -1143,6 +1161,10 @@ fn vim_snapshot_payload(
         .map_or((None, false), |(prefix, count_started)| {
             (Some(prefix.to_owned()), count_started)
         });
+    let selection_anchor = buffer
+        .vim
+        .selection_anchor()
+        .map(|anchor| (anchor.row, anchor.col));
     let screen = buffer.parser.screen_mut();
     let cursor = buffer.vim.cursor(screen);
     let selection = buffer.vim.selection(screen).map(|range| {
@@ -1180,6 +1202,7 @@ fn vim_snapshot_payload(
         }
         .to_owned()
     });
+    let count = buffer.vim.continuation_count().unwrap_or(0);
     serde_json::to_vec(&VimSnapshot {
         buffer: id,
         mode: mode.to_owned(),
@@ -1187,6 +1210,7 @@ fn vim_snapshot_payload(
         cursor_row: cursor.row,
         cursor_col: cursor.col,
         selection,
+        selection_anchor,
         yank_selection,
         yank_mode,
         active_match: matches
@@ -1194,15 +1218,42 @@ fn vim_snapshot_payload(
             .position(|positions| positions.first() == Some(&(cursor.row, cursor.col))),
         matches,
         prompt: (mode == "search").then(|| buffer.vim.prompt_text().to_owned()),
-        app_control: buffer.app_control.is_enabled(),
+        search: search_text.to_owned(),
+        search_origin: buffer
+            .vim
+            .search_origin()
+            .map(|origin| (origin.row, origin.col)),
+        prompt_direction: (mode == "search").then(|| {
+            match buffer.vim.prompt_direction() {
+                crate::vim::SearchDirection::Forward => "forward",
+                crate::vim::SearchDirection::Backward => "backward",
+            }
+            .to_owned()
+        }),
+        search_direction: (!search_text.is_empty()).then(|| {
+            match buffer.vim.search_direction() {
+                crate::vim::SearchDirection::Forward => "forward",
+                crate::vim::SearchDirection::Backward => "backward",
+            }
+            .to_owned()
+        }),
         history_len,
+        count,
+        app_control: buffer.app_control.is_enabled(),
         scrollback,
         operator_pending,
         checkpoint_version: include_checkpoint.then_some(1),
+        continuation_version: include_checkpoint
+            .then_some(continuation_version)
+            .flatten(),
         continuation_eligible: include_checkpoint.then(|| {
             checkpoint_continuation_eligible(
                 mode,
-                buffer.vim.has_pending_sequence(),
+                continuation_sequence_pending(
+                    buffer.vim.has_pending_sequence(),
+                    buffer.vim.continuation_count(),
+                    continuation_version,
+                ),
                 buffer.app_control.is_enabled(),
                 selection.is_some(),
                 search_text,
@@ -1419,7 +1470,7 @@ fn broadcast(state: &mut SessionState, message: Outgoing) {
                 | Outgoing::CheckpointStart(_)
                 | Outgoing::CheckpointEnd(_)
                 | Outgoing::ResizeAck(_)
-                | Outgoing::StateEventEnd(_)
+                | Outgoing::StateEventEnd(_, _)
                 | Outgoing::BufferSnapshot(_)
                 | Outgoing::BufferOutput(_)
                 | Outgoing::RowCheckpoint(_)
@@ -1444,33 +1495,59 @@ fn broadcast(state: &mut SessionState, message: Outgoing) {
 
 
 fn finish_state_event(state: &mut SessionState) {
+    finish_state_event_from(state, None);
+}
+
+fn finish_state_event_from(
+    state: &mut SessionState,
+    origin: Option<(u64, u64)>,
+) -> bool {
     if !state.state_event_pending {
-        return;
+        return false;
     }
     state.state_revision = state.state_revision.checked_add(1).expect("state revision exhausted");
     state.state_event_pending = false;
     let revision = state.state_revision;
-    for client in state.clients.values() {
+    for (&id, client) in &state.clients {
         if !client.state_sync {
             continue;
         }
-        if let Err(TrySendError::Full(_)) =
-            client.sender.try_send(Outgoing::StateEventEnd(revision))
+        if origin.is_some_and(|(origin_id, _)| origin_id == id) {
+            continue;
+        }
+        if let Err(TrySendError::Full(_)) = client
+            .sender
+            .try_send(Outgoing::StateEventEnd(revision, None))
         {
             client.snapshot_only.store(true, Ordering::Release);
             client.refresh_pending.store(true, Ordering::Release);
             let _ = client.sender.try_send(Outgoing::Refresh);
         }
     }
+    true
 }
-fn acknowledge_input(state: &mut SessionState, id: u64, input_seq: u64) {
-    finish_state_event(state);
+
+fn acknowledge_input(
+    state: &mut SessionState,
+    id: u64,
+    input_seq: u64,
+    input_created_event: bool,
+) {
+    if let Some(client) = state.clients.get_mut(&id) {
+        client.last_input_seq = Some(client.last_input_seq.unwrap_or(0).max(input_seq));
+    } else {
+        return;
+    }
+    let attributed_event = input_created_event
+        && finish_state_event_from(state, Some((id, input_seq)));
+    if !attributed_event {
+        finish_state_event(state);
+    }
     let revision = state.state_revision;
     let Some(client) = state.clients.get_mut(&id) else {
         return;
     };
-    client.last_input_seq = Some(client.last_input_seq.unwrap_or(0).max(input_seq));
-    if client.state_sync {
+    if client.state_sync && !attributed_event {
         match client.sender.try_send(Outgoing::Revision(revision)) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
@@ -1482,26 +1559,28 @@ fn acknowledge_input(state: &mut SessionState, id: u64, input_seq: u64) {
             Err(TrySendError::Disconnected(_)) => return,
         }
     }
-    match client
-        .sender
-        .try_send(Outgoing::InputAck(input_seq, revision, client.state_sync))
-    {
-        Ok(()) if client.state_sync => {
-            if let Err(TrySendError::Full(_)) =
-                client.sender.try_send(Outgoing::StateEventEnd(revision))
-            {
-                client.snapshot_only.store(true, Ordering::Release);
-                client.refresh_pending.store(true, Ordering::Release);
-                let _ = client.sender.try_send(Outgoing::Refresh);
-            }
-        }
-        Ok(()) => {}
-        Err(TrySendError::Full(_)) => {
+    if let Err(error) = client.sender.try_send(Outgoing::InputAck(
+        input_seq,
+        revision,
+        client.state_sync,
+    )) {
+        if matches!(error, TrySendError::Full(_)) {
             client.snapshot_only.store(true, Ordering::Release);
             client.refresh_pending.store(true, Ordering::Release);
             let _ = client.sender.try_send(Outgoing::Refresh);
         }
-        Err(TrySendError::Disconnected(_)) => {}
+        return;
+    }
+    if client.state_sync {
+        let sequence = (client.state_revision_version >= 4).then_some(input_seq);
+        if let Err(TrySendError::Full(_)) = client
+            .sender
+            .try_send(Outgoing::StateEventEnd(revision, sequence))
+        {
+            client.snapshot_only.store(true, Ordering::Release);
+            client.refresh_pending.store(true, Ordering::Release);
+            let _ = client.sender.try_send(Outgoing::Refresh);
+        }
     }
 }
 
@@ -1575,9 +1654,10 @@ fn attach_client(
     let output_stream = stream.try_clone()?;
     let mut response = identity_response(&session.name);
     response.initial_attach_version = request.initial_attach_version.filter(|version| matches!(version, 1 | 2));
+    response.continuation_version = request.continuation_version.filter(|version| *version == 2);
     response.state_revision_version = request
         .state_revision_version
-        .filter(|version| matches!(version, 2 | 3));
+        .filter(|version| matches!(version, 2 | 3 | 4));
     response.resize_ack_version = request.resize_ack_version.filter(|version| *version == 1);
     response.history_rows_version = negotiated_history_rows_version(request.history_rows_version);
     write_response(&stream, &response)?;
@@ -1592,12 +1672,13 @@ fn attach_client(
                 rows,
                 cols,
                 resize_step: request.resize_step.clamp(1, 50),
-                initial_attach: initial_attach_requested(request.initial_attach_version),
+                initial_attach_version: request.initial_attach_version.filter(|version| matches!(version, 1 | 2)),
+                continuation_version: request.continuation_version.filter(|version| *version == 2),
                 row_attach: row_attach_requested(request.initial_attach_version),
                 history_rows: negotiated_history_rows_version(request.history_rows_version).is_some(),
                 state_revision_version: request.state_revision_version.unwrap_or(0),
                 pending_checkpoint_id: None,
-                state_sync: matches!(request.state_revision_version, Some(2 | 3)),
+                state_sync: matches!(request.state_revision_version, Some(2 | 3 | 4)),
                 resize_ack: request.resize_ack_version == Some(1),
                 vim_baselines: HashSet::new(),
                 snapshot_only: Arc::clone(&snapshot_only),
@@ -1644,6 +1725,7 @@ fn attach_client(
         match kind {
             INPUT | VIM_KEY => {
                 let mut state = wait_for_pending_input(&session, id, lock_state(&session));
+                finish_state_event(&mut state);
                 let mut released_pending_input = false;
                 if let Some(active) = active_buffer(&state) {
                     let mut forwarded = Vec::new();
@@ -1700,13 +1782,16 @@ fn attach_client(
                 if released_pending_input {
                     session.pending_input_changed.notify_all();
                 }
-                finish_state_event(&mut state);
                 if let Some(input_seq) = input_seq {
-                    acknowledge_input(&mut state, id, input_seq);
+                    let input_created_event = state.state_event_pending;
+                    acknowledge_input(&mut state, id, input_seq, input_created_event);
+                } else {
+                    finish_state_event(&mut state);
                 }
             }
             VIM_FLUSH if payload.is_empty() => {
                 let mut state = wait_for_pending_input(&session, id, lock_state(&session));
+                finish_state_event(&mut state);
                 let mut released_pending_input = false;
                 if let Some(active) = active_buffer(&state) {
                     flush_vim_pending(&mut state, active, id);
@@ -1717,9 +1802,11 @@ fn attach_client(
                 if released_pending_input {
                     session.pending_input_changed.notify_all();
                 }
-                finish_state_event(&mut state);
                 if let Some(input_seq) = input_seq {
-                    acknowledge_input(&mut state, id, input_seq);
+                    let input_created_event = state.state_event_pending;
+                    acknowledge_input(&mut state, id, input_seq, input_created_event);
+                } else {
+                    finish_state_event(&mut state);
                 }
             }
             STATE_RESYNC if payload.is_empty() || payload.len() == 8 => {
@@ -2057,7 +2144,7 @@ fn send_layout_to_client(state: &mut SessionState, id: u64) {
             let revision = state.state_revision;
             let _ = client.sender.try_send(Outgoing::Revision(revision));
             let _ = client.sender.try_send(Outgoing::Layout(snapshot));
-            let _ = client.sender.try_send(Outgoing::StateEventEnd(revision));
+            let _ = client.sender.try_send(Outgoing::StateEventEnd(revision, None));
         } else {
             let _ = client.sender.try_send(Outgoing::Layout(snapshot));
         }
@@ -2558,9 +2645,10 @@ fn send_initial_checkpoints(state: &mut SessionState, client_id: u64) {
     let Some(client) = state.clients.get(&client_id) else {
         return;
     };
-    let initial_attach = client.initial_attach;
+    let initial_attach_version = client.initial_attach_version;
+    let continuation_version = client.continuation_version;
     let state_sync = client.state_sync;
-    if initial_attach {
+    if initial_attach_version.is_some() {
         let payloads: Vec<_> = state
             .layout
             .visible_buffer_ids()
@@ -2569,7 +2657,9 @@ fn send_initial_checkpoints(state: &mut SessionState, client_id: u64) {
                 state
                     .buffers
                     .get_mut(&id)
-                    .and_then(|buffer| vim_snapshot_payload(buffer, id, true))
+                    .and_then(|buffer| {
+                        vim_snapshot_payload(buffer, id, true, continuation_version)
+                    })
             })
             .collect();
         let revision = state.state_revision;
@@ -2859,8 +2949,15 @@ fn write_message(stream: &mut UnixStream, message: Outgoing) -> io::Result<()> {
             write_frame(stream, STATE_CHECKPOINT_END, &revision.to_be_bytes())
         }
         Outgoing::ResizeAck(sequence) => write_frame(stream, RESIZE_ACK, &sequence.to_be_bytes()),
-        Outgoing::StateEventEnd(revision) => {
-            write_frame(stream, STATE_EVENT_END, &revision.to_be_bytes())
+        Outgoing::StateEventEnd(revision, sequence) => {
+            if let Some(sequence) = sequence {
+                let mut payload = [0; 16];
+                payload[..8].copy_from_slice(&revision.to_be_bytes());
+                payload[8..].copy_from_slice(&sequence.to_be_bytes());
+                write_frame(stream, STATE_EVENT_END, &payload)
+            } else {
+                write_frame(stream, STATE_EVENT_END, &revision.to_be_bytes())
+            }
         }
         Outgoing::Refresh => Ok(()),
         Outgoing::Close => write_frame(stream, CLOSE, &[]),
@@ -3039,7 +3136,7 @@ fn recovery_snapshot(state: &mut SessionState, client_id: u64) -> Vec<Outgoing> 
         let vim_payload = state
             .buffers
             .get_mut(&buffer_id)
-            .and_then(|buffer| vim_snapshot_payload(buffer, buffer_id, false));
+            .and_then(|buffer| vim_snapshot_payload(buffer, buffer_id, false, None));
         if let Some(payload) = vim_payload {
             messages.push(Outgoing::VimState(payload));
             if let Some(client) = state.clients.get_mut(&client_id) {
@@ -3051,15 +3148,17 @@ fn recovery_snapshot(state: &mut SessionState, client_id: u64) -> Vec<Outgoing> 
                 messages.extend(chunks.into_iter().map(Outgoing::HistorySnapshot));
             }
         }
-        if state
+        let checkpoint_capabilities = state
             .clients
             .get(&client_id)
-            .is_some_and(|client| client.initial_attach)
-        {
+            .and_then(|client| client.initial_attach_version.map(|_| client.continuation_version));
+        if let Some(continuation_version) = checkpoint_capabilities {
             if let Some(checkpoint) = state
                 .buffers
                 .get_mut(&buffer_id)
-                .and_then(|buffer| vim_snapshot_payload(buffer, buffer_id, true))
+                .and_then(|buffer| {
+                    vim_snapshot_payload(buffer, buffer_id, true, continuation_version)
+                })
             {
                 messages.push(Outgoing::InitialCheckpoint(checkpoint));
             }
@@ -3067,7 +3166,7 @@ fn recovery_snapshot(state: &mut SessionState, client_id: u64) -> Vec<Outgoing> 
     }
     for buffer_id in hidden_buffer_ids(state.buffers.keys().copied(), &seen) {
         if let Some(buffer) = state.buffers.get_mut(&buffer_id) {
-            if let Some(payload) = vim_snapshot_payload(buffer, buffer_id, false) {
+            if let Some(payload) = vim_snapshot_payload(buffer, buffer_id, false, None) {
                 messages.push(Outgoing::VimState(payload));
                 if let Some(client) = state.clients.get_mut(&client_id) {
                     client.vim_baselines.insert(buffer_id);
@@ -3245,6 +3344,7 @@ fn identity_response(name: &str) -> Response {
         state_revision_version: Some(2),
         resize_ack_version: Some(1),
         history_rows_version: None,
+        continuation_version: None,
     }
 }
 
@@ -3262,6 +3362,7 @@ fn error_response(error: &str) -> Response {
         state_revision_version: None,
         resize_ack_version: None,
         history_rows_version: None,
+        continuation_version: None,
     }
 }
 
@@ -4095,7 +4196,8 @@ mod history_tests {
             rows: 24,
             cols: 80,
             resize_step: 5,
-            initial_attach: false,
+            initial_attach_version: None,
+            continuation_version: None,
             row_attach: false,
             history_rows: false,
             state_sync,
@@ -4140,18 +4242,71 @@ mod history_tests {
         ));
     }
     #[test]
-    fn row_frames_are_sent_only_to_negotiated_clients() {
-        let (legacy_stream, _legacy_peer) = UnixStream::pair().unwrap();
-        let (row_stream, _row_peer) = UnixStream::pair().unwrap();
-        let (legacy_sender, legacy_receiver) = mpsc::sync_channel(4);
-        let (row_sender, row_receiver) = mpsc::sync_channel(4);
-        let make_client = |sender, stream, row_attach, history_rows| Client {
+    fn confirmed_yank_is_delivered_once_only_to_initiating_client() {
+        let (stream_one, _peer_one) = UnixStream::pair().unwrap();
+        let (stream_two, _peer_two) = UnixStream::pair().unwrap();
+        let (sender_one, receiver_one) = mpsc::sync_channel(4);
+        let (sender_two, receiver_two) = mpsc::sync_channel(4);
+        let make_client = |sender, stream| Client {
             sender,
             stream,
             rows: 24,
             cols: 80,
             resize_step: 5,
-            initial_attach: row_attach,
+            initial_attach_version: Some(2),
+            continuation_version: Some(2),
+            row_attach: true,
+            history_rows: true,
+            state_sync: true,
+            state_revision_version: 4,
+            pending_checkpoint_id: None,
+            resize_ack: true,
+            vim_baselines: HashSet::new(),
+            snapshot_only: Arc::new(AtomicBool::new(false)),
+            refresh_pending: Arc::new(AtomicBool::new(false)),
+            last_input_seq: None,
+            resize_sequence: 0,
+            pending_yanks: Vec::new(),
+        };
+        let mut state = SessionState {
+            clients: HashMap::from([
+                (1, make_client(sender_one, stream_one)),
+                (2, make_client(sender_two, stream_two)),
+            ]),
+            buffers: HashMap::new(),
+            buffer_names: HashMap::new(),
+            order: Vec::new(),
+            layout: WindowLayout::new(1),
+            history_offsets: HashMap::new(),
+            next_buffer: 3,
+            layout_command_owner: None,
+            state_revision: 0,
+            state_event_pending: false,
+        };
+
+        enqueue_yank(&mut state, 1, b"confirmed".to_vec());
+
+        assert!(matches!(
+            receiver_one.try_recv(),
+            Ok(Outgoing::Yank(bytes)) if bytes == b"confirmed"
+        ));
+        assert!(receiver_one.try_recv().is_err());
+        assert!(receiver_two.try_recv().is_err());
+    }
+    #[test]
+    fn row_frames_are_sent_only_to_negotiated_clients() {
+        let (legacy_stream, _legacy_peer) = UnixStream::pair().unwrap();
+        let (row_stream, _row_peer) = UnixStream::pair().unwrap();
+        let (legacy_sender, legacy_receiver) = mpsc::sync_channel(4);
+        let (row_sender, row_receiver) = mpsc::sync_channel(4);
+        let make_client = |sender, stream, row_attach: bool, history_rows| Client {
+            sender,
+            stream,
+            rows: 24,
+            cols: 80,
+            resize_step: 5,
+            initial_attach_version: row_attach.then_some(2),
+            continuation_version: None,
             row_attach,
             history_rows,
             state_sync: false,
@@ -4218,7 +4373,8 @@ mod history_tests {
                 rows: 24,
                 cols: 80,
                 resize_step: 5,
-                initial_attach: false,
+                initial_attach_version: None,
+                continuation_version: None,
                 row_attach: false,
                 history_rows: false,
                 state_sync: true,
@@ -4250,7 +4406,7 @@ mod history_tests {
         broadcast(&mut state, Outgoing::Layout(Vec::new()));
         broadcast(&mut state, Outgoing::BufferSnapshot(b"resize".to_vec()));
         finish_state_event(&mut state);
-        acknowledge_input(&mut state, client_id, 12);
+        acknowledge_input(&mut state, client_id, 12, false);
 
         assert!(matches!(receiver.try_recv(), Ok(Outgoing::Revision(1))));
         assert!(matches!(receiver.try_recv(), Ok(Outgoing::BufferOutput(_))));
@@ -4258,13 +4414,13 @@ mod history_tests {
         assert!(matches!(receiver.try_recv(), Ok(Outgoing::Layout(_))));
         assert!(matches!(receiver.try_recv(), Ok(Outgoing::Revision(1))));
         assert!(matches!(receiver.try_recv(), Ok(Outgoing::BufferSnapshot(_))));
-        assert!(matches!(receiver.try_recv(), Ok(Outgoing::StateEventEnd(1))));
+        assert!(matches!(receiver.try_recv(), Ok(Outgoing::StateEventEnd(1, None))));
         assert!(matches!(receiver.try_recv(), Ok(Outgoing::Revision(1))));
         assert!(matches!(
             receiver.try_recv(),
             Ok(Outgoing::InputAck(12, 1, true))
         ));
-        assert!(matches!(receiver.try_recv(), Ok(Outgoing::StateEventEnd(1))));
+        assert!(matches!(receiver.try_recv(), Ok(Outgoing::StateEventEnd(1, None))));
         broadcast(&mut state, Outgoing::Layout(b"next transaction".to_vec()));
         finish_state_event(&mut state);
         assert!(matches!(receiver.try_recv(), Ok(Outgoing::Revision(2))));
@@ -4272,10 +4428,71 @@ mod history_tests {
             receiver.try_recv(),
             Ok(Outgoing::Layout(bytes)) if bytes.as_slice() == b"next transaction"
         ));
-        assert!(matches!(receiver.try_recv(), Ok(Outgoing::StateEventEnd(2))));
+        assert!(matches!(receiver.try_recv(), Ok(Outgoing::StateEventEnd(2, None))));
     }
 
 
+    #[test]
+    fn input_attribution_fence_follows_ack_and_uses_version_four() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let id = 9;
+        let clients = HashMap::from([(
+            id,
+            Client {
+                sender,
+                stream,
+                rows: 24,
+                cols: 80,
+                resize_step: 5,
+                initial_attach_version: None,
+                continuation_version: None,
+                row_attach: false,
+                history_rows: false,
+                state_sync: true,
+                state_revision_version: 4,
+                pending_checkpoint_id: None,
+                resize_ack: false,
+                vim_baselines: HashSet::new(),
+                snapshot_only: Arc::new(AtomicBool::new(false)),
+                refresh_pending: Arc::new(AtomicBool::new(false)),
+                last_input_seq: None,
+                resize_sequence: 0,
+                pending_yanks: Vec::new(),
+            },
+        )]);
+        let mut state = SessionState {
+            clients,
+            buffers: HashMap::new(),
+            buffer_names: HashMap::new(),
+            order: Vec::new(),
+            layout: WindowLayout::new(1),
+            history_offsets: HashMap::new(),
+            next_buffer: 2,
+            layout_command_owner: None,
+            state_revision: 0,
+            state_event_pending: true,
+        };
+        acknowledge_input(&mut state, id, 1, true);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Outgoing::InputAck(1, 1, true))
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Outgoing::StateEventEnd(1, Some(1)))
+        ));
+        acknowledge_input(&mut state, id, 2, false);
+        assert!(matches!(receiver.try_recv(), Ok(Outgoing::Revision(1))));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Outgoing::InputAck(2, 1, true))
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Outgoing::StateEventEnd(1, Some(2)))
+        ));
+    }
     #[test]
     fn recovery_checkpoint_fences_the_latest_ack_revision() {
         let (stream, _peer) = UnixStream::pair().unwrap();
@@ -4289,7 +4506,8 @@ mod history_tests {
                 rows: 24,
                 cols: 80,
                 resize_step: 5,
-                initial_attach: false,
+                initial_attach_version: None,
+                continuation_version: None,
                 row_attach: false,
                 history_rows: false,
                 state_sync: true,
@@ -4336,15 +4554,19 @@ mod history_tests {
     fn revision_capability_is_opt_in_and_versioned() {
         let legacy: Request = serde_json::from_str(r#"{"op":"attach","name":"s"}"#).unwrap();
         assert_eq!(legacy.state_revision_version, None);
-        let offered: Request =
-            serde_json::from_str(r#"{"op":"attach","state_revision_version":2}"#).unwrap();
-        assert_eq!(offered.state_revision_version, Some(2));
+        let offered: Request = serde_json::from_str(
+            r#"{"op":"attach","state_revision_version":4}"#,
+        )
+        .unwrap();
+        assert_eq!(offered.state_revision_version, Some(4));
         let mut response = identity_response("s");
         response.state_revision_version = offered
             .state_revision_version
-            .filter(|version| *version == 2);
-        assert_eq!(response.state_revision_version, Some(2));
-        response.state_revision_version = Some(1).filter(|version| *version == 2);
+            .filter(|version| matches!(version, 2 | 3 | 4));
+        assert_eq!(response.state_revision_version, Some(4));
+        response.state_revision_version = Some(3).filter(|version| matches!(version, 2 | 3 | 4));
+        assert_eq!(response.state_revision_version, Some(3));
+        response.state_revision_version = Some(1).filter(|version| matches!(version, 2 | 3 | 4));
         assert_eq!(response.state_revision_version, None);
     }
     #[test]
@@ -4362,10 +4584,19 @@ mod history_tests {
     fn initial_attach_negotiation_is_optional_and_versioned() {
         let legacy: Request = serde_json::from_str(r#"{"op":"attach","name":"s"}"#).unwrap();
         assert_eq!(legacy.initial_attach_version, None);
+        assert_eq!(legacy.continuation_version, None);
 
-        let offered: Request =
+        let row_client: Request =
             serde_json::from_str(r#"{"op":"attach","initial_attach_version":2}"#).unwrap();
-        assert_eq!(offered.initial_attach_version, Some(2));
+        assert_eq!(row_client.initial_attach_version, Some(2));
+        assert_eq!(row_client.continuation_version, None);
+        assert!(row_attach_requested(row_client.initial_attach_version));
+
+        let offered: Request = serde_json::from_str(
+            r#"{"op":"attach","initial_attach_version":2,"continuation_version":2}"#,
+        )
+        .unwrap();
+        assert_eq!(offered.continuation_version, Some(2));
         assert!(initial_attach_requested(Some(1)));
         assert!(initial_attach_requested(Some(2)));
         assert!(!initial_attach_requested(None));
@@ -4374,7 +4605,29 @@ mod history_tests {
 
         let legacy_response: Response = serde_json::from_str(r#"{"ok":true}"#).unwrap();
         assert_eq!(legacy_response.initial_attach_version, None);
+        assert_eq!(legacy_response.continuation_version, None);
+        let mut row_response = identity_response("s");
+        row_response.initial_attach_version = row_client
+            .initial_attach_version
+            .filter(|version| matches!(version, 1 | 2));
+        row_response.continuation_version = row_client.continuation_version.filter(|v| *v == 2);
+        assert_eq!(row_response.initial_attach_version, Some(2));
+        assert_eq!(row_response.continuation_version, None);
+        let mut response = row_response;
+        response.continuation_version = offered.continuation_version.filter(|v| *v == 2);
+        assert_eq!(response.initial_attach_version, Some(2));
+        assert_eq!(response.continuation_version, Some(2));
+        response.continuation_version = Some(1).filter(|v| *v == 2);
+        assert_eq!(response.continuation_version, None);
         assert_eq!(identity_response("s").initial_attach_version, Some(1));
+    }
+
+    #[test]
+    fn pending_count_is_checkpoint_safe_only_for_negotiated_clients() {
+        assert!(!continuation_sequence_pending(true, Some(2), Some(2)));
+        assert!(continuation_sequence_pending(true, Some(2), Some(1)));
+        assert!(continuation_sequence_pending(true, None, Some(2)));
+        assert!(!continuation_sequence_pending(false, Some(2), None));
     }
 
     #[test]
@@ -4384,6 +4637,9 @@ mod history_tests {
         ));
         assert!(checkpoint_continuation_eligible(
             "normal", false, false, false, "", false, 0
+        ));
+        assert!(checkpoint_continuation_eligible(
+            "visual", false, false, true, "", false, 0
         ));
         for (mode, pending, app_control, selection, search, matches) in [
             ("normal", true, false, false, "", false),
@@ -4808,7 +5064,8 @@ mod history_tests {
                 rows: 24,
                 cols: 80,
                 resize_step: 5,
-                initial_attach: false,
+                initial_attach_version: None,
+                continuation_version: None,
                 row_attach: false,
                 history_rows: false,
                 state_sync: false,
@@ -4873,7 +5130,8 @@ mod history_tests {
                 rows: 24,
                 cols: 80,
                 resize_step: 5,
-                initial_attach: false,
+                initial_attach_version: None,
+                continuation_version: None,
                 row_attach: false,
                 history_rows: false,
                 state_sync: false,
@@ -4962,7 +5220,8 @@ mod history_tests {
                 rows: 24,
                 cols: 80,
                 resize_step: 5,
-                initial_attach: false,
+                initial_attach_version: None,
+                continuation_version: None,
                 row_attach: false,
                 history_rows: false,
                 state_sync: false,
@@ -5014,7 +5273,8 @@ mod history_tests {
                 rows: 24,
                 cols: 80,
                 resize_step: 5,
-                initial_attach: false,
+                initial_attach_version: None,
+                continuation_version: None,
                 row_attach: false,
                 history_rows: false,
                 state_sync: false,
