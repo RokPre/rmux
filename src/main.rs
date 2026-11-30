@@ -71,6 +71,8 @@ pub(crate) struct Request {
     pub state_revision_version: Option<u16>,
     #[serde(default)]
     pub resize_ack_version: Option<u16>,
+    #[serde(default)]
+    pub history_rows_version: Option<u16>,
 }
 
 fn default_resize_step() -> u8 {
@@ -100,6 +102,8 @@ pub(crate) struct Response {
     pub state_revision_version: Option<u16>,
     #[serde(default)]
     pub resize_ack_version: Option<u16>,
+    #[serde(default)]
+    pub history_rows_version: Option<u16>,
 }
 
 fn main() -> ExitCode {

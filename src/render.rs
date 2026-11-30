@@ -10,6 +10,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use vt100::{Cell, Color as VtColor, Parser, Screen};
 
 use crate::input::InputContext;
+use crate::vim::CursorScreen;
 use crate::layout::{Divider, LayoutGeometry, LayoutSnapshot, PaneRect};
 
 pub(crate) const BUFFER_SNAPSHOT: u8 = 4;
@@ -19,12 +20,14 @@ pub(crate) const VIM_CURSOR_STATE: u8 = crate::server::VIM_CURSOR;
 
 struct RowFrameCursorScreen<'a> {
     frame: &'a crate::row_state::RowFrame,
+    history: Option<&'a HashMap<u64, crate::row_state::RowRecord>>,
+    screen_start: usize,
     first_row: usize,
     last_row: usize,
 }
 
 impl<'a> RowFrameCursorScreen<'a> {
-    fn new(frame: &'a crate::row_state::RowFrame, first_row: usize) -> Option<Self> {
+    fn new(frame: &'a crate::row_state::RowFrame, screen_start: usize) -> Option<Self> {
         if frame.rows == 0 || frame.cols == 0 {
             return None;
         }
@@ -37,12 +40,47 @@ impl<'a> RowFrameCursorScreen<'a> {
         if !complete {
             return None;
         }
-        let last_row = first_row.checked_add(usize::from(frame.rows) - 1)?;
+        let last_row = screen_start.checked_add(usize::from(frame.rows) - 1)?;
         Some(Self {
             frame,
-            first_row,
+            history: None,
+            screen_start,
+            first_row: screen_start,
             last_row,
         })
+    }
+
+    fn with_history(
+        frame: &'a crate::row_state::RowFrame,
+        screen_start: usize,
+        history: Option<&'a HashMap<u64, crate::row_state::RowRecord>>,
+    ) -> Option<Self> {
+        let mut screen = Self::new(frame, screen_start)?;
+        screen.history = history;
+        while screen.first_row > 0 {
+            let distance = screen_start - screen.first_row + 1;
+            let Ok(distance) = u64::try_from(distance) else {
+                break;
+            };
+            if frame.origin.checked_sub(distance).is_none() {
+                break;
+            }
+            if screen.historical_row(screen.first_row - 1).is_none() {
+                break;
+            }
+            screen.first_row -= 1;
+        }
+        Some(screen)
+    }
+
+    fn historical_row(&self, row: usize) -> Option<&crate::row_state::RowRecord> {
+        let distance = u64::try_from(self.screen_start.checked_sub(row)?).ok()?;
+        let id = self.frame.origin.checked_sub(distance)?;
+        let record = self.history?.get(&id)?;
+        (record.id == id
+            && record.start_col == 0
+            && record.cells.len() == usize::from(self.frame.cols))
+        .then_some(record)
     }
 }
 
@@ -55,17 +93,47 @@ impl crate::vim::CursorScreen for RowFrameCursorScreen<'_> {
         (self.first_row, self.last_row)
     }
     fn missing_rows_above(&self) -> bool {
-        true
+        self.first_row > 0
     }
 
     fn wide_continuation(&mut self, row: usize, col: u16) -> Option<bool> {
-        let index = row.checked_sub(self.first_row)?;
-        self.frame
-            .cells
-            .get(index)?
-            .cells
-            .get(usize::from(col))
-            .map(|cell| cell.continuation)
+        let continuation = if row < self.screen_start {
+            self.historical_row(row)?
+                .cells
+                .get(usize::from(col))?
+                .continuation
+        } else {
+            let index = row.checked_sub(self.screen_start)?;
+            self.frame
+                .cells
+                .get(index)?
+                .cells
+                .get(usize::from(col))?
+                .continuation
+        };
+        Some(continuation)
+    }
+}
+fn advance_cursor_viewport(
+    top: usize,
+    position: crate::vim::Position,
+    screen_start: usize,
+    rows: u16,
+) -> usize {
+    let rows = usize::from(rows);
+    if rows == 0 {
+        return top;
+    }
+    if position.row < top {
+        position.row
+    } else if position.row.saturating_sub(top) >= rows {
+        position
+            .row
+            .saturating_add(1)
+            .saturating_sub(rows)
+            .min(screen_start)
+    } else {
+        top
     }
 }
 
@@ -121,7 +189,6 @@ fn cursor_prediction_view_eligible(
 ) -> bool {
     !view.app_control
         && view.mode == "normal"
-        && view.scrollback == 0
         && view.selection.is_none()
         && view.operator_pending.is_none()
         && view.yank_selection.is_none()
@@ -129,7 +196,6 @@ fn cursor_prediction_view_eligible(
         && view.prompt.is_none()
         && !view.operator_count_started
         && view.continuation_eligible
-        && view.screen_start == view.history_len
         && view.screen_end > view.screen_start
         && checkpoint.is_some_and(|checkpoint| {
             checkpoint.continuation_eligible
@@ -165,8 +231,19 @@ struct PendingCursorPrediction {
 
 pub(crate) const MAX_PENDING_CURSOR_PREDICTIONS: usize = 64;
 
+pub(crate) const MAX_CACHED_HISTORY_ROWS: usize = 4096;
+pub(crate) const MAX_CACHED_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+const HISTORY_FETCH_ROWS: usize = 64;
+
 pub(crate) struct Renderer {
+
     snapshot: Option<LayoutSnapshot>,
+    history_cache: HashMap<u64, HashMap<u64, crate::row_state::RowRecord>>,
+    history_cache_epochs: HashMap<u64, (u64, u16, u16, bool)>,
+    history_fetch_pending: Option<(u64, u64, u64, usize, u64)>,
+    next_history_request_id: u64,
+    history_fetch_sent: bool,
+    history_rows_supported: bool,
     parsers: HashMap<u64, Parser>,
     row_screens: HashMap<u64, crate::row_state::RowFrame>,
     pending_row_frames: HashMap<(u8, u64, u64), PendingRowFrame>,
@@ -190,6 +267,7 @@ pub(crate) struct Renderer {
     cursor_prediction_barrier_requires_checkpoint: bool,
     installed_revision: u64,
     cursor_overlay: Option<(u64, crate::vim::Position)>,
+    cursor_viewport_top: Option<(u64, u64, usize)>,
     prediction_resync_requested: bool,
     checkpoint_request_ids_supported: bool,
     next_checkpoint_request_id: u64,
@@ -222,6 +300,12 @@ impl Renderer {
             snapshot: None,
             parsers: HashMap::new(),
             row_screens: HashMap::new(),
+            history_cache: HashMap::new(),
+            history_cache_epochs: HashMap::new(),
+            history_fetch_pending: None,
+            next_history_request_id: 0,
+            history_fetch_sent: false,
+            history_rows_supported: false,
             pending_row_frames: HashMap::new(),
             pending_row_bytes: 0,
             history_parsers: HashMap::new(),
@@ -245,6 +329,7 @@ impl Renderer {
             cursor_prediction_resize_waiting: false,
             installed_revision: 0,
             cursor_overlay: None,
+            cursor_viewport_top: None,
             cursor_prediction_barrier: 0,
             cursor_prediction_barrier_requires_checkpoint: false,
             prompt: None,
@@ -336,6 +421,7 @@ impl Renderer {
         }
         self.pending_cursor_predictions.clear();
         self.cursor_overlay = None;
+        self.cursor_viewport_top = None;
         self.cursor_prediction_suspended = true;
         self.resume_prediction_on_revision = false;
         self.update_prediction_resync_request();
@@ -404,6 +490,7 @@ impl Renderer {
         }
         self.pending_cursor_predictions.clear();
         self.cursor_overlay = None;
+        self.cursor_viewport_top = None;
         self.cursor_prediction_suspended = true;
         self.update_prediction_resync_request();
     }
@@ -415,6 +502,7 @@ impl Renderer {
         self.cursor_prediction_checkpoint_armed = false;
         self.pending_cursor_predictions.clear();
         self.cursor_overlay = None;
+        self.cursor_viewport_top = None;
         self.cursor_prediction_suspended = true;
         self.update_prediction_resync_request();
     }
@@ -501,6 +589,7 @@ impl Renderer {
         }
         if self.pending_cursor_predictions.is_empty() {
             self.cursor_overlay = None;
+            self.cursor_viewport_top = None;
         } else if fence_advanced {
             self.rebuild_cursor_overlay();
         } else if !self.cursor_prediction_context_matches() {
@@ -542,7 +631,8 @@ impl Renderer {
             return previous_overlay != self.cursor_overlay;
         }
         let current_overlay = self.cursor_overlay;
-        let Some((buffer, focus, epoch, position)) = (|| {
+        let mut missing_history_target = None;
+        let Some((buffer, focus, epoch, position, viewport_top)) = (|| {
             let snapshot = self.snapshot.as_ref()?;
             let buffer = snapshot.active_buffer?;
             let focus = snapshot.focused_window;
@@ -556,14 +646,45 @@ impl Renderer {
             } else {
                 current_overlay.filter(|(overlay_buffer, _)| *overlay_buffer == buffer)?.1
             };
-            let mut screen = RowFrameCursorScreen::new(frame, view.history_len)?;
+            let scrollback = self
+                .history_offsets
+                .get(&buffer)
+                .copied()
+                .unwrap_or(view.scrollback);
+            let mut viewport_top = if self.pending_cursor_predictions.is_empty() {
+                view.history_len.saturating_sub(scrollback)
+            } else {
+                self.cursor_viewport_top
+                    .filter(|(viewport_buffer, viewport_epoch, _)| {
+                        *viewport_buffer == buffer && *viewport_epoch == frame.epoch
+                    })
+                    .map(|(_, _, top)| top)
+                    .unwrap_or_else(|| view.history_len.saturating_sub(scrollback))
+            };
+            let mut screen = RowFrameCursorScreen::with_history(
+                frame,
+                view.history_len,
+                self.history_cache.get(&buffer),
+            )?;
             for &byte in bytes {
                 let key = char::from(byte);
                 let vim = crate::vim::Vim::from_cursor_checkpoint(crate::vim::Mode::Normal, position);
-                position = vim.predicted_cursor_motion(&mut screen, key)?;
+                let Some(next_position) = vim.predicted_cursor_motion(&mut screen, key) else {
+                    if key == 'k'
+                        && screen.missing_rows_above()
+                        && position.row <= screen.cursor_range().0
+                    {
+                        missing_history_target = position.row.checked_sub(1);
+                    }
+                    return None;
+                };
+                position = next_position;
+                viewport_top =
+                    advance_cursor_viewport(viewport_top, position, view.history_len, frame.rows);
             }
-            Some((buffer, focus, frame.epoch, position))
+            Some((buffer, focus, frame.epoch, position, viewport_top))
         })() else {
+            self.request_history_for_active(missing_history_target);
             self.record_cursor_prediction_barrier(sequence);
             return previous_overlay != self.cursor_overlay;
         };
@@ -577,6 +698,7 @@ impl Renderer {
             });
         }
         self.cursor_overlay = Some((buffer, position));
+        self.cursor_viewport_top = Some((buffer, epoch, viewport_top));
         previous_overlay != self.cursor_overlay
     }
 
@@ -605,7 +727,12 @@ impl Renderer {
         if frame.alternate
             || frame.buffer != buffer
             || usize::from(frame.rows) != view.screen_end.saturating_sub(view.screen_start)
-            || RowFrameCursorScreen::new(frame, view.history_len).is_none()
+            || RowFrameCursorScreen::with_history(
+                frame,
+                view.history_len,
+                self.history_cache.get(&buffer),
+            )
+            .is_none()
         {
             return false;
         }
@@ -614,6 +741,35 @@ impl Renderer {
                 && prediction.focus == snapshot.focused_window
                 && prediction.epoch == frame.epoch
         }) && (self.pending_cursor_predictions.is_empty() || self.cursor_overlay.is_some())
+    }
+    fn cached_history_viewport_ready(&self, buffer: u64, rect: PaneRect) -> bool {
+        let Some(view) = self.vim.get(&buffer) else {
+            return false;
+        };
+        let Some(frame) = self.row_screens.get(&buffer) else {
+            return false;
+        };
+        let (_, _, _, height) = centered_origin(rect, (frame.rows, frame.cols));
+        let offset = self
+            .history_offsets
+            .get(&buffer)
+            .copied()
+            .unwrap_or(view.scrollback);
+        let authoritative_top = view.history_len.saturating_sub(offset);
+        let top = self
+            .cursor_viewport_top
+            .filter(|(viewport_buffer, epoch, _)| {
+                *viewport_buffer == buffer && *epoch == frame.epoch
+            })
+            .map(|(_, _, top)| top)
+            .unwrap_or(authoritative_top);
+        row_viewport_top(
+            frame,
+            self.history_cache.get(&buffer),
+            view.history_len,
+            top,
+            usize::from(height),
+        ) == top
     }
 
     fn rebuild_cursor_overlay(&mut self) {
@@ -625,7 +781,17 @@ impl Renderer {
             let buffer = snapshot.active_buffer?;
             let view = self.vim.get(&buffer)?;
             let frame = self.row_screens.get(&buffer)?;
-            let mut screen = RowFrameCursorScreen::new(frame, view.history_len)?;
+            let mut screen = RowFrameCursorScreen::with_history(
+                frame,
+                view.history_len,
+                self.history_cache.get(&buffer),
+            )?;
+            let scrollback = self
+                .history_offsets
+                .get(&buffer)
+                .copied()
+                .unwrap_or(view.scrollback);
+            let mut viewport_top = view.history_len.saturating_sub(scrollback);
             let mut position = crate::vim::Position {
                 row: view.cursor_row,
                 col: view.cursor_col,
@@ -634,15 +800,255 @@ impl Renderer {
                 let vim =
                     crate::vim::Vim::from_cursor_checkpoint(crate::vim::Mode::Normal, position);
                 position = vim.predicted_cursor_motion(&mut screen, prediction.key)?;
+                viewport_top =
+                    advance_cursor_viewport(viewport_top, position, view.history_len, frame.rows);
             }
-            Some((buffer, position))
+            Some((buffer, frame.epoch, position, viewport_top))
         })();
-        if let Some(overlay) = overlay {
-            self.cursor_overlay = Some(overlay);
+        if let Some((buffer, epoch, position, viewport_top)) = overlay {
+            self.cursor_overlay = Some((buffer, position));
+            self.cursor_viewport_top = Some((buffer, epoch, viewport_top));
         } else {
             self.discard_cursor_predictions();
         }
     }
+    pub(crate) fn take_history_fetch_request(&mut self) -> Option<Vec<u8>> {
+        let (buffer, epoch, start, count, request_id) = self.history_fetch_pending?;
+        if !self.history_rows_supported || self.history_fetch_sent {
+            return None;
+        }
+        self.history_fetch_sent = true;
+        let mut payload = Vec::with_capacity(36);
+        payload.extend_from_slice(&buffer.to_be_bytes());
+        payload.extend_from_slice(&epoch.to_be_bytes());
+        payload.extend_from_slice(&start.to_be_bytes());
+        payload.extend_from_slice(&(count as u32).to_be_bytes());
+        payload.extend_from_slice(&request_id.to_be_bytes());
+        Some(payload)
+    }
+
+    pub(crate) fn set_history_rows_supported(&mut self, supported: bool) {
+        self.history_rows_supported = supported;
+    }
+    pub(crate) fn history_fetch_pending(&self) -> bool {
+        self.history_fetch_pending.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_cached_history_row(
+        &self,
+        buffer: u64,
+        id: u64,
+    ) -> Option<&crate::row_state::RowRecord> {
+        self.history_cache.get(&buffer)?.get(&id)
+    }
+
+    fn request_history_before(
+        &mut self,
+        buffer: u64,
+        frame: &crate::row_state::RowFrame,
+        target_id: u64,
+    ) {
+        if !self.history_rows_supported
+            || self.history_fetch_pending.is_some()
+            || frame.alternate
+            || frame.origin == 0
+            || target_id >= frame.origin
+        {
+            return;
+        }
+        let end = target_id + 1;
+        let start = target_id.saturating_sub(HISTORY_FETCH_ROWS.saturating_sub(1) as u64);
+        let cache = self.history_cache.get(&buffer);
+        if cache.is_some_and(|cache| cache.contains_key(&target_id)) {
+            return;
+        }
+        let missing_start = (start..=target_id)
+            .rev()
+            .take_while(|row| !cache.is_some_and(|cache| cache.contains_key(row)))
+            .last()
+            .unwrap_or(target_id);
+        let count = usize::try_from(end - missing_start).unwrap_or(HISTORY_FETCH_ROWS);
+        self.queue_history_fetch(buffer, frame.epoch, missing_start, count);
+    }
+    fn queue_history_fetch(&mut self, buffer: u64, epoch: u64, start: u64, count: usize) {
+        self.next_history_request_id = self.next_history_request_id.wrapping_add(1).max(1);
+        self.history_fetch_pending = Some((
+            buffer,
+            epoch,
+            start,
+            count,
+            self.next_history_request_id,
+        ));
+        self.history_fetch_sent = false;
+    }
+
+    fn remember_history_rows(&mut self, frame: &crate::row_state::RowFrame) {
+        if self
+            .history_fetch_pending
+            .is_some_and(|(buffer, epoch, _, _, _)| {
+                buffer == frame.buffer && epoch != frame.epoch
+            })
+        {
+            self.history_fetch_pending = None;
+            self.history_fetch_sent = false;
+        }
+        let identity = (frame.epoch, frame.rows, frame.cols, frame.alternate);
+        if self.history_cache_epochs.get(&frame.buffer) != Some(&identity) {
+            self.history_cache.remove(&frame.buffer);
+            self.history_cache_epochs.insert(frame.buffer, identity);
+        }
+        if frame.alternate {
+            return;
+        }
+        let rows = self.history_cache.entry(frame.buffer).or_default();
+        for row in &frame.cells {
+            rows.insert(row.id, row.clone());
+        }
+        trim_history_cache(&mut self.history_cache);
+    }
+
+    fn apply_history_rows(&mut self, payload: &[u8]) -> io::Result<()> {
+        let Some(rows) = crate::row_state::decode_history_rows(payload) else {
+            return Err(invalid_frame("invalid history row response"));
+        };
+        let Some((buffer, epoch, requested_start, requested_count, request_id)) =
+            self.history_fetch_pending
+        else {
+            return Ok(());
+        };
+        if rows.request_id != request_id || rows.epoch < epoch {
+            return Ok(());
+        }
+        self.cancel_history_fetch();
+        if rows.buffer != buffer || rows.epoch != epoch {
+            return Ok(());
+        }
+        let Some(frame) = self.row_screens.get(&buffer) else {
+            return Ok(());
+        };
+        if frame.epoch != epoch || frame.cols != rows.cols || frame.alternate {
+            return Ok(());
+        }
+        let requested_end = requested_start.saturating_add(requested_count as u64);
+        let received_end = rows.start.saturating_add(rows.rows.len() as u64);
+        if rows.start < requested_start || received_end > requested_end {
+            return Err(invalid_frame("history row response outside requested range"));
+        }
+        if rows
+            .rows
+            .iter()
+            .enumerate()
+            .any(|(offset, row)| rows.start.saturating_add(offset as u64) != row.id)
+        {
+            return Err(invalid_frame("history row identities do not match range"));
+        }
+        let current_origin = frame.origin;
+        let cache = self.history_cache.entry(buffer).or_default();
+        for row in rows.rows {
+            cache.insert(row.id, row);
+        }
+        trim_history_cache(&mut self.history_cache);
+        if received_end > rows.start && received_end < requested_end && received_end < current_origin
+        {
+            self.queue_history_fetch(
+                buffer,
+                epoch,
+                received_end,
+                (requested_end - received_end) as usize,
+            );
+        }
+        Ok(())
+    }
+    pub(crate) fn cancel_history_fetch(&mut self) {
+        self.history_fetch_pending = None;
+        self.history_fetch_sent = false;
+    }
+    pub(crate) fn restart_history_fetch_after_checkpoint(&mut self) {
+        let Some((buffer, epoch, start, count, _)) = self.history_fetch_pending else {
+            return;
+        };
+        let identity_matches = self.row_screens.get(&buffer).is_some_and(|frame| {
+            frame.epoch == epoch
+                && !frame.alternate
+                && self
+                    .history_cache_epochs
+                    .get(&buffer)
+                    .is_some_and(|identity| {
+                        *identity == (epoch, frame.rows, frame.cols, false)
+                    })
+        });
+        let Some(end) = start.checked_add(count as u64) else {
+            self.cancel_history_fetch();
+            return;
+        };
+        let cache = self.history_cache.get(&buffer);
+        let Some(first_missing) =
+            (start..end).find(|row| !cache.is_some_and(|cache| cache.contains_key(row)))
+        else {
+            self.cancel_history_fetch();
+            return;
+        };
+        if !identity_matches {
+            self.cancel_history_fetch();
+            return;
+        }
+        let missing_count = (first_missing..end)
+            .take_while(|row| !cache.is_some_and(|cache| cache.contains_key(row)))
+            .count();
+        if missing_count == 0 {
+            self.cancel_history_fetch();
+            return;
+        }
+        self.queue_history_fetch(buffer, epoch, first_missing, missing_count);
+    }
+
+    fn apply_observed_history(&mut self, payload: &[u8]) -> io::Result<()> {
+        let Some(observed) = crate::row_state::decode_observed_history(payload) else {
+            return Err(invalid_frame("invalid observed history rows"));
+        };
+        let Some(frame) = self.row_screens.get(&observed.buffer) else {
+            return Ok(());
+        };
+        if frame.epoch != observed.epoch || frame.cols != observed.cols || frame.alternate {
+            return Ok(());
+        }
+        let cache = self.history_cache.entry(observed.buffer).or_default();
+        cache.retain(|id, _| *id < observed.start || *id >= observed.end);
+        for row in observed.rows {
+            cache.insert(row.id, row);
+        }
+        trim_history_cache(&mut self.history_cache);
+        Ok(())
+    }
+
+    fn request_history_for_active(&mut self, target_row: Option<usize>) {
+        let Some(target_row) = target_row else {
+            return;
+        };
+        let Some(buffer) = self.snapshot.as_ref().and_then(|snapshot| snapshot.active_buffer)
+        else {
+            return;
+        };
+        let Some(view) = self.vim.get(&buffer) else {
+            return;
+        };
+        let Some(distance) = view
+            .history_len
+            .checked_sub(target_row)
+            .and_then(|distance| u64::try_from(distance).ok())
+        else {
+            return;
+        };
+        let Some(frame) = self.row_screens.get(&buffer).cloned() else {
+            return;
+        };
+        let Some(target_id) = frame.origin.checked_sub(distance) else {
+            return;
+        };
+        self.request_history_before(buffer, &frame, target_id);
+    }
+
     #[cfg(test)]
     pub(crate) fn test_row_screen(&self, buffer: u64) -> Option<&crate::row_state::RowFrame> {
         self.row_screens.get(&buffer)
@@ -758,6 +1164,8 @@ impl Renderer {
                     self.apply_row_frame(kind, frame)?;
                 }
             }
+            crate::server::ROW_HISTORY_RESPONSE => self.apply_history_rows(payload)?,
+            crate::server::ROW_HISTORY_OBSERVED => self.apply_observed_history(payload)?,
             VIM_STATE | crate::server::INITIAL_CHECKPOINT => {
                 let mut view: VimView = serde_json::from_slice(payload)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -1098,6 +1506,46 @@ impl Renderer {
             if frame.cells.iter().any(|row| !ids.insert(row.id)) {
                 return Err(invalid_frame("duplicate row identity"));
             }
+            let same_history = !frame.alternate
+                && self
+                    .history_cache_epochs
+                    .get(&buffer)
+                    .is_some_and(|identity| {
+                        *identity == (frame.epoch, frame.rows, frame.cols, false)
+                    });
+            if !same_history {
+                self.history_cache.remove(&buffer);
+                self.history_cache_epochs.remove(&buffer);
+                if self
+                    .history_fetch_pending
+                    .is_some_and(|(pending_buffer, _, _, _, _)| pending_buffer == buffer)
+                {
+                    self.cancel_history_fetch();
+                }
+            } else if self.history_fetch_pending.is_some_and(
+                |(pending_buffer, epoch, _, _, _)| {
+                    pending_buffer == buffer && epoch != frame.epoch
+                },
+            ) {
+                self.cancel_history_fetch();
+            }
+            if same_history {
+                if let Some(previous) = self.row_screens.get(&buffer).filter(|previous| {
+                    previous.epoch == frame.epoch
+                        && previous.rows == frame.rows
+                        && previous.cols == frame.cols
+                        && !previous.alternate
+                }) {
+                    let old_live_start = previous.origin;
+                    let old_live_end =
+                        old_live_start.saturating_add(u64::from(previous.rows) - 1);
+                    if let Some(cache) = self.history_cache.get_mut(&buffer) {
+                        cache.retain(|id, _| {
+                            *id < old_live_start || *id > old_live_end
+                        });
+                    }
+                }
+            }
             self.parsers.remove(&buffer);
             self.row_screens.insert(buffer, frame);
         } else {
@@ -1198,6 +1646,9 @@ impl Renderer {
             current.cursor_visible = frame.cursor_visible;
             current.bracketed_paste = frame.bracketed_paste;
         }
+        if let Some(current) = self.row_screens.get(&buffer).cloned() {
+            self.remember_history_rows(&current);
+        }
         Ok(())
     }
     pub(crate) fn set_layout(&mut self, snapshot: LayoutSnapshot) {
@@ -1220,6 +1671,17 @@ impl Renderer {
             .retain(|buffer, _| snapshot.buffers.contains(buffer));
         self.pending_row_frames
             .retain(|(_, buffer, _), _| snapshot.buffers.contains(buffer));
+        self.history_cache
+            .retain(|buffer, _| snapshot.buffers.contains(buffer));
+        self.history_cache_epochs
+            .retain(|buffer, _| snapshot.buffers.contains(buffer));
+        if self
+            .history_fetch_pending
+            .is_some_and(|(buffer, _, _, _, _)| !snapshot.buffers.contains(&buffer))
+        {
+            self.history_fetch_pending = None;
+            self.history_fetch_sent = false;
+        }
         self.pending_row_bytes = self
             .pending_row_frames
             .values()
@@ -1377,13 +1839,23 @@ impl Renderer {
                 .unwrap_or_else(|| view.map_or(0, |view| view.scrollback));
             let absolute_top =
                 view.map_or(0, |view| view.history_len.saturating_sub(history_offset));
-            let parser = self
-                .history_parsers
-                .get(&placement.buffer)
-                .or_else(|| self.parsers.get(&placement.buffer));
-            let row_frame = (!self.history_parsers.contains_key(&placement.buffer))
-                .then(|| self.row_screens.get(&placement.buffer))
-                .flatten();
+            let row_frame_candidate = self.row_screens.get(&placement.buffer);
+            let use_cached_row_history = self.cursor_prediction_requested
+                && snapshot.active_buffer == Some(placement.buffer)
+                && self.cursor_prediction_context_matches()
+                && self.cached_history_viewport_ready(placement.buffer, placement.rect);
+            let parser = if use_cached_row_history {
+                None
+            } else {
+                self.history_parsers
+                    .get(&placement.buffer)
+                    .or_else(|| self.parsers.get(&placement.buffer))
+            };
+            let row_frame = if use_cached_row_history || !self.history_parsers.contains_key(&placement.buffer) {
+                row_frame_candidate
+            } else {
+                None
+            };
             let origin = parser
                 .map(|parser| {
                     let size = parser.screen().size();
@@ -1410,12 +1882,31 @@ impl Renderer {
                 continue;
             }
             if parser.is_none() && let Some(frame) = row_frame {
+                let history = self.history_cache.get(&placement.buffer);
+                let screen_start = view.map_or(absolute_top, |view| view.history_len);
+                let desired_top = self
+                    .cursor_viewport_top
+                    .filter(|(buffer, epoch, _)| {
+                        *buffer == placement.buffer && *epoch == frame.epoch
+                    })
+                    .map(|(_, _, top)| top)
+                    .unwrap_or(absolute_top);
+                let (_, _, _, viewport_height) =
+                    centered_origin(placement.rect, (frame.rows, frame.cols));
+                let viewport_top = row_viewport_top(
+                    frame,
+                    history,
+                    screen_start,
+                    desired_top,
+                    usize::from(viewport_height),
+                );
                 draw_row_pane(
                     output,
                     placement.rect,
                     frame,
                     view,
-                    absolute_top,
+                    viewport_top,
+                    history,
                     &self.config,
                     vim_colors,
                 )?;
@@ -1490,11 +1981,18 @@ impl Renderer {
             .iter()
             .find(|window| window.id == snapshot.focused_window)
         {
-            if let Some(parser) = self
-                .history_parsers
-                .get(&placement.buffer)
-                .or_else(|| self.parsers.get(&placement.buffer))
-            {
+            let use_cached_row_history = self.cursor_prediction_requested
+                && snapshot.active_buffer == Some(placement.buffer)
+                && self.cursor_prediction_context_matches()
+                && self.cached_history_viewport_ready(placement.buffer, placement.rect);
+            let parser = if use_cached_row_history {
+                None
+            } else {
+                self.history_parsers
+                    .get(&placement.buffer)
+                    .or_else(|| self.parsers.get(&placement.buffer))
+            };
+            if let Some(parser) = parser {
                 let screen = parser.screen();
                 let size = screen.size();
                 let (left, top, width, height) =
@@ -1566,39 +2064,50 @@ impl Renderer {
                             "normal" | "visual" | "visual-line" | "visual-block"
                         )
                 });
+                let history = self.history_cache.get(&placement.buffer);
+                let screen_start = vim_cursor.map_or(0, |view| view.history_len);
+                let requested_top = vim_cursor.map_or(0, |view| {
+                    let offset = self
+                        .history_offsets
+                        .get(&placement.buffer)
+                        .copied()
+                        .unwrap_or(view.scrollback);
+                    view.history_len.saturating_sub(offset)
+                });
+                let desired_top = self
+                    .cursor_viewport_top
+                    .filter(|(buffer, epoch, _)| {
+                        *buffer == placement.buffer && *epoch == frame.epoch
+                    })
+                    .map(|(_, _, top)| top)
+                    .unwrap_or_else(|| {
+                        self.cursor_overlay
+                            .filter(|(buffer, _)| *buffer == placement.buffer)
+                            .map_or(requested_top, |(_, position)| {
+                                requested_top.min(position.row)
+                            })
+                    });
+                let view_top = row_viewport_top(
+                    frame,
+                    history,
+                    screen_start,
+                    desired_top,
+                    usize::from(height),
+                );
                 let (mut cursor_row, mut cursor_col) = vim_cursor.map_or(
                     (
                         usize::from(frame.cursor_row),
                         usize::from(frame.cursor_col.min(frame.cols.saturating_sub(1))),
                     ),
-                    |view| {
-                        let offset = self
-                            .history_offsets
-                            .get(&placement.buffer)
-                            .copied()
-                            .unwrap_or(view.scrollback);
-                        let view_top = view.history_len.saturating_sub(offset);
-                        (
-                            view.cursor_row.saturating_sub(view_top),
-                            usize::from(view.cursor_col),
-                        )
-                    },
+                    |view| (
+                        view.cursor_row.saturating_sub(view_top),
+                        usize::from(view.cursor_col),
+                    ),
                 );
                 if let Some((_, position)) = self
                     .cursor_overlay
                     .filter(|(buffer, _)| *buffer == placement.buffer)
                 {
-                    let offset = vim_cursor
-                        .map(|view| {
-                            self.history_offsets
-                                .get(&placement.buffer)
-                                .copied()
-                                .unwrap_or(view.scrollback)
-                        })
-                        .unwrap_or(0);
-                    let view_top = vim_cursor
-                        .map(|view| view.history_len.saturating_sub(offset))
-                        .unwrap_or(0);
                     cursor_row = position.row.saturating_sub(view_top);
                     cursor_col = usize::from(position.col);
                 }
@@ -1954,22 +2463,73 @@ fn draw_pane(
     }
     queue!(output, SetAttribute(Attribute::Reset))
 }
+fn row_for_absolute<'a>(
+    frame: &'a crate::row_state::RowFrame,
+    history: Option<&'a HashMap<u64, crate::row_state::RowRecord>>,
+    screen_start: usize,
+    row: usize,
+) -> Option<&'a crate::row_state::RowRecord> {
+    let record = if row >= screen_start {
+        frame.cells.get(row - screen_start)?
+    } else {
+        let distance = u64::try_from(screen_start - row).ok()?;
+        let id = frame.origin.checked_sub(distance)?;
+        history?.get(&id)?
+    };
+    (record.start_col == 0
+        && record.cells.len() == usize::from(frame.cols)
+        && row_for_record_id(frame, screen_start, row, record))
+    .then_some(record)
+}
+
+fn row_for_record_id(
+    frame: &crate::row_state::RowFrame,
+    screen_start: usize,
+    row: usize,
+    record: &crate::row_state::RowRecord,
+) -> bool {
+    if row >= screen_start {
+        frame.origin.checked_add((row - screen_start) as u64) == Some(record.id)
+    } else {
+        let distance = u64::try_from(screen_start - row).ok();
+        distance.and_then(|distance| frame.origin.checked_sub(distance)) == Some(record.id)
+    }
+}
+
+fn row_viewport_top(
+    frame: &crate::row_state::RowFrame,
+    history: Option<&HashMap<u64, crate::row_state::RowRecord>>,
+    screen_start: usize,
+    desired_top: usize,
+    height: usize,
+) -> usize {
+    let complete = (0..height).all(|offset| {
+        desired_top
+            .checked_add(offset)
+            .is_some_and(|row| row_for_absolute(frame, history, screen_start, row).is_some())
+    });
+    if complete { desired_top } else { screen_start }
+}
+
 fn draw_row_pane(
     output: &mut impl Write,
     rect: PaneRect,
     frame: &crate::row_state::RowFrame,
     vim: Option<&VimView>,
     absolute_top: usize,
+    history: Option<&HashMap<u64, crate::row_state::RowRecord>>,
     config: &crate::config::Config,
     vim_colors: ResolvedVimColors,
 ) -> io::Result<()> {
     let (origin_x, origin_y, width, height) =
         centered_origin(rect, (frame.rows, frame.cols));
     draw_pattern_margins(output, rect, origin_x, origin_y, width, height, config)?;
+    let screen_start = vim.map_or(absolute_top, |view| view.history_len);
     let mut previous_style = None;
     for row in 0..height {
         queue!(output, MoveTo(origin_x, origin_y + row))?;
-        let Some(row_data) = frame.cells.get(usize::from(row)) else {
+        let absolute_row = absolute_top + usize::from(row);
+        let Some(row_data) = row_for_absolute(frame, history, screen_start, absolute_row) else {
             continue;
         };
         for col in 0..width {
@@ -1989,7 +2549,6 @@ fn draw_row_pane(
                 inverse: cell.inverse,
             };
             if let Some(view) = vim {
-                let absolute_row = absolute_top + usize::from(row);
                 apply_match_style(
                     &mut style,
                     selection_contains(view, absolute_row, col),
@@ -2445,6 +3004,52 @@ fn read_u16(bytes: &[u8], offset: usize) -> u16 {
     )
 }
 
+fn trim_history_cache(
+    caches: &mut HashMap<u64, HashMap<u64, crate::row_state::RowRecord>>,
+) {
+    loop {
+        let row_count = caches.values().map(HashMap::len).sum::<usize>();
+        let mut byte_count = caches
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(
+                u64,
+                HashMap<u64, crate::row_state::RowRecord>,
+            )>());
+        for rows in caches.values() {
+            byte_count = byte_count.saturating_add(
+                rows.capacity()
+                    .saturating_mul(std::mem::size_of::<(u64, crate::row_state::RowRecord)>()),
+            );
+            for row in rows.values() {
+                byte_count = byte_count.saturating_add(
+                    row.cells
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<crate::row_state::CellRecord>()),
+                );
+                for cell in &row.cells {
+                    byte_count = byte_count.saturating_add(cell.contents.capacity());
+                }
+            }
+        }
+        if row_count <= MAX_CACHED_HISTORY_ROWS && byte_count <= MAX_CACHED_HISTORY_BYTES {
+            break;
+        }
+        let oldest = caches
+            .iter()
+            .filter_map(|(&buffer, rows)| rows.keys().min().map(|&row| (buffer, row)))
+            .min_by_key(|&(buffer, row)| (row, buffer));
+        let Some((buffer, row)) = oldest else {
+            break;
+        };
+        if let Some(rows) = caches.get_mut(&buffer) {
+            rows.remove(&row);
+            if rows.is_empty() {
+                caches.remove(&buffer);
+            }
+        }
+    }
+}
+
 fn invalid_frame(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -2467,6 +3072,521 @@ mod tests {
             underline: true,
             inverse: false,
         }
+    }
+    fn cache_row(id: u64, index: u16, text: &str) -> crate::row_state::RowRecord {
+        crate::row_state::RowRecord {
+            id,
+            index,
+            wrapped: index == 0,
+            start_col: 0,
+            cells: vec![row_cell(text, false, false)],
+        }
+    }
+
+    fn history_test_frame(
+        epoch: u64,
+        origin: u64,
+        rows: u16,
+        cols: u16,
+        alternate: bool,
+        checkpoint: bool,
+        records: Vec<crate::row_state::RowRecord>,
+    ) -> crate::row_state::RowFrame {
+        crate::row_state::RowFrame {
+            buffer: 1,
+            epoch,
+            origin,
+            rows,
+            cols,
+            alternate,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            bracketed_paste: false,
+            checkpoint,
+            cells: records,
+        }
+    }
+
+    #[test]
+    fn observed_rows_accumulate_across_scroll_and_keep_wrap_and_cell_data() {
+        let mut renderer = Renderer::default();
+        renderer.set_history_rows_supported(true);
+        let checkpoint = history_test_frame(
+            2,
+            10,
+            2,
+            1,
+            false,
+            true,
+            vec![cache_row(10, 0, "old"), cache_row(11, 1, "b")],
+        );
+        renderer
+            .apply_row_frame(crate::server::ROW_CHECKPOINT, checkpoint)
+            .unwrap();
+        let delta = history_test_frame(
+            2,
+            11,
+            2,
+            1,
+            false,
+            false,
+            vec![cache_row(11, 0, "changed"), cache_row(12, 1, "c")],
+        );
+        renderer
+            .apply_row_frame(crate::server::ROW_UPDATE, delta)
+            .unwrap();
+        let departed = crate::row_state::ObservedHistoryRows {
+            buffer: 1,
+            epoch: 2,
+            start: 10,
+            end: 11,
+            cols: 1,
+            rows: vec![cache_row(10, 0, "final")],
+        };
+        renderer
+            .apply_frame(
+                crate::server::ROW_HISTORY_OBSERVED,
+                &crate::row_state::encode_observed_history(&departed).unwrap(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            renderer.test_cached_history_row(1, 10).unwrap().cells[0].contents,
+            "final"
+        );
+        assert_eq!(
+            renderer.test_cached_history_row(1, 11).unwrap().cells[0].contents,
+            "changed"
+        );
+        assert_eq!(
+            renderer.test_cached_history_row(1, 12).unwrap().cells[0].contents,
+            "c"
+        );
+        let current = renderer.row_screens.get(&1).unwrap().clone();
+        renderer.request_history_before(1, &current, 9);
+        let request = renderer.take_history_fetch_request().unwrap();
+        assert_eq!(u64::from_be_bytes(request[16..24].try_into().unwrap()), 0);
+        assert_eq!(u32::from_be_bytes(request[24..28].try_into().unwrap()), 10);
+    }
+
+    #[test]
+    fn history_fetch_installs_only_matching_authoritative_epoch() {
+        let mut renderer = Renderer::default();
+        renderer.set_history_rows_supported(true);
+        let screen = history_test_frame(
+            4,
+            30,
+            2,
+            1,
+            false,
+            true,
+            vec![cache_row(30, 0, "x"), cache_row(31, 1, "y")],
+        );
+        renderer.row_screens.insert(1, screen);
+        renderer.history_fetch_pending = Some((1, 4, 18, 4, 7));
+        renderer.next_history_request_id = 7;
+        renderer.history_fetch_sent = true;
+        let response = crate::row_state::HistoryRows {
+            buffer: 1,
+            request_id: 7,
+            epoch: 3,
+            start: 18,
+            available_start: 0,
+            cols: 1,
+            rows: vec![cache_row(18, 0, "stale")],
+        };
+        renderer
+            .apply_history_rows(&crate::row_state::encode_history_rows(&response).unwrap())
+            .unwrap();
+        assert!(renderer.test_cached_history_row(1, 18).is_none());
+        assert!(renderer.history_fetch_pending());
+
+        let response = crate::row_state::HistoryRows {
+            buffer: 1,
+            request_id: 7,
+            epoch: 4,
+            start: 18,
+            available_start: 0,
+            cols: 1,
+            rows: vec![cache_row(18, 0, "fetched"), cache_row(19, 1, "row")],
+        };
+        renderer
+            .apply_history_rows(&crate::row_state::encode_history_rows(&response).unwrap())
+            .unwrap();
+        let next = renderer.take_history_fetch_request().unwrap();
+        assert_eq!(u64::from_be_bytes(next[16..24].try_into().unwrap()), 20);
+        assert_eq!(u32::from_be_bytes(next[24..28].try_into().unwrap()), 2);
+        assert_eq!(u64::from_be_bytes(next[28..36].try_into().unwrap()), 8);
+        let response = crate::row_state::HistoryRows {
+            buffer: 1,
+            request_id: 8,
+            epoch: 4,
+            start: 20,
+            available_start: 0,
+            cols: 1,
+            rows: vec![cache_row(20, 0, "next"), cache_row(21, 1, "chunk")],
+        };
+        renderer
+            .apply_history_rows(&crate::row_state::encode_history_rows(&response).unwrap())
+            .unwrap();
+        assert_eq!(
+            renderer.test_cached_history_row(1, 18).unwrap().cells[0].contents,
+            "fetched"
+        );
+        assert!(!renderer.history_fetch_pending());
+    }
+    #[test]
+    fn matching_newer_epoch_history_response_releases_pending_fetch() {
+        let mut renderer = Renderer::default();
+        renderer.history_fetch_pending = Some((1, 4, 18, 4, 7));
+        renderer.history_fetch_sent = true;
+        let response = crate::row_state::HistoryRows {
+            buffer: 1,
+            request_id: 7,
+            epoch: 5,
+            start: 18,
+            available_start: 0,
+            cols: 1,
+            rows: Vec::new(),
+        };
+        renderer
+            .apply_history_rows(&crate::row_state::encode_history_rows(&response).unwrap())
+            .unwrap();
+        assert!(!renderer.history_fetch_pending());
+        assert!(!renderer.history_fetch_sent);
+    }
+    #[test]
+    fn unavailable_history_rows_falls_back_without_pending_fetch() {
+        let mut renderer = ready_prediction_renderer();
+        assert!(!renderer.predict_cursor_bytes(b"k", 1));
+        assert!(!renderer.history_fetch_pending());
+        assert!(renderer.take_history_fetch_request().is_none());
+    }
+
+
+    #[test]
+    fn deep_history_fetch_targets_missing_range_not_live_tail() {
+        let mut renderer = ready_prediction_renderer();
+        renderer.set_history_rows_supported(true);
+        let mut frame = renderer.row_screens[&1].clone();
+        frame.origin = 2_000;
+        for row in &mut frame.cells {
+            row.id = frame.origin + u64::from(row.index);
+        }
+        renderer
+            .apply_row_frame(crate::server::ROW_CHECKPOINT, frame)
+            .unwrap();
+        let view = renderer.vim.get_mut(&1).unwrap();
+        view.history_len = 2_000;
+        view.cursor_row = 1_000;
+        view.scrollback = 1_000;
+        view.screen_start = 2_000;
+        view.screen_end = 2_003;
+        view.server_retained_history_end = 2_000;
+        let checkpoint = renderer.initial_checkpoints.get_mut(&1).unwrap();
+        checkpoint.cursor_row = 1_000;
+        checkpoint.screen_range = (2_000, 2_003);
+        checkpoint.server_retained_history_range = (0, 2_000);
+
+        assert!(!renderer.predict_cursor_bytes(b"k", 1));
+        let request = renderer.take_history_fetch_request().unwrap();
+        assert_eq!(u64::from_be_bytes(request[16..24].try_into().unwrap()), 936);
+        assert_eq!(u32::from_be_bytes(request[24..28].try_into().unwrap()), 64);
+    }
+
+    #[test]
+    fn same_epoch_checkpoint_replaces_old_live_interval_but_keeps_history() {
+        let mut renderer = Renderer::default();
+        let initial = history_test_frame(
+            4,
+            10,
+            2,
+            1,
+            false,
+            true,
+            vec![cache_row(10, 0, "a"), cache_row(11, 1, "b")],
+        );
+        renderer
+            .apply_row_frame(crate::server::ROW_CHECKPOINT, initial)
+            .unwrap();
+        renderer
+            .history_cache
+            .get_mut(&1)
+            .unwrap()
+            .insert(8, cache_row(8, 0, "history"));
+        let recovered = history_test_frame(
+            4,
+            11,
+            2,
+            1,
+            false,
+            true,
+            vec![cache_row(11, 0, "new"), cache_row(12, 1, "current")],
+        );
+        renderer
+            .apply_row_frame(crate::server::ROW_CHECKPOINT, recovered)
+            .unwrap();
+        assert_eq!(
+            renderer.test_cached_history_row(1, 8).unwrap().cells[0].contents,
+            "history"
+        );
+        assert!(renderer.test_cached_history_row(1, 10).is_none());
+        assert_eq!(
+            renderer.test_cached_history_row(1, 11).unwrap().cells[0].contents,
+            "new"
+        );
+    }
+    #[test]
+    fn same_range_stale_history_response_cannot_replace_new_request() {
+        let mut renderer = Renderer::default();
+        renderer.set_history_rows_supported(true);
+        let frame = history_test_frame(
+            4,
+            30,
+            2,
+            1,
+            false,
+            true,
+            vec![cache_row(30, 0, "x"), cache_row(31, 1, "y")],
+        );
+        renderer.row_screens.insert(1, frame.clone());
+        renderer.request_history_before(1, &frame, 10);
+        let first = renderer.take_history_fetch_request().unwrap();
+        let first_id = u64::from_be_bytes(first[28..36].try_into().unwrap());
+        renderer.cancel_history_fetch();
+        renderer.request_history_before(1, &frame, 10);
+        let second = renderer.take_history_fetch_request().unwrap();
+        let second_id = u64::from_be_bytes(second[28..36].try_into().unwrap());
+        assert_ne!(first_id, second_id);
+
+        let stale = crate::row_state::HistoryRows {
+            buffer: 1,
+            request_id: first_id,
+            epoch: 4,
+            start: 10,
+            available_start: 0,
+            cols: 1,
+            rows: vec![cache_row(10, 0, "stale")],
+        };
+        renderer
+            .apply_history_rows(&crate::row_state::encode_history_rows(&stale).unwrap())
+            .unwrap();
+        assert!(renderer.history_fetch_pending());
+        assert!(renderer.test_cached_history_row(1, 10).is_none());
+
+        let current = crate::row_state::HistoryRows {
+            request_id: second_id,
+            rows: vec![cache_row(10, 0, "current")],
+            ..stale
+        };
+        renderer
+            .apply_history_rows(&crate::row_state::encode_history_rows(&current).unwrap())
+            .unwrap();
+        assert_eq!(
+            renderer.test_cached_history_row(1, 10).unwrap().cells[0].contents,
+            "current"
+        );
+    }
+    #[test]
+    fn history_row_identity_conflict_is_rejected_without_cache_mutation() {
+        let mut renderer = Renderer::default();
+        renderer.set_history_rows_supported(true);
+        let frame = history_test_frame(
+            4,
+            30,
+            2,
+            1,
+            false,
+            true,
+            vec![cache_row(30, 0, "x"), cache_row(31, 1, "y")],
+        );
+        renderer.row_screens.insert(1, frame.clone());
+        renderer.request_history_before(1, &frame, 11);
+        let conflict = crate::row_state::HistoryRows {
+            buffer: 1,
+            epoch: 4,
+            start: 10,
+            request_id: 1,
+            available_start: 0,
+            cols: 1,
+            rows: vec![cache_row(11, 0, "conflict")],
+        };
+        let superseded = crate::row_state::HistoryRows {
+            request_id: 2,
+            ..conflict.clone()
+        };
+        let stale_payload = serde_json::to_vec(&superseded).unwrap();
+        renderer.apply_history_rows(&stale_payload).unwrap();
+        assert!(renderer.history_fetch_pending());
+        let payload = serde_json::to_vec(&conflict).unwrap();
+        assert!(renderer.apply_history_rows(&payload).is_err());
+        assert!(renderer.test_cached_history_row(1, 11).is_none());
+        assert!(!renderer.history_fetch_pending());
+    }
+    #[test]
+    fn recovery_checkpoint_cancels_dropped_fetch_and_allows_retry() {
+        let mut renderer = Renderer::default();
+        renderer.set_history_rows_supported(true);
+        let frame = history_test_frame(
+            4,
+            30,
+            2,
+            1,
+            false,
+            true,
+            vec![cache_row(30, 0, "x"), cache_row(31, 1, "y")],
+        );
+        renderer.row_screens.insert(1, frame.clone());
+        renderer.history_cache.entry(1).or_default().insert(10, cache_row(10, 0, "stale"));
+        renderer.history_fetch_pending = Some((2, 4, 10, 20, 1));
+        renderer.history_fetch_sent = true;
+        renderer.cancel_history_fetch();
+
+        renderer
+            .apply_row_frame(crate::server::ROW_CHECKPOINT, frame)
+            .unwrap();
+        assert!(!renderer.history_fetch_pending());
+        assert!(!renderer.history_fetch_sent);
+        assert!(renderer.test_cached_history_row(1, 10).is_none());
+        let frame = renderer.row_screens.get(&1).unwrap().clone();
+        renderer.request_history_before(1, &frame, 10);
+        assert!(renderer.history_fetch_pending());
+        assert!(renderer.take_history_fetch_request().is_some());
+    }
+
+    #[test]
+    fn history_cache_is_bounded_and_epoch_changes_clear_identity() {
+        let mut renderer = Renderer::default();
+        for id in 0..=(MAX_CACHED_HISTORY_ROWS as u64) {
+            renderer.remember_history_rows(&history_test_frame(
+                8,
+                id,
+                1,
+                1,
+                false,
+                true,
+                vec![cache_row(id, 0, "x")],
+            ));
+        }
+        assert!(renderer.test_cached_history_row(1, 0).is_none());
+        assert!(renderer
+            .test_cached_history_row(1, MAX_CACHED_HISTORY_ROWS as u64)
+            .is_some());
+
+        renderer.remember_history_rows(&history_test_frame(
+            9,
+            5000,
+            1,
+            1,
+            false,
+            true,
+            vec![cache_row(5000, 0, "reset")],
+        ));
+        assert!(renderer.test_cached_history_row(1, 4000).is_none());
+        assert_eq!(
+            renderer.test_cached_history_row(1, 5000).unwrap().cells[0].contents,
+            "reset"
+        );
+        let mut reconnect = Renderer::default();
+        assert!(reconnect.test_cached_history_row(1, 5000).is_none());
+    }
+    #[test]
+    fn history_cache_budget_counts_cell_and_string_allocations() {
+        let mut renderer = Renderer::default();
+        let cells = vec![
+            row_cell("x", false, false);
+            MAX_CACHED_HISTORY_BYTES / std::mem::size_of::<crate::row_state::CellRecord>() + 1
+        ];
+        let row = crate::row_state::RowRecord {
+            id: 1,
+            index: 0,
+            wrapped: false,
+            start_col: 0,
+            cells,
+        };
+        renderer.remember_history_rows(&history_test_frame(
+            1,
+            1,
+            1,
+            1,
+            false,
+            true,
+            vec![row],
+        ));
+        assert!(renderer.test_cached_history_row(1, 1).is_none());
+
+        let contents = "x".repeat(MAX_CACHED_HISTORY_BYTES + 1);
+        let mut cell = row_cell("", false, false);
+        cell.contents = contents;
+        let mut renderer = Renderer::default();
+        renderer.remember_history_rows(&history_test_frame(
+            1,
+            1,
+            1,
+            1,
+            false,
+            true,
+            vec![crate::row_state::RowRecord {
+                id: 1,
+                index: 0,
+                wrapped: false,
+                start_col: 0,
+                cells: vec![cell],
+            }],
+        ));
+        assert!(renderer.test_cached_history_row(1, 1).is_none());
+    }
+
+    #[test]
+    fn alternate_screen_and_resize_do_not_reuse_primary_cached_rows() {
+        let mut renderer = Renderer::default();
+        renderer.remember_history_rows(&history_test_frame(
+            1,
+            0,
+            1,
+            1,
+            false,
+            true,
+            vec![cache_row(0, 0, "primary")],
+        ));
+        renderer.remember_history_rows(&history_test_frame(
+            2,
+            0,
+            1,
+            1,
+            true,
+            true,
+            vec![cache_row(0, 0, "alternate")],
+        ));
+        assert!(renderer.test_cached_history_row(1, 0).is_none());
+        assert!(renderer.test_cached_history_row(1, 0).is_none());
+        renderer.remember_history_rows(&history_test_frame(
+            3,
+            0,
+            1,
+            2,
+            false,
+            true,
+            vec![cache_row(0, 0, "resized")],
+        ));
+        assert_eq!(
+            renderer.test_cached_history_row(1, 0).unwrap().cells[0].contents,
+            "resized"
+        );
+    }
+    #[test]
+    fn missing_history_motion_requests_one_bounded_range_without_retrying_input() {
+        let mut renderer = ready_prediction_renderer();
+        renderer.set_history_rows_supported(true);
+        renderer.predict_cursor_bytes(b"k", 1);
+        let request = renderer.take_history_fetch_request().unwrap();
+        assert_eq!(u64::from_be_bytes(request[0..8].try_into().unwrap()), 1);
+        assert_eq!(u64::from_be_bytes(request[8..16].try_into().unwrap()), 2);
+        assert_eq!(u64::from_be_bytes(request[16..24].try_into().unwrap()), 36);
+        assert_eq!(u32::from_be_bytes(request[24..28].try_into().unwrap()), 64);
+        assert!(renderer.history_fetch_pending());
+        assert!(renderer.take_history_fetch_request().is_none());
     }
     fn prediction_view(app_control: bool) -> VimView {
         VimView {
@@ -2909,6 +4029,217 @@ mod tests {
         incomplete.cells[0].cells.pop();
         assert!(RowFrameCursorScreen::new(&incomplete, 12).is_none());
     }
+    #[test]
+    fn cached_history_row_drives_prediction_and_scrolls_rendered_viewport() {
+        let mut renderer = ready_prediction_renderer();
+        let frame = renderer.row_screens[&1].clone();
+        assert_eq!(row_viewport_top(&frame, None, 12, 11, 3), 12);
+        renderer.remember_history_rows(&frame);
+        let mut row_99 = cache_row(99, 0, "H");
+        row_99.cells.extend((0..3).map(|_| row_cell(" ", false, false)));
+        let mut row_98 = cache_row(98, 0, "h");
+        row_98.cells.extend((0..3).map(|_| row_cell(" ", false, false)));
+        renderer.history_fetch_pending = Some((1, 2, 98, 2, 42));
+        renderer.history_fetch_sent = true;
+        let response = crate::row_state::HistoryRows {
+            buffer: 1,
+            epoch: 2,
+            start: 98,
+            request_id: 42,
+            available_start: 0,
+            cols: 4,
+            rows: vec![row_98, row_99],
+        };
+        renderer
+            .apply_history_rows(&crate::row_state::encode_history_rows(&response).unwrap())
+            .unwrap();
+
+        assert!(renderer.predict_cursor_bytes(b"kkj", 1));
+        assert_eq!(
+            renderer.cursor_overlay,
+            Some((1, crate::vim::Position { row: 11, col: 0 }))
+        );
+        assert!(!renderer.history_fetch_pending());
+
+        let frame = &renderer.row_screens[&1];
+        assert_eq!(renderer.cursor_viewport_top, Some((1, 2, 10)));
+        let history = renderer.history_cache.get(&1);
+        assert_eq!(row_viewport_top(frame, history, 12, 10, 3), 10);
+        let mut output = Vec::new();
+        draw_row_pane(
+            &mut output,
+            PaneRect {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 3,
+            },
+            frame,
+            Some(&renderer.vim[&1]),
+            10,
+            history,
+            &crate::config::Config::default(),
+            ResolvedVimColors::new(&crate::config::Config::default()),
+        )
+        .unwrap();
+        assert!(output.contains(&b'H'));
+    }
+    #[test]
+    fn cold_history_fetch_survives_same_epoch_recovery_checkpoint() {
+        let mut renderer = ready_prediction_renderer();
+        renderer.set_history_rows_supported(true);
+        let frame = renderer.row_screens[&1].clone();
+        renderer.remember_history_rows(&frame);
+
+        assert!(!renderer.predict_cursor_bytes(b"k", 1));
+        let request = renderer.take_history_fetch_request().unwrap();
+        renderer.clear_cursor_predictions();
+        renderer
+            .apply_row_frame(crate::server::ROW_CHECKPOINT, frame)
+            .unwrap();
+        assert!(renderer.history_fetch_pending());
+
+        let old_request_id = u64::from_be_bytes(request[28..36].try_into().unwrap());
+        renderer.restart_history_fetch_after_checkpoint();
+        let retry = renderer.take_history_fetch_request().unwrap();
+        let request_id = u64::from_be_bytes(retry[28..36].try_into().unwrap());
+        assert_ne!(old_request_id, request_id);
+        let mut stale_row = cache_row(36, 0, "s");
+        stale_row.cells.extend((0..3).map(|_| row_cell(" ", false, false)));
+        let stale = crate::row_state::HistoryRows {
+            buffer: 1,
+            epoch: 2,
+            start: 36,
+            request_id: old_request_id,
+            available_start: 0,
+            cols: 4,
+            rows: vec![stale_row],
+        };
+        renderer
+            .apply_history_rows(&crate::row_state::encode_history_rows(&stale).unwrap())
+            .unwrap();
+        assert!(renderer.history_fetch_pending());
+        assert!(renderer.test_cached_history_row(1, 36).is_none());
+        let rows = (36..100)
+            .map(|id| {
+                let text = if id == 99 { "H" } else { " " };
+                let mut row = cache_row(id, 0, text);
+                row.cells.extend((0..3).map(|_| row_cell(" ", false, false)));
+                row
+            })
+            .collect();
+        let response = crate::row_state::HistoryRows {
+            buffer: 1,
+            epoch: 2,
+            start: 36,
+            request_id,
+            available_start: 0,
+            cols: 4,
+            rows,
+        };
+        renderer
+            .apply_history_rows(&crate::row_state::encode_history_rows(&response).unwrap())
+            .unwrap();
+        assert!(!renderer.history_fetch_pending());
+        assert_eq!(
+            renderer.test_cached_history_row(1, 99).unwrap().cells[0].contents,
+            "H"
+        );
+
+        renderer.acknowledge_cursor_prediction(1, 5);
+        renderer.arm_prediction_checkpoint();
+        renderer.start_cursor_prediction_checkpoint();
+        renderer.commit_cursor_revision(5, true);
+        assert!(!renderer.cursor_prediction_suspended());
+        assert!(renderer.predict_cursor_bytes(b"k", 2));
+        assert_eq!(
+            renderer.cursor_overlay,
+            Some((1, crate::vim::Position { row: 11, col: 0 }))
+        );
+        assert!(!renderer.history_fetch_pending());
+    }
+
+    #[test]
+    fn scrollback_prediction_uses_cached_rows_over_legacy_history_parser() {
+        let mut renderer = ready_prediction_renderer();
+        let frame = renderer.row_screens[&1].clone();
+        renderer.remember_history_rows(&frame);
+        let mut history = cache_row(99, 0, "H");
+        history.cells.extend((0..3).map(|_| row_cell(" ", false, false)));
+        renderer.history_cache.entry(1).or_default().insert(99, history);
+        let view = renderer.vim.get_mut(&1).unwrap();
+        view.history_len = 13;
+        view.cursor_row = 13;
+        view.scrollback = 1;
+
+        assert!(renderer.cursor_prediction_context_matches());
+        assert!(renderer.predict_cursor_bytes(b"k", 1));
+        assert_eq!(
+            renderer.cursor_overlay,
+            Some((1, crate::vim::Position { row: 12, col: 0 }))
+        );
+        assert_eq!(renderer.cursor_viewport_top, Some((1, 2, 12)));
+
+        let mut legacy = Parser::new(
+            std::num::NonZeroU16::new(3).unwrap(),
+            std::num::NonZeroU16::new(4).unwrap(),
+            0,
+        );
+        legacy.process(b"LLLL");
+        renderer.history_parsers.insert(1, legacy);
+        let mut output = Vec::new();
+        renderer.draw(&mut output, 4, 5).unwrap();
+        assert!(output.contains(&b'H'));
+        assert!(!output.contains(&b'L'));
+    }
+    #[test]
+    fn predicted_viewport_readiness_uses_cursor_viewport_top() {
+        let mut renderer = ready_prediction_renderer();
+        let frame = renderer.row_screens[&1].clone();
+        renderer.remember_history_rows(&frame);
+        for id in 91..100 {
+            let mut row = cache_row(id, 0, if id == 91 { "H" } else { " " });
+            row.cells.extend((0..3).map(|_| row_cell(" ", false, false)));
+            renderer.history_cache.entry(1).or_default().insert(id, row);
+        }
+        let view = renderer.vim.get_mut(&1).unwrap();
+        view.history_len = 100;
+        view.cursor_row = 92;
+        view.scrollback = 10;
+        view.screen_start = 100;
+        view.screen_end = 103;
+        view.server_retained_history_end = 100;
+        let checkpoint = renderer.initial_checkpoints.get_mut(&1).unwrap();
+        checkpoint.cursor_row = 92;
+        checkpoint.screen_range = (100, 103);
+        checkpoint.server_retained_history_range = (0, 100);
+
+        assert!(renderer.predict_cursor_bytes(b"j", 1));
+        assert_eq!(renderer.cursor_overlay.unwrap().1.row, 93);
+        assert_eq!(renderer.cursor_viewport_top, Some((1, 2, 91)));
+        let rect = PaneRect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 3,
+        };
+        assert!(renderer.cached_history_viewport_ready(1, rect));
+
+        let mut legacy = Parser::new(
+            std::num::NonZeroU16::new(3).unwrap(),
+            std::num::NonZeroU16::new(4).unwrap(),
+            0,
+        );
+        legacy.process(b"LLLL");
+        renderer.history_parsers.insert(1, legacy);
+        let mut output = Vec::new();
+        renderer.draw(&mut output, 4, 5).unwrap();
+        assert!(output.contains(&b'H'));
+        assert!(!output.contains(&b'L'));
+        assert!(output
+            .windows(b"\x1b[?25h".len())
+            .any(|window| window == b"\x1b[?25h"));
+    }
 
     #[test]
     fn settled_toggle_enables_from_coherent_authoritative_state() {
@@ -3043,6 +4374,7 @@ mod tests {
             screen,
             None,
             0,
+            None,
             &crate::config::Config::default(),
             ResolvedVimColors::new(&crate::config::Config::default()),
         )

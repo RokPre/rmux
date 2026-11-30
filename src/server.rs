@@ -61,6 +61,9 @@ pub(crate) const VIM_CURSOR: u8 = 27;
 pub(crate) const ROW_CHECKPOINT: u8 = 31;
 pub(crate) const ROW_UPDATE: u8 = 32;
 pub(crate) const ROW_ATTACH_ERROR: u8 = 33;
+pub(crate) const ROW_HISTORY_REQUEST: u8 = 34;
+pub(crate) const ROW_HISTORY_RESPONSE: u8 = 35;
+pub(crate) const ROW_HISTORY_OBSERVED: u8 = 36;
 const MAX_FRAME: usize = 1024 * 1024;
 const SCROLLBACK_LIMIT: usize = 2000;
 const YANK_FLASH_DURATION: Duration = Duration::from_millis(400);
@@ -71,8 +74,10 @@ pub(crate) enum Outgoing {
     RowCheckpoint(Vec<u8>),
     RowUpdate(Vec<u8>),
     RowAttachError(Vec<u8>),
+    ObservedHistoryRows(Vec<u8>),
     InputAck(u64, u64, bool),
     HistorySnapshot(Vec<u8>),
+    HistoryRows(Vec<u8>),
     VimState(Vec<u8>),
     VimCursor(Vec<u8>, Vec<u8>),
     InitialCheckpoint(Vec<u8>),
@@ -96,6 +101,7 @@ struct Client {
     initial_attach: bool,
     row_attach: bool,
     state_sync: bool,
+    history_rows: bool,
     state_revision_version: u16,
     pending_checkpoint_id: Option<u64>,
     resize_ack: bool,
@@ -694,11 +700,18 @@ fn spawn_output_reader(mut reader: Box<dyn Read + Send>, session: Arc<Session>, 
                             payload.extend_from_slice(&buffer_id.to_be_bytes());
                             payload.extend_from_slice(&output[..length]);
                             broadcast(&mut state, Outgoing::BufferOutput(payload));
+                            let collect_history =
+                                state.clients.values().any(|client| client.history_rows);
                             let row_update = state
                                 .buffers
                                 .get_mut(&buffer_id)
-                                .and_then(|buffer| row_frame_bytes(buffer, buffer_id, false));
-                            if let Some((is_checkpoint, payloads)) = row_update {
+                                .and_then(|buffer| {
+                                    row_frame_bytes(buffer, buffer_id, false, collect_history)
+                                });
+                            if let Some((is_checkpoint, payloads, observed_history)) = row_update {
+                                if let Some(payload) = observed_history {
+                                    broadcast(&mut state, Outgoing::ObservedHistoryRows(payload));
+                                }
                                 for payload in payloads {
                                     broadcast(
                                         &mut state,
@@ -1108,7 +1121,7 @@ fn checkpoint_continuation_eligible(
     has_selection: bool,
     search_text: &str,
     has_search_matches: bool,
-    scrollback: usize,
+    _scrollback: usize,
 ) -> bool {
     matches!(mode, "insert" | "normal")
         && !pending
@@ -1116,7 +1129,6 @@ fn checkpoint_continuation_eligible(
         && !has_selection
         && search_text.is_empty()
         && !has_search_matches
-        && scrollback == 0
 }
 
 fn vim_snapshot_payload(
@@ -1371,6 +1383,9 @@ fn broadcast(state: &mut SessionState, message: Outgoing) {
                 Outgoing::RowAttachError(bytes) if client.row_attach => client
                     .sender
                     .try_send(Outgoing::RowAttachError(bytes.clone())),
+                Outgoing::ObservedHistoryRows(bytes) if client.history_rows => client
+                    .sender
+                    .try_send(Outgoing::ObservedHistoryRows(bytes.clone())),
                 Outgoing::VimState(bytes) => {
                     client.sender.try_send(Outgoing::VimState(bytes.clone()))
                 }
@@ -1409,7 +1424,9 @@ fn broadcast(state: &mut SessionState, message: Outgoing) {
                 | Outgoing::BufferOutput(_)
                 | Outgoing::RowCheckpoint(_)
                 | Outgoing::RowUpdate(_)
-                | Outgoing::RowAttachError(_) => Ok(()),
+                | Outgoing::RowAttachError(_)
+                | Outgoing::HistoryRows(_)
+                | Outgoing::ObservedHistoryRows(_) => Ok(()),
                 Outgoing::Close => client.sender.try_send(Outgoing::Close),
             },
         };
@@ -1535,6 +1552,10 @@ fn decode_sequenced_input(kind: u8, payload: Vec<u8>) -> io::Result<(u8, Vec<u8>
     Ok((inner_kind, payload[8..].to_vec(), Some(sequence)))
 }
 
+fn negotiated_history_rows_version(version: Option<u16>) -> Option<u16> {
+    version.filter(|version| *version == 2)
+}
+
 fn attach_client(
     stream: UnixStream,
     mut reader: BufReader<UnixStream>,
@@ -1558,6 +1579,7 @@ fn attach_client(
         .state_revision_version
         .filter(|version| matches!(version, 2 | 3));
     response.resize_ack_version = request.resize_ack_version.filter(|version| *version == 1);
+    response.history_rows_version = negotiated_history_rows_version(request.history_rows_version);
     write_response(&stream, &response)?;
 
     {
@@ -1572,6 +1594,7 @@ fn attach_client(
                 resize_step: request.resize_step.clamp(1, 50),
                 initial_attach: initial_attach_requested(request.initial_attach_version),
                 row_attach: row_attach_requested(request.initial_attach_version),
+                history_rows: negotiated_history_rows_version(request.history_rows_version).is_some(),
                 state_revision_version: request.state_revision_version.unwrap_or(0),
                 pending_checkpoint_id: None,
                 state_sync: matches!(request.state_revision_version, Some(2 | 3)),
@@ -1762,6 +1785,34 @@ fn attach_client(
                 state.history_offsets.insert(buffer, offset);
                 send_buffer_history_snapshots(&mut state, buffer);
                 finish_state_event(&mut state);
+            }
+            ROW_HISTORY_REQUEST if payload.len() == 36 => {
+                let buffer_id = u64::from_be_bytes(payload[0..8].try_into().unwrap());
+                let epoch = u64::from_be_bytes(payload[8..16].try_into().unwrap());
+                let start = u64::from_be_bytes(payload[16..24].try_into().unwrap());
+                let count = u32::from_be_bytes(payload[24..28].try_into().unwrap()) as usize;
+                let request_id = u64::from_be_bytes(payload[28..36].try_into().unwrap());
+                let mut state = lock_state(&session);
+                let can_fetch = state
+                    .clients
+                    .get(&id)
+                    .is_some_and(|client| client.history_rows);
+                let mut rows = if can_fetch {
+                    state.buffers.get_mut(&buffer_id).and_then(|buffer| {
+                        history_row_range(buffer, buffer_id, epoch, start, count, request_id)
+                    })
+                } else {
+                    None
+                };
+                if let (Some(rows), Some(client)) = (rows.as_mut(), state.clients.get(&id)) {
+                    if let Some(payload) = crate::row_state::encode_history_rows(rows) {
+                        if client.sender.try_send(Outgoing::HistoryRows(payload)).is_err() {
+                            client.snapshot_only.store(true, Ordering::Release);
+                            client.refresh_pending.store(true, Ordering::Release);
+                            let _ = client.sender.try_send(Outgoing::Refresh);
+                        }
+                    }
+                }
             }
             NEW_BUFFER if payload.is_empty() => create_buffer(&session),
             CLOSE_BUFFER if payload.is_empty() => close_active_buffer(&session),
@@ -2209,7 +2260,9 @@ fn row_frame_bytes(
     buffer: &mut Buffer,
     id: u64,
     checkpoint: bool,
-) -> Option<(bool, Vec<Vec<u8>>)> {
+    collect_history: bool,
+) -> Option<(bool, Vec<Vec<u8>>, Option<Vec<u8>>)> {
+    let previous_origin = buffer.row_cache.as_ref().map(|frame| frame.origin);
     let screen = buffer.parser.screen_mut();
     let saved_scrollback = screen.scrollback();
     screen.set_scrollback(0);
@@ -2236,7 +2289,203 @@ fn row_frame_bytes(
     if !checkpoint {
         current = changed_row_frame(current, previous.as_ref()?);
     }
-    Some((checkpoint, encode_row_frame_parts(current)?))
+    let payloads = encode_row_frame_parts(current)?;
+    let observed = if collect_history && !checkpoint && !alternate {
+        previous_origin
+            .filter(|origin| *origin < buffer.row_origin)
+            .and_then(|start| {
+                observed_history_payload(
+                    buffer.parser.screen_mut(),
+                    id,
+                    buffer.row_epoch,
+                    start,
+                    buffer.row_origin,
+                )
+            })
+    } else {
+        None
+    };
+    Some((checkpoint, payloads, observed))
+}
+fn estimated_history_row_bytes(screen: &vt100::Screen, row: u16) -> Option<usize> {
+    let cols = usize::from(screen.size().1.get());
+    const CELL_JSON_BOUND: usize = 512;
+    const CELL_CONTENT_ESCAPE_FACTOR: usize = 6;
+    let mut bytes = 256usize;
+    if cols > crate::row_state::MAX_HISTORY_RANGE_BYTES / CELL_JSON_BOUND {
+        return None;
+    }
+    for col in 0..screen.size().1.get() {
+        let cell = screen.cell(row, col)?;
+        bytes = bytes.checked_add(CELL_JSON_BOUND)?;
+        bytes =
+            bytes.checked_add(cell.contents().len().checked_mul(CELL_CONTENT_ESCAPE_FACTOR)?)?;
+        if bytes > crate::row_state::MAX_HISTORY_RANGE_BYTES {
+            return None;
+        }
+    }
+    Some(bytes)
+}
+
+fn extract_history_row(
+    screen: &vt100::Screen,
+    row: u16,
+    id: u64,
+    index: u16,
+) -> Option<crate::row_state::RowRecord> {
+    let cols = screen.size().1.get();
+    let mut cells = Vec::with_capacity(usize::from(cols));
+    for col in 0..cols {
+        let cell = screen.cell(row, col)?;
+        let color = |color| match color {
+            vt100::Color::Default => crate::row_state::ColorRecord::Default,
+            vt100::Color::Idx(value) => crate::row_state::ColorRecord::Indexed(value),
+            vt100::Color::Rgb(red, green, blue) => {
+                crate::row_state::ColorRecord::Rgb(red, green, blue)
+            }
+        };
+        cells.push(crate::row_state::CellRecord {
+            contents: cell.contents().to_owned(),
+            wide: cell.is_wide(),
+            continuation: cell.is_wide_continuation(),
+            foreground: color(cell.fgcolor()),
+            background: color(cell.bgcolor()),
+            bold: cell.bold(),
+            dim: cell.dim(),
+            italic: cell.italic(),
+            underline: cell.underline(),
+            inverse: cell.inverse(),
+        });
+    }
+    Some(crate::row_state::RowRecord {
+        id,
+        index,
+        wrapped: screen.row_wrapped(row),
+        start_col: 0,
+        cells,
+    })
+}
+
+fn observed_history_payload(
+    screen: &mut vt100::Screen,
+    id: u64,
+    epoch: u64,
+    start: u64,
+    end: u64,
+) -> Option<Vec<u8>> {
+    let (_, cols) = screen.size();
+    let mut observed = crate::row_state::ObservedHistoryRows {
+        buffer: id,
+        epoch,
+        start,
+        end,
+        cols: cols.get(),
+        rows: Vec::new(),
+    };
+    if start >= end || screen.alternate_screen() {
+        return crate::row_state::encode_observed_history(&observed);
+    }
+    const HISTORY_ENCODE_BUDGET: usize = crate::row_state::MAX_HISTORY_RANGE_BYTES - 512;
+    let available_start =
+        end.saturating_sub(u64::try_from(screen.scrollback_len()).ok()?);
+    let first = start
+        .max(available_start)
+        .max(end.saturating_sub(crate::row_state::MAX_HISTORY_RANGE_ROWS as u64));
+    let saved_scrollback = screen.scrollback();
+    let mut row_id = first;
+    let mut estimated_bytes = 256usize;
+    while row_id < end && observed.rows.len() < crate::row_state::MAX_HISTORY_RANGE_ROWS {
+        let Ok(offset) = usize::try_from(end - row_id) else {
+            break;
+        };
+        screen.set_scrollback(offset);
+        let Some(row_bytes) = estimated_history_row_bytes(screen, 0) else {
+            break;
+        };
+        let Some(next_bytes) = estimated_bytes.checked_add(row_bytes) else {
+            break;
+        };
+        if next_bytes > HISTORY_ENCODE_BUDGET {
+            break;
+        }
+        let index = observed.rows.len() as u16;
+        let Some(row) = extract_history_row(screen, 0, row_id, index) else {
+            break;
+        };
+        observed.rows.push(row);
+        estimated_bytes = next_bytes;
+        row_id = row_id.saturating_add(1);
+    }
+    screen.set_scrollback(saved_scrollback);
+    crate::row_state::encode_observed_history(&observed)
+}
+
+fn history_row_range(
+    buffer: &mut Buffer,
+    id: u64,
+    requested_epoch: u64,
+    requested_start: u64,
+    requested_count: usize,
+    request_id: u64,
+) -> Option<crate::row_state::HistoryRows> {
+    let current_epoch = buffer.row_epoch;
+    let current_origin = buffer.row_origin;
+    let screen = buffer.parser.screen_mut();
+    let (rows, cols) = screen.size();
+    let available_start =
+        current_origin.saturating_sub(u64::try_from(screen.scrollback_len()).ok()?);
+    let mut result = crate::row_state::HistoryRows {
+        buffer: id,
+        request_id,
+        epoch: current_epoch,
+        start: requested_start,
+        available_start,
+        cols: cols.get(),
+        rows: Vec::new(),
+    };
+    if requested_epoch != current_epoch
+        || screen.alternate_screen()
+        || requested_count == 0
+        || requested_count > crate::row_state::MAX_HISTORY_RANGE_ROWS
+        || requested_start >= current_origin
+    {
+        return Some(result);
+    }
+    let start = requested_start.max(available_start);
+    let end = requested_start
+        .checked_add(requested_count as u64)?
+        .min(current_origin);
+    if start >= end {
+        return Some(result);
+    }
+    result.start = start;
+    let fetch_count = usize::try_from(end - start).ok()?.min(usize::from(rows.get()));
+    let scrollback = usize::try_from(current_origin - start).ok()?;
+    let saved_scrollback = screen.scrollback();
+    screen.set_scrollback(scrollback);
+    let mut estimated_bytes = 0usize;
+    for index in 0..fetch_count {
+        let Ok(row_index) = u16::try_from(index) else {
+            break;
+        };
+        let Some(row_bytes) = estimated_history_row_bytes(screen, row_index) else {
+            break;
+        };
+        let Some(next_bytes) = estimated_bytes.checked_add(row_bytes) else {
+            break;
+        };
+        if next_bytes > crate::row_state::MAX_HISTORY_RANGE_BYTES {
+            break;
+        }
+        let row_id = start.saturating_add(index as u64);
+        let Some(row) = extract_history_row(screen, row_index, row_id, row_index) else {
+            break;
+        };
+        result.rows.push(row);
+        estimated_bytes = next_bytes;
+    }
+    screen.set_scrollback(saved_scrollback);
+    Some(result)
 }
 fn send_visible_buffer_snapshots(state: &mut SessionState) {
     let snapshots: Vec<_> = state
@@ -2258,7 +2507,7 @@ fn send_visible_buffer_snapshots(state: &mut SessionState) {
                     contents.extend_from_slice(b"\x1b[?2004h");
                 }
                 screen.set_scrollback(saved_scrollback);
-(id, rows.get(), cols.get(), contents, row_frame_bytes(buffer, id, true))
+                (id, rows.get(), cols.get(), contents, row_frame_bytes(buffer, id, true, false))
             })
         })
         .collect();
@@ -2285,7 +2534,7 @@ fn send_visible_buffer_snapshots(state: &mut SessionState) {
             offset = end;
             first = false;
         }
-        if let Some((_, payloads)) = row_frame {
+        if let Some((_, payloads, _)) = row_frame {
             for payload in payloads {
                 broadcast(state, Outgoing::RowCheckpoint(payload));
             }
@@ -2582,8 +2831,10 @@ fn write_message(stream: &mut UnixStream, message: Outgoing) -> io::Result<()> {
         Outgoing::BufferSnapshot(bytes) => write_frame(stream, BUFFER_SNAPSHOT, &bytes),
         Outgoing::BufferOutput(bytes) => write_frame(stream, BUFFER_OUTPUT, &bytes),
         Outgoing::RowCheckpoint(bytes) => write_frame(stream, ROW_CHECKPOINT, &bytes),
+        Outgoing::HistoryRows(bytes) => write_frame(stream, ROW_HISTORY_RESPONSE, &bytes),
         Outgoing::RowUpdate(bytes) => write_frame(stream, ROW_UPDATE, &bytes),
         Outgoing::RowAttachError(bytes) => write_frame(stream, ROW_ATTACH_ERROR, &bytes),
+        Outgoing::ObservedHistoryRows(bytes) => write_frame(stream, ROW_HISTORY_OBSERVED, &bytes),
         Outgoing::Yank(bytes) => write_frame(stream, YANK, &bytes),
         Outgoing::InputAck(sequence, revision, true) => {
             let mut payload = [0; 16];
@@ -2753,7 +3004,7 @@ fn recovery_snapshot(state: &mut SessionState, client_id: u64) -> Vec<Outgoing> 
             contents.extend_from_slice(b"\x1b[?2004h");
         }
         screen.set_scrollback(saved_scrollback);
-        let row_frame = row_frame_bytes(buffer, buffer_id, true);
+        let row_frame = row_frame_bytes(buffer, buffer_id, true, false);
         let mut offset = 0;
         let mut first = true;
         loop {
@@ -2777,7 +3028,7 @@ fn recovery_snapshot(state: &mut SessionState, client_id: u64) -> Vec<Outgoing> 
             first = false;
         }
         if row_attach {
-            if let Some((_, payloads)) = row_frame {
+            if let Some((_, payloads, _)) = row_frame {
                 messages.extend(payloads.into_iter().map(Outgoing::RowCheckpoint));
             } else {
                 messages.push(Outgoing::RowAttachError(
@@ -2993,6 +3244,7 @@ fn identity_response(name: &str) -> Response {
         initial_attach_version: Some(1),
         state_revision_version: Some(2),
         resize_ack_version: Some(1),
+        history_rows_version: None,
     }
 }
 
@@ -3009,6 +3261,7 @@ fn error_response(error: &str) -> Response {
         initial_attach_version: Some(1),
         state_revision_version: None,
         resize_ack_version: None,
+        history_rows_version: None,
     }
 }
 
@@ -3118,6 +3371,38 @@ mod history_tests {
             renderer.test_row_screen(1).unwrap().cells.iter().map(|row| row.id).collect::<Vec<_>>(),
             vec![2_u64, 3, 4]
         );
+    }
+    #[test]
+    fn batched_scroll_sends_final_retained_departed_row() {
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU16::new(8).unwrap(),
+            10,
+        );
+        parser.process(b"a\r\nb\r\nc");
+        let end = u64::try_from(parser.screen().scrollback_len()).unwrap();
+        assert!(end > 0);
+        let payload =
+            observed_history_payload(parser.screen_mut(), 7, 3, 0, end).unwrap();
+        let observed = crate::row_state::decode_observed_history(&payload).unwrap();
+        assert_eq!((observed.start, observed.end), (0, end));
+        assert!(observed.rows.iter().any(|row| {
+            row.cells
+                .iter()
+                .any(|cell| cell.contents.contains('a'))
+        }));
+    }
+    #[test]
+    fn oversized_observed_history_is_rejected_before_row_allocation() {
+        let cols = NonZeroU16::new(60_000).unwrap();
+        let mut parser = vt100::Parser::new(NonZeroU16::new(2).unwrap(), cols, 4);
+        parser.process(b"first\r\nsecond\r\n");
+        let end = u64::try_from(parser.screen().scrollback_len()).unwrap();
+        assert!(end > 0);
+        let payload = observed_history_payload(parser.screen_mut(), 7, 3, 0, end).unwrap();
+        assert!(payload.len() <= crate::row_state::MAX_HISTORY_RANGE_BYTES);
+        let observed = crate::row_state::decode_observed_history(&payload).unwrap();
+        assert!(observed.rows.is_empty());
     }
 
     #[test]
@@ -3812,6 +4097,7 @@ mod history_tests {
             resize_step: 5,
             initial_attach: false,
             row_attach: false,
+            history_rows: false,
             state_sync,
             state_revision_version: if state_sync { 2 } else { 0 },
             pending_checkpoint_id: None,
@@ -3859,7 +4145,7 @@ mod history_tests {
         let (row_stream, _row_peer) = UnixStream::pair().unwrap();
         let (legacy_sender, legacy_receiver) = mpsc::sync_channel(4);
         let (row_sender, row_receiver) = mpsc::sync_channel(4);
-        let make_client = |sender, stream, row_attach| Client {
+        let make_client = |sender, stream, row_attach, history_rows| Client {
             sender,
             stream,
             rows: 24,
@@ -3867,6 +4153,7 @@ mod history_tests {
             resize_step: 5,
             initial_attach: row_attach,
             row_attach,
+            history_rows,
             state_sync: false,
             state_revision_version: 0,
             pending_checkpoint_id: None,
@@ -3880,8 +4167,8 @@ mod history_tests {
         };
         let mut state = SessionState {
             clients: HashMap::from([
-                (1, make_client(legacy_sender, legacy_stream, false)),
-                (2, make_client(row_sender, row_stream, true)),
+                (1, make_client(legacy_sender, legacy_stream, false, false)),
+                (2, make_client(row_sender, row_stream, true, true)),
             ]),
             buffers: HashMap::new(),
             buffer_names: HashMap::new(),
@@ -3911,6 +4198,12 @@ mod history_tests {
             Ok(Outgoing::RowCheckpoint(bytes)) if bytes.as_slice() == b"rows"
         ));
         assert!(row_receiver.try_recv().is_err());
+        broadcast(&mut state, Outgoing::ObservedHistoryRows(b"history".to_vec()));
+        assert!(legacy_receiver.try_recv().is_err());
+        assert!(matches!(
+            row_receiver.try_recv(),
+            Ok(Outgoing::ObservedHistoryRows(bytes)) if bytes.as_slice() == b"history"
+        ));
     }
     #[test]
     fn state_revision_precedes_updates_and_acknowledges_same_boundary() {
@@ -3927,6 +4220,7 @@ mod history_tests {
                 resize_step: 5,
                 initial_attach: false,
                 row_attach: false,
+                history_rows: false,
                 state_sync: true,
                 state_revision_version: 2,
                 pending_checkpoint_id: None,
@@ -3997,6 +4291,7 @@ mod history_tests {
                 resize_step: 5,
                 initial_attach: false,
                 row_attach: false,
+                history_rows: false,
                 state_sync: true,
                 state_revision_version: 3,
                 pending_checkpoint_id: Some(77),
@@ -4053,6 +4348,17 @@ mod history_tests {
         assert_eq!(response.state_revision_version, None);
     }
     #[test]
+    fn history_rows_capability_requires_matching_request_protocol() {
+        let legacy: Request = serde_json::from_str(r#"{"op":"attach","name":"s"}"#).unwrap();
+        assert_eq!(negotiated_history_rows_version(legacy.history_rows_version), None);
+        assert_eq!(negotiated_history_rows_version(Some(1)), None);
+        assert_eq!(negotiated_history_rows_version(Some(2)), Some(2));
+        let mut response = identity_response("s");
+        assert_eq!(response.history_rows_version, None);
+        response.history_rows_version = negotiated_history_rows_version(Some(2));
+        assert_eq!(response.history_rows_version, Some(2));
+    }
+    #[test]
     fn initial_attach_negotiation_is_optional_and_versioned() {
         let legacy: Request = serde_json::from_str(r#"{"op":"attach","name":"s"}"#).unwrap();
         assert_eq!(legacy.initial_attach_version, None);
@@ -4079,20 +4385,38 @@ mod history_tests {
         assert!(checkpoint_continuation_eligible(
             "normal", false, false, false, "", false, 0
         ));
-        for (mode, pending, app_control, selection, search, matches, scrollback) in [
-            ("normal", true, false, false, "", false, 0),
-            ("insert", false, true, false, "", false, 0),
-            ("normal", false, false, true, "", false, 0),
-            ("normal", false, false, false, "", true, 0),
-            ("normal", false, false, false, "", false, 1),
-            ("normal", false, false, false, "unmatched query", false, 0),
-            ("visual", false, false, false, "", false, 0),
-            ("search", false, false, false, "", false, 0),
+        for (mode, pending, app_control, selection, search, matches) in [
+            ("normal", true, false, false, "", false),
+            ("insert", false, true, false, "", false),
+            ("normal", false, false, true, "", false),
+            ("normal", false, false, false, "", true),
+            ("normal", false, false, false, "unmatched query", false),
+            ("visual", false, false, false, "", false),
+            ("search", false, false, false, "", false),
         ] {
             assert!(!checkpoint_continuation_eligible(
-                mode, pending, app_control, selection, search, matches, scrollback
+                mode, pending, app_control, selection, search, matches, 0
             ));
         }
+    }
+    #[test]
+    fn scrolled_server_checkpoint_remains_continuation_eligible() {
+        use std::num::NonZeroU16;
+
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU16::new(12).unwrap(),
+            20,
+        );
+        parser.process(b"one\r\ntwo\r\nthree");
+        let screen = parser.screen_mut();
+        assert!(screen.scrollback_len() > 0);
+        screen.set_scrollback(1);
+        let scrollback = screen.scrollback();
+        assert_eq!(scrollback, 1);
+        assert!(checkpoint_continuation_eligible(
+            "normal", false, false, false, "", false, scrollback
+        ));
     }
 
     #[test]
@@ -4486,6 +4810,7 @@ mod history_tests {
                 resize_step: 5,
                 initial_attach: false,
                 row_attach: false,
+                history_rows: false,
                 state_sync: false,
                 state_revision_version: 0,
                 pending_checkpoint_id: None,
@@ -4550,6 +4875,7 @@ mod history_tests {
                 resize_step: 5,
                 initial_attach: false,
                 row_attach: false,
+                history_rows: false,
                 state_sync: false,
                 state_revision_version: 0,
                 pending_checkpoint_id: None,
@@ -4638,6 +4964,7 @@ mod history_tests {
                 resize_step: 5,
                 initial_attach: false,
                 row_attach: false,
+                history_rows: false,
                 state_sync: false,
                 state_revision_version: 0,
                 pending_checkpoint_id: None,
@@ -4689,6 +5016,7 @@ mod history_tests {
                 resize_step: 5,
                 initial_attach: false,
                 row_attach: false,
+                history_rows: false,
                 state_sync: false,
                 state_revision_version: 0,
                 pending_checkpoint_id: None,

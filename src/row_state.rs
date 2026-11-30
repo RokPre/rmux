@@ -83,6 +83,99 @@ pub(crate) struct RowRecord {
     #[serde(rename = "c")]
     pub(crate) cells: Vec<CellRecord>,
 }
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct HistoryRows {
+    pub(crate) buffer: u64,
+    pub(crate) epoch: u64,
+    pub(crate) start: u64,
+    pub(crate) request_id: u64,
+    pub(crate) available_start: u64,
+    pub(crate) cols: u16,
+    pub(crate) rows: Vec<RowRecord>,
+}
+
+pub(crate) const MAX_HISTORY_RANGE_ROWS: usize = 256;
+pub(crate) const MAX_HISTORY_RANGE_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn encode_history_rows(rows: &HistoryRows) -> Option<Vec<u8>> {
+    if rows.cols == 0
+        || rows.rows.len() > MAX_HISTORY_RANGE_ROWS
+        || rows.rows.iter().enumerate().any(|(index, row)| {
+            row.id != rows.start.checked_add(index as u64).unwrap_or(u64::MAX)
+                || row.start_col != 0
+                || row.cells.len() != usize::from(rows.cols)
+        })
+    {
+        return None;
+    }
+    let bytes = serde_json::to_vec(rows).ok()?;
+    (bytes.len() <= MAX_HISTORY_RANGE_BYTES).then_some(bytes)
+}
+
+pub(crate) fn decode_history_rows(bytes: &[u8]) -> Option<HistoryRows> {
+    if bytes.len() > MAX_HISTORY_RANGE_BYTES {
+        return None;
+    }
+    let rows: HistoryRows = serde_json::from_slice(bytes).ok()?;
+    if rows.cols == 0
+        || rows.rows.len() > MAX_HISTORY_RANGE_ROWS
+        || rows
+            .rows
+            .iter()
+            .any(|row| row.start_col != 0 || row.cells.len() != usize::from(rows.cols))
+    {
+        return None;
+    }
+    Some(rows)
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct ObservedHistoryRows {
+    pub(crate) buffer: u64,
+    pub(crate) epoch: u64,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) cols: u16,
+    pub(crate) rows: Vec<RowRecord>,
+}
+
+pub(crate) fn encode_observed_history(rows: &ObservedHistoryRows) -> Option<Vec<u8>> {
+    if rows.cols == 0
+        || rows.start > rows.end
+        || rows.rows.len() > MAX_HISTORY_RANGE_ROWS
+        || rows.rows.windows(2).any(|pair| pair[0].id >= pair[1].id)
+        || rows.rows.iter().any(|row| {
+            row.id < rows.start
+                || row.id >= rows.end
+                || row.start_col != 0
+                || row.cells.len() != usize::from(rows.cols)
+        })
+    {
+        return None;
+    }
+    let bytes = serde_json::to_vec(rows).ok()?;
+    (bytes.len() <= MAX_HISTORY_RANGE_BYTES).then_some(bytes)
+}
+
+pub(crate) fn decode_observed_history(bytes: &[u8]) -> Option<ObservedHistoryRows> {
+    if bytes.len() > MAX_HISTORY_RANGE_BYTES {
+        return None;
+    }
+    let rows: ObservedHistoryRows = serde_json::from_slice(bytes).ok()?;
+    if rows.cols == 0
+        || rows.start > rows.end
+        || rows.rows.len() > MAX_HISTORY_RANGE_ROWS
+        || rows.rows.windows(2).any(|pair| pair[0].id >= pair[1].id)
+        || rows.rows.iter().any(|row| {
+            row.id < rows.start
+                || row.id >= rows.end
+                || row.start_col != 0
+                || row.cells.len() != usize::from(rows.cols)
+        })
+    {
+        return None;
+    }
+    Some(rows)
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct CellRecord {

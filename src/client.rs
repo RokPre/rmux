@@ -455,6 +455,7 @@ pub(crate) fn attach_socket_cancellable(
             initial_attach_version: Some(2),
             state_revision_version: Some(3),
             resize_ack_version: Some(1),
+            history_rows_version: Some(2),
         },
     )?;
     let mut reader = std::io::BufReader::new(writer.try_clone()?);
@@ -473,6 +474,7 @@ pub(crate) fn attach_socket_cancellable(
     let initial_attach_negotiated = response.initial_attach_version == Some(2);
     let state_revision_negotiated = matches!(response.state_revision_version, Some(2 | 3));
     let checkpoint_request_ids_negotiated = response.state_revision_version == Some(3);
+    let history_rows_negotiated = response.history_rows_version == Some(2);
     let resize_ack_negotiated = response.resize_ack_version == Some(1);
 
     let _raw_mode = RawMode::enable()?;
@@ -494,6 +496,7 @@ pub(crate) fn attach_socket_cancellable(
     let mut input_buffer = [0u8; 16 * 1024];
     let mut renderer = Renderer::with_config(config.clone());
     renderer.set_checkpoint_request_ids_supported(checkpoint_request_ids_negotiated);
+    renderer.set_history_rows_supported(history_rows_negotiated);
     let mut pending_state_frames = Vec::new();
     let mut pending_state_bytes = 0;
     let mut input_decoder = InputDecoder::configured(&config);
@@ -623,9 +626,21 @@ pub(crate) fn attach_socket_cancellable(
                     | INITIAL_CHECKPOINT
                     | crate::server::ROW_CHECKPOINT
                     | crate::server::ROW_UPDATE
+                    | crate::server::ROW_HISTORY_OBSERVED
                     | WINDOW_STATE,
                     _,
                 )) if suspend_state_frames => {}
+                Some((crate::server::ROW_HISTORY_RESPONSE, bytes)) => {
+                    renderer.apply_frame(crate::server::ROW_HISTORY_RESPONSE, &bytes)?;
+                    renderer.draw(&mut output, last_size.0, last_size.1)?;
+                    if let Some(request) = renderer.take_history_fetch_request() {
+                        write_frame(
+                            &mut writer,
+                            crate::server::ROW_HISTORY_REQUEST,
+                            &request,
+                        )?;
+                    }
+                }
                 Some((STATE_CHECKPOINT_START, bytes))
                     if state_revision_negotiated
                         && (bytes.is_empty()
@@ -649,6 +664,7 @@ pub(crate) fn attach_socket_cancellable(
                     | INITIAL_CHECKPOINT
                     | crate::server::ROW_CHECKPOINT
                     | crate::server::ROW_UPDATE
+                    | crate::server::ROW_HISTORY_OBSERVED
                     | WINDOW_STATE),
                     bytes,
                 )) if (!matches!(
@@ -831,6 +847,7 @@ pub(crate) fn attach_socket_cancellable(
                         let resize_fallback =
                             std::mem::take(&mut resize_fallback_after_checkpoint);
                         let resync_requested = renderer.take_prediction_resync_request();
+                        renderer.restart_history_fetch_after_checkpoint();
                         if resize_fallback {
                             renderer.allow_ordered_resize_checkpoint_fallback();
                             request_state_resync(&mut writer, &mut renderer)?;
@@ -839,6 +856,12 @@ pub(crate) fn attach_socket_cancellable(
                                 && renderer.cursor_prediction_suspended())
                         {
                             request_state_resync(&mut writer, &mut renderer)?;
+                        } else if let Some(request) = renderer.take_history_fetch_request() {
+                            write_frame(
+                                &mut writer,
+                                crate::server::ROW_HISTORY_REQUEST,
+                                &request,
+                            )?;
                         }
                         prediction_resync_after_checkpoint = false;
                         if row_render_pending {
@@ -1212,6 +1235,9 @@ fn predict_cursor_input(
     }
     if renderer.take_prediction_resync_request() {
         request_state_resync(server, renderer)?;
+    }
+    if let Some(payload) = renderer.take_history_fetch_request() {
+        write_frame(server, crate::server::ROW_HISTORY_REQUEST, &payload)?;
     }
     Ok(())
 }

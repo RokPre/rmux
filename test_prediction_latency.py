@@ -153,9 +153,14 @@ class PredictionLatency(unittest.TestCase):
     def _start_session(self):
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        if self._testMethodName == "test_lazy_history_prediction_fetches_once_and_reconciles":
+            history = b"".join(f"HISTORY-{row:03d}\r\n".encode() for row in range(64))
+            initial_output = history + b"\x1b[2J\x1b[Habcdef\x1b[H"
+        else:
+            initial_output = b"abcdef\x1b[H"
         app = (
             "import os,select,tty; "
-            "os.write(1,b'abcdef\\x1b[H'); tty.setraw(0); "
+            f"os.write(1,{initial_output!r}); tty.setraw(0); "
             f"open({str(self.ready_file)!r},'w').close(); "
             "exec(\"while True:\\n"
             " r,_,_=select.select([0],[],[],0.05)\\n"
@@ -472,6 +477,53 @@ class PredictionLatency(unittest.TestCase):
                       "insert-mode input did not reach the application's PTY")
         self.assertEqual(self.capture.read_bytes(), b"Z",
                          "normal-mode cursor keys were duplicated to the application's PTY")
+
+    def test_lazy_history_prediction_fetches_once_and_reconciles(self):
+        # Retained numbered rows predate this target attach. The first upward
+        # motion misses the local row cache; after its fetch, another k must
+        # render from that cache while server-to-client traffic is paused.
+        initial_row = self.latest_state()["cursor_row"]
+        initial_cursor = self.terminal.cursor_events[-1]
+        self.target_input(b"\x1bp")
+        self.wait_for(lambda: self.latest_state().get("mode") == "normal",
+                      "prediction toggle disturbed normal mode")
+        with self.condition:
+            initial_output = self.output_bytes
+        self.set_gate(False)
+        self.target_input(b"k")
+        self.wait_for(
+            lambda: self.latest_state().get("cursor_row") == initial_row - 1,
+            "server did not process the cold-history motion exactly once",
+        )
+        self.assertEqual(self.terminal.cursor_events[-1], initial_cursor,
+                         "cold-history fallback moved before server-to-client release")
+        self.set_gate(True)
+        self.wait_for(lambda: b"HISTORY-040" in self.terminal.data,
+                      "fetched retained history was not visible in the target output")
+        fetched_row = self.latest_state()["cursor_row"]
+        with self.condition:
+            cached_output = self.output_bytes
+        self.set_gate(False)
+        self.target_input(b"k")
+        self.wait_for(
+            lambda: self.output_bytes > cached_output,
+            "cached-history motion did not render before server reply release",
+        )
+        self.wait_for(
+            lambda: self.latest_state().get("cursor_row") == fetched_row - 1,
+            "server did not process the cached-history motion exactly once",
+        )
+        with self.condition:
+            predicted_output = self.output_bytes
+        self.set_gate(True)
+        self.wait_for(lambda: self.output_bytes > predicted_output,
+                      "cached-history authoritative reply did not reconcile")
+        self.assertEqual(self.latest_state()["cursor_row"], fetched_row - 1,
+                         "cached-history prediction was duplicated or rewound")
+        self.assertFalse(self.capture.exists() and self.capture.read_bytes(),
+                         "normal-mode history motions leaked to the application's PTY")
+
+
 
 
 if __name__ == "__main__":
