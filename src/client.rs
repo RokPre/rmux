@@ -9,15 +9,102 @@ use crate::Request;
 use crate::input::{InputAction, InputDecoder};
 use crate::render::{BUFFER_OUTPUT, BUFFER_SNAPSHOT, Renderer, VIM_CURSOR_STATE, VIM_STATE};
 use crate::runtime::{SessionPaths, write_request};
+#[cfg(test)]
+use crate::server::read_frame;
 use crate::server::{
     CLOSE, HISTORY_SNAPSHOT, HISTORY_VIEW, INPUT, INPUT_ACK, INPUT_SYNC, RENAME_BUFFER, RESIZE,
-    VIM_FLUSH_SYNC, VIM_KEY, VIM_KEY_SYNC, WINDOW_STATE, YANK, read_frame, write_frame,
+    VIM_FLUSH_SYNC, VIM_KEY, VIM_KEY_SYNC, WINDOW_STATE, YANK, write_frame,
     INITIAL_CHECKPOINT, STATE_CHECKPOINT_END, STATE_CHECKPOINT_START, STATE_EVENT_END, STATE_RESYNC,
     STATE_REVISION,
 };
 
 const PROMPT_ESCAPE_TIMEOUT: Duration = Duration::from_millis(40);
 const PROMPT_KEYS: &[&[u8]] = &[b"\x1b\x7f", b"\x1b\x08", b"\x1b[1;5D", b"\x1b[1;5C"];
+const CLIENT_MAX_FRAME_SIZE: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct IncrementalFrameReader {
+    header: [u8; 5],
+    header_len: usize,
+    payload_len: Option<usize>,
+    payload: Vec<u8>,
+    eof: bool,
+}
+
+impl IncrementalFrameReader {
+    fn frame_ready(&self) -> bool {
+        self.payload_len.is_some_and(|length| self.payload.len() == length)
+    }
+
+    fn is_eof(&self) -> bool {
+        self.eof
+    }
+
+    fn read_available(&mut self, reader: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> {
+        if self.frame_ready() {
+            return Ok(Some(self.take_frame()));
+        }
+
+        let remaining = if self.header_len < self.header.len() {
+            self.header.len() - self.header_len
+        } else {
+            self.payload_len.unwrap() - self.payload.len()
+        };
+        let mut received = [0; 64 * 1024];
+        let read_len = remaining.min(received.len());
+        let count = match reader.read(&mut received[..read_len]) {
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if count == 0 {
+            self.eof = true;
+            if self.header_len < self.header.len() {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete frame payload",
+            ));
+        }
+
+        if self.header_len < self.header.len() {
+            let header_count = count.min(self.header.len() - self.header_len);
+            self.header[self.header_len..self.header_len + header_count]
+                .copy_from_slice(&received[..header_count]);
+            self.header_len += header_count;
+            if self.header_len == self.header.len() {
+                let length = u32::from_be_bytes(self.header[1..].try_into().unwrap()) as usize;
+                if length > CLIENT_MAX_FRAME_SIZE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "frame is too large",
+                    ));
+                }
+                self.payload = Vec::with_capacity(length);
+                self.payload_len = Some(length);
+                self.payload.extend_from_slice(&received[header_count..count]);
+            }
+        } else {
+            self.payload.extend_from_slice(&received[..count]);
+        }
+
+        if self.frame_ready() {
+            Ok(Some(self.take_frame()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn take_frame(&mut self) -> (u8, Vec<u8>) {
+        let kind = self.header[0];
+        self.header_len = 0;
+        self.payload_len = None;
+        (kind, std::mem::take(&mut self.payload))
+    }
+}
+
 
 struct RawMode;
 struct TerminalScreen;
@@ -546,6 +633,7 @@ pub(crate) fn attach_socket_cancellable(
     let stdin = io::stdin();
     let stdin_fd = stdin.as_raw_fd();
     let server_fd = reader.get_ref().as_raw_fd();
+    let mut frame_reader = IncrementalFrameReader::default();
     let stdout = io::stdout();
     let mut output = stdout.lock();
     let mut input = stdin.lock();
@@ -625,7 +713,8 @@ pub(crate) fn attach_socket_cancellable(
             timeout =
                 timeout.min(PROMPT_ESCAPE_TIMEOUT.saturating_sub(now.duration_since(started)));
         }
-        let server_data_buffered = !reader.buffer().is_empty();
+        let server_data_buffered =
+            frame_reader.frame_ready() || !reader.buffer().is_empty();
         let timeout = if server_data_buffered {
             0
         } else {
@@ -674,133 +763,124 @@ pub(crate) fn attach_socket_cancellable(
             vim_escape_started = ends_with_unpaired_escape(raw_input, vim_escape_started.is_some())
                 .then(Instant::now);
         }
-        if descriptors[1].revents & libc::POLLIN != 0 || !reader.buffer().is_empty() {
+        let server_revents = descriptors[1].revents;
+        if server_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+            || frame_reader.frame_ready()
+            || !reader.buffer().is_empty()
+        {
             let suspend_state_frames = input_sequence.state_revision.suspends_state_frames();
-            match read_frame(&mut reader)? {
-                Some((
-                    BUFFER_SNAPSHOT
-                    | BUFFER_OUTPUT
-                    | HISTORY_SNAPSHOT
-                    | VIM_STATE
-                    | VIM_CURSOR_STATE
-                    | INITIAL_CHECKPOINT
-                    | crate::server::ROW_CHECKPOINT
-                    | crate::server::ROW_UPDATE
-                    | crate::server::ROW_HISTORY_OBSERVED
-                    | WINDOW_STATE,
-                    _,
-                )) if suspend_state_frames => {}
-                Some((crate::server::ROW_HISTORY_RESPONSE, bytes)) => {
-                    renderer.apply_frame(crate::server::ROW_HISTORY_RESPONSE, &bytes)?;
-                    renderer.draw(&mut output, last_size.0, last_size.1)?;
-                    if let Some(request) = renderer.take_history_fetch_request() {
-                        write_frame(
-                            &mut writer,
-                            crate::server::ROW_HISTORY_REQUEST,
-                            &request,
-                        )?;
+            if let Some((kind, bytes)) = frame_reader.read_available(&mut reader)? {
+                match (kind, bytes) {
+                    (
+                        BUFFER_SNAPSHOT
+                        | BUFFER_OUTPUT
+                        | HISTORY_SNAPSHOT
+                        | VIM_STATE
+                        | VIM_CURSOR_STATE
+                        | INITIAL_CHECKPOINT
+                        | crate::server::ROW_CHECKPOINT
+                        | crate::server::ROW_UPDATE
+                        | crate::server::ROW_HISTORY_OBSERVED
+                        | WINDOW_STATE,
+                        _,
+                    ) if suspend_state_frames => {}
+                    (crate::server::ROW_HISTORY_RESPONSE, bytes) => {
+                        renderer.apply_frame(crate::server::ROW_HISTORY_RESPONSE, &bytes)?;
+                        renderer.draw(&mut output, last_size.0, last_size.1)?;
+                        if let Some(request) = renderer.take_history_fetch_request() {
+                            write_frame(
+                                &mut writer,
+                                crate::server::ROW_HISTORY_REQUEST,
+                                &request,
+                            )?;
+                        }
                     }
-                }
-                Some((STATE_CHECKPOINT_START, bytes))
-                    if state_revision_negotiated
-                        && (bytes.is_empty()
-                            || (checkpoint_request_ids_negotiated && bytes.len() == 8)) =>
-                {
-                    pending_state_frames.clear();
-                    pending_state_bytes = 0;
-                    renderer.clear_pending_row_frames();
-                    renderer.clear_cursor_predictions();
-                    renderer.start_cursor_prediction_checkpoint_for_payload(&bytes);
-                    state_checkpoint_pending = true;
-                    row_render_pending |= initial_attach_supported;
-                    input_sequence.state_revision.checkpoint_start();
-                }
-                Some((
-                    kind @ (BUFFER_SNAPSHOT
-                    | BUFFER_OUTPUT
-                    | HISTORY_SNAPSHOT
-                    | VIM_STATE
-                    | VIM_CURSOR_STATE
-                    | INITIAL_CHECKPOINT
-                    | crate::server::ROW_CHECKPOINT
-                    | crate::server::ROW_UPDATE
-                    | crate::server::ROW_HISTORY_OBSERVED
-                    | WINDOW_STATE),
-                    bytes,
-                )) if (!matches!(
-                    kind,
-                    crate::server::ROW_CHECKPOINT | crate::server::ROW_UPDATE
-                ) || initial_attach_negotiated) =>
-                {
-                    if !stage_state_frame(
-                        &mut renderer,
-                        &mut pending_state_frames,
-                        &mut pending_state_bytes,
-                        state_revision_negotiated,
-                        kind,
-                        bytes,
-                    )? {
-                        let checkpoint_overflow = state_checkpoint_pending;
+                    (STATE_CHECKPOINT_START, bytes)
+                        if state_revision_negotiated
+                            && (bytes.is_empty()
+                                || (checkpoint_request_ids_negotiated && bytes.len() == 8)) =>
+                    {
                         pending_state_frames.clear();
                         pending_state_bytes = 0;
                         renderer.clear_pending_row_frames();
-                        renderer.reject_uncommitted_prediction_state();
-                        if !checkpoint_overflow {
+                        renderer.clear_cursor_predictions();
+                        renderer.start_cursor_prediction_checkpoint_for_payload(&bytes);
+                        state_checkpoint_pending = true;
+                        row_render_pending |= initial_attach_supported;
+                        input_sequence.state_revision.checkpoint_start();
+                    }
+                    (
+                        kind @ (BUFFER_SNAPSHOT
+                        | BUFFER_OUTPUT
+                        | HISTORY_SNAPSHOT
+                        | VIM_STATE
+                        | VIM_CURSOR_STATE
+                        | INITIAL_CHECKPOINT
+                        | crate::server::ROW_CHECKPOINT
+                        | crate::server::ROW_UPDATE
+                        | crate::server::ROW_HISTORY_OBSERVED
+                        | WINDOW_STATE),
+                        bytes,
+                    ) if (!matches!(
+                        kind,
+                        crate::server::ROW_CHECKPOINT | crate::server::ROW_UPDATE
+                    ) || initial_attach_negotiated) =>
+                    {
+                        if !stage_state_frame(
+                            &mut renderer,
+                            &mut pending_state_frames,
+                            &mut pending_state_bytes,
+                            state_revision_negotiated,
+                            kind,
+                            bytes,
+                        )? {
+                            let checkpoint_overflow = state_checkpoint_pending;
+                            pending_state_frames.clear();
+                            pending_state_bytes = 0;
+                            renderer.clear_pending_row_frames();
+                            renderer.reject_uncommitted_prediction_state();
+                            if !checkpoint_overflow {
+                                renderer.draw(&mut output, last_size.0, last_size.1)?;
+                            }
+                            if checkpoint_overflow {
+                                return Err(io::Error::other(
+                                    "authoritative checkpoint exceeds 128 MiB client staging limit",
+                                ));
+                            }
+                            input_sequence.state_revision.reject_uncommitted_event();
+                            state_checkpoint_pending = false;
+                            request_state_resync(&mut writer, &mut renderer)?;
+                        } else if state_revision_negotiated {
+                            row_render_pending = true;
+                        } else {
                             renderer.draw(&mut output, last_size.0, last_size.1)?;
                         }
-                        if checkpoint_overflow {
-                            return Err(io::Error::other(
-                                "authoritative checkpoint exceeds 128 MiB client staging limit",
-                            ));
-                        }
-                        input_sequence.state_revision.reject_uncommitted_event();
-                        state_checkpoint_pending = false;
-                        request_state_resync(&mut writer, &mut renderer)?;
-                    } else if state_revision_negotiated {
-                        row_render_pending = true;
-                    } else {
-                        renderer.draw(&mut output, last_size.0, last_size.1)?;
                     }
-                }
-                Some((YANK, bytes)) => report_yank(&bytes, &mut output, last_size),
-                Some((INPUT_ACK, bytes)) if state_revision_negotiated && bytes.len() == 16 => {
-                    let sequence = u64::from_be_bytes(bytes[..8].try_into().unwrap());
-                    let revision = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
-                    let fenced = if state_checkpoint_pending {
-                        input_sequence.checkpoint_ack = Some((sequence, revision));
-                        input_sequence.acknowledged = sequence.min(input_sequence.sent);
-                        input_sequence.acknowledged_revision = Some(revision);
-                        None
-                    } else {
-                        input_sequence.acknowledge(sequence, Some(revision))
-                    };
-                    let overlay_changed = if let Some((sequence, revision)) = fenced {
-                        renderer.acknowledge_cursor_prediction(sequence, revision)
-                    } else if !input_sequence.causal {
-                        renderer.acknowledge_cursor_prediction(
-                            input_sequence.acknowledged,
-                            input_sequence.acknowledged_revision.unwrap_or(0),
-                        )
-                    } else {
-                        false
-                    };
-                    if overlay_changed {
-                        renderer.draw(&mut output, last_size.0, last_size.1)?;
-                    }
-                    if renderer.take_prediction_resync_request() {
-                        if state_checkpoint_pending {
-                            prediction_resync_after_checkpoint = true;
+                    (YANK, bytes) => report_yank(&bytes, &mut output, last_size),
+                    (INPUT_ACK, bytes) if state_revision_negotiated && bytes.len() == 16 => {
+                        let sequence = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+                        let revision = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
+                        let fenced = if state_checkpoint_pending {
+                            input_sequence.checkpoint_ack = Some((sequence, revision));
+                            input_sequence.acknowledged = sequence.min(input_sequence.sent);
+                            input_sequence.acknowledged_revision = Some(revision);
+                            None
                         } else {
-                            request_state_resync(&mut writer, &mut renderer)?;
+                            input_sequence.acknowledge(sequence, Some(revision))
+                        };
+                        let overlay_changed = if let Some((sequence, revision)) = fenced {
+                            renderer.acknowledge_cursor_prediction(sequence, revision)
+                        } else if !input_sequence.causal {
+                            renderer.acknowledge_cursor_prediction(
+                                input_sequence.acknowledged,
+                                input_sequence.acknowledged_revision.unwrap_or(0),
+                            )
+                        } else {
+                            false
+                        };
+                        if overlay_changed {
+                            renderer.draw(&mut output, last_size.0, last_size.1)?;
                         }
-                    }
-                }
-                Some((crate::server::RESIZE_ACK, bytes))
-                    if resize_ack_negotiated && bytes.len() == 8 =>
-                {
-                    let sequence = u64::from_be_bytes(bytes[..8].try_into().unwrap());
-                    if sequence == resize_sequence {
-                        renderer.acknowledge_cursor_resize();
                         if renderer.take_prediction_resync_request() {
                             if state_checkpoint_pending {
                                 prediction_resync_after_checkpoint = true;
@@ -809,75 +889,168 @@ pub(crate) fn attach_socket_cancellable(
                             }
                         }
                     }
-                }
-                Some((INPUT_ACK, bytes)) if !state_revision_negotiated && bytes.len() == 8 => {
-                    let sequence = u64::from_be_bytes(bytes[..8].try_into().unwrap());
-                    input_sequence.acknowledge(sequence, None);
-                    renderer.clear_cursor_predictions();
-                }
-                Some((STATE_REVISION, bytes)) if state_revision_negotiated && bytes.len() == 8 => {
-                    if input_sequence
-                        .state_revision
-                        .receive(u64::from_be_bytes(bytes[..8].try_into().unwrap()))
+                    (crate::server::RESIZE_ACK, bytes)
+                        if resize_ack_negotiated && bytes.len() == 8 =>
                     {
-                        pending_state_frames.clear();
-                        pending_state_bytes = 0;
-                        state_checkpoint_pending = false;
-                        input_sequence.state_revision.reject_uncommitted_event();
-                        renderer.clear_cursor_predictions();
-                        renderer.clear_pending_row_frames();
-                        request_state_resync(&mut writer, &mut renderer)?;
+                        let sequence = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+                        if sequence == resize_sequence {
+                            renderer.acknowledge_cursor_resize();
+                            if renderer.take_prediction_resync_request() {
+                                if state_checkpoint_pending {
+                                    prediction_resync_after_checkpoint = true;
+                                } else {
+                                    request_state_resync(&mut writer, &mut renderer)?;
+                                }
+                            }
+                        }
                     }
-                }
-                Some((STATE_EVENT_END, bytes))
-                    if state_revision_negotiated
-                        && (bytes.len() == 8 || input_sequence.causal && bytes.len() == 16) =>
-                {
-                    let revision = u64::from_be_bytes(bytes[..8].try_into().unwrap());
-                    let tagged_sequence = (bytes.len() == 16)
-                        .then(|| u64::from_be_bytes(bytes[8..16].try_into().unwrap()));
-                    if renderer.validate_row_parts(&pending_state_frames).is_err() {
-                        if state_checkpoint_pending && checkpoint_failed(&mut checkpoint_failures) {
-                            return Err(io::Error::other(
-                                "repeated incomplete authoritative checkpoint",
-                            ));
-                        }
-                        pending_state_frames.clear();
-                        pending_state_bytes = 0;
+                    (INPUT_ACK, bytes) if !state_revision_negotiated && bytes.len() == 8 => {
+                        let sequence = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+                        input_sequence.acknowledge(sequence, None);
                         renderer.clear_cursor_predictions();
-                        input_sequence.state_revision.reject_uncommitted_event();
-                        state_checkpoint_pending = false;
-                        request_state_resync(&mut writer, &mut renderer)?;
-                    } else if state_checkpoint_pending {
-                        // Keep the whole checkpoint staged until its end fence.
-                    } else if !input_sequence.state_revision.matches_event(revision) {
-                        pending_state_frames.clear();
-                        pending_state_bytes = 0;
-                        input_sequence.state_revision.reject_uncommitted_event();
-                        renderer.clear_cursor_predictions();
-                        request_state_resync(&mut writer, &mut renderer)?;
-                    } else if input_sequence.state_revision.event_end(revision) {
-                        input_sequence.state_revision.reject_uncommitted_event();
-                        renderer.clear_cursor_predictions();
-                        request_state_resync(&mut writer, &mut renderer)?;
-                    } else {
-                        if let Some(sequence) = tagged_sequence
-                            && let Some((sequence, revision)) =
-                                input_sequence.tagged_event(sequence, revision)
+                    }
+                    (STATE_REVISION, bytes) if state_revision_negotiated && bytes.len() == 8 => {
+                        if input_sequence
+                            .state_revision
+                            .receive(u64::from_be_bytes(bytes[..8].try_into().unwrap()))
                         {
-                            renderer.record_cursor_prediction_ack(sequence, revision);
-                        }
-                        let changed = commit_state_frames(
-                            &mut renderer,
-                            &mut pending_state_frames,
-                            &mut pending_state_bytes,
-                        )?;
-                        let prediction_changed =
-                            renderer.commit_cursor_revision(revision, false);
-                        if renderer.take_prediction_resync_request() {
+                            pending_state_frames.clear();
+                            pending_state_bytes = 0;
+                            state_checkpoint_pending = false;
+                            input_sequence.state_revision.reject_uncommitted_event();
+                            renderer.clear_cursor_predictions();
+                            renderer.clear_pending_row_frames();
                             request_state_resync(&mut writer, &mut renderer)?;
                         }
-                        if changed || prediction_changed || row_render_pending {
+                    }
+                    (STATE_EVENT_END, bytes)
+                        if state_revision_negotiated
+                            && (bytes.len() == 8 || input_sequence.causal && bytes.len() == 16) =>
+                    {
+                        let revision = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+                        let tagged_sequence = (bytes.len() == 16)
+                            .then(|| u64::from_be_bytes(bytes[8..16].try_into().unwrap()));
+                        if renderer.validate_row_parts(&pending_state_frames).is_err() {
+                            if state_checkpoint_pending && checkpoint_failed(&mut checkpoint_failures) {
+                                return Err(io::Error::other(
+                                    "repeated incomplete authoritative checkpoint",
+                                ));
+                            }
+                            pending_state_frames.clear();
+                            pending_state_bytes = 0;
+                            renderer.clear_cursor_predictions();
+                            input_sequence.state_revision.reject_uncommitted_event();
+                            state_checkpoint_pending = false;
+                            request_state_resync(&mut writer, &mut renderer)?;
+                        } else if state_checkpoint_pending {
+                            // Keep the whole checkpoint staged until its end fence.
+                        } else if !input_sequence.state_revision.matches_event(revision) {
+                            pending_state_frames.clear();
+                            pending_state_bytes = 0;
+                            input_sequence.state_revision.reject_uncommitted_event();
+                            renderer.clear_cursor_predictions();
+                            request_state_resync(&mut writer, &mut renderer)?;
+                        } else if input_sequence.state_revision.event_end(revision) {
+                            input_sequence.state_revision.reject_uncommitted_event();
+                            renderer.clear_cursor_predictions();
+                            request_state_resync(&mut writer, &mut renderer)?;
+                        } else {
+                            if let Some(sequence) = tagged_sequence
+                                && let Some((sequence, revision)) =
+                                    input_sequence.tagged_event(sequence, revision)
+                            {
+                                renderer.record_cursor_prediction_ack(sequence, revision);
+                            }
+                            let changed = commit_state_frames(
+                                &mut renderer,
+                                &mut pending_state_frames,
+                                &mut pending_state_bytes,
+                            )?;
+                            let prediction_changed =
+                                renderer.commit_cursor_revision(revision, false);
+                            if renderer.take_prediction_resync_request() {
+                                request_state_resync(&mut writer, &mut renderer)?;
+                            }
+                            if changed || prediction_changed || row_render_pending {
+                                if rename_prompt
+                                    .as_ref()
+                                    .is_some_and(|prompt: &RenamePrompt| !renderer.has_buffer(prompt.buffer))
+                                {
+                                    rename_prompt = None;
+                                    renderer.set_prompt(None);
+                                }
+                                renderer.draw(&mut output, last_size.0, last_size.1)?;
+                                row_render_pending = false;
+                            }
+                        }
+                    }
+                    (STATE_CHECKPOINT_END, bytes)
+                        if state_revision_negotiated && bytes.len() == 8 =>
+                    {
+                        let revision = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+                        if !state_checkpoint_pending {
+                            // Ignore the end marker for a checkpoint already rejected at its event fence.
+                        } else if !input_sequence.state_revision.matches_checkpoint(revision)
+                            || renderer.validate_row_parts(&pending_state_frames).is_err()
+                        {
+                            if checkpoint_failed(&mut checkpoint_failures) {
+                                return Err(io::Error::other(
+                                    "repeated invalid authoritative checkpoint",
+                                ));
+                            }
+                            pending_state_frames.clear();
+                            pending_state_bytes = 0;
+                            renderer.clear_cursor_predictions();
+                            input_sequence.state_revision.reject_uncommitted_event();
+                            state_checkpoint_pending = false;
+                            request_state_resync(&mut writer, &mut renderer)?;
+                        } else {
+                            input_sequence.state_revision.checkpoint_end(revision);
+                            if let Some((sequence, ack_revision)) =
+                                input_sequence.checkpoint_ack.take()
+                            {
+                                if ack_revision == revision {
+                                    input_sequence.fenced = sequence.min(input_sequence.sent);
+                                    input_sequence.fenced_revision = revision;
+                                    renderer.record_cursor_prediction_ack(
+                                        input_sequence.fenced,
+                                        revision,
+                                    );
+                                }
+                            }
+                            commit_state_frames(
+                                &mut renderer,
+                                &mut pending_state_frames,
+                                &mut pending_state_bytes,
+                            )?;
+                            let checkpoint_prediction_changed =
+                                renderer.commit_cursor_revision(revision, true);
+                            checkpoint_succeeded(&mut checkpoint_failures);
+                            state_checkpoint_pending = false;
+                            let resize_fallback =
+                                std::mem::take(&mut resize_fallback_after_checkpoint);
+                            let resync_requested = renderer.take_prediction_resync_request();
+                            renderer.restart_history_fetch_after_checkpoint();
+                            if resize_fallback {
+                                renderer.allow_ordered_resize_checkpoint_fallback();
+                                request_state_resync(&mut writer, &mut renderer)?;
+                            } else if resync_requested
+                                || (prediction_resync_after_checkpoint
+                                    && renderer.cursor_prediction_suspended())
+                            {
+                                request_state_resync(&mut writer, &mut renderer)?;
+                            } else if let Some(request) = renderer.take_history_fetch_request() {
+                                write_frame(
+                                    &mut writer,
+                                    crate::server::ROW_HISTORY_REQUEST,
+                                    &request,
+                                )?;
+                            }
+                            prediction_resync_after_checkpoint = false;
+                            if row_render_pending || checkpoint_prediction_changed {
+                                renderer.draw(&mut output, last_size.0, last_size.1)?;
+                                row_render_pending = false;
+                            }
                             if rename_prompt
                                 .as_ref()
                                 .is_some_and(|prompt: &RenamePrompt| !renderer.has_buffer(prompt.buffer))
@@ -885,111 +1058,32 @@ pub(crate) fn attach_socket_cancellable(
                                 rename_prompt = None;
                                 renderer.set_prompt(None);
                             }
-                            renderer.draw(&mut output, last_size.0, last_size.1)?;
-                            row_render_pending = false;
                         }
                     }
-                }
-                Some((STATE_CHECKPOINT_END, bytes))
-                    if state_revision_negotiated && bytes.len() == 8 =>
-                {
-                    let revision = u64::from_be_bytes(bytes[..8].try_into().unwrap());
-                    if !state_checkpoint_pending {
-                        // Ignore the end marker for a checkpoint already rejected at its event fence.
-                    } else if !input_sequence.state_revision.matches_checkpoint(revision)
-                        || renderer.validate_row_parts(&pending_state_frames).is_err()
-                    {
-                        if checkpoint_failed(&mut checkpoint_failures) {
-                            return Err(io::Error::other(
-                                "repeated invalid authoritative checkpoint",
-                            ));
-                        }
-                        pending_state_frames.clear();
-                        pending_state_bytes = 0;
-                        renderer.clear_cursor_predictions();
-                        input_sequence.state_revision.reject_uncommitted_event();
-                        state_checkpoint_pending = false;
-                        request_state_resync(&mut writer, &mut renderer)?;
-                    } else {
-                        input_sequence.state_revision.checkpoint_end(revision);
-                        if let Some((sequence, ack_revision)) =
-                            input_sequence.checkpoint_ack.take()
-                        {
-                            if ack_revision == revision {
-                                input_sequence.fenced = sequence.min(input_sequence.sent);
-                                input_sequence.fenced_revision = revision;
-                                renderer.record_cursor_prediction_ack(
-                                    input_sequence.fenced,
-                                    revision,
-                                );
-                            }
-                        }
-                        commit_state_frames(
-                            &mut renderer,
-                            &mut pending_state_frames,
-                            &mut pending_state_bytes,
-                        )?;
-                        let checkpoint_prediction_changed =
-                            renderer.commit_cursor_revision(revision, true);
-                        checkpoint_succeeded(&mut checkpoint_failures);
-                        state_checkpoint_pending = false;
-                        let resize_fallback =
-                            std::mem::take(&mut resize_fallback_after_checkpoint);
-                        let resync_requested = renderer.take_prediction_resync_request();
-                        renderer.restart_history_fetch_after_checkpoint();
-                        if resize_fallback {
-                            renderer.allow_ordered_resize_checkpoint_fallback();
-                            request_state_resync(&mut writer, &mut renderer)?;
-                        } else if resync_requested
-                            || (prediction_resync_after_checkpoint
-                                && renderer.cursor_prediction_suspended())
-                        {
-                            request_state_resync(&mut writer, &mut renderer)?;
-                        } else if let Some(request) = renderer.take_history_fetch_request() {
-                            write_frame(
-                                &mut writer,
-                                crate::server::ROW_HISTORY_REQUEST,
-                                &request,
-                            )?;
-                        }
-                        prediction_resync_after_checkpoint = false;
-                        if row_render_pending || checkpoint_prediction_changed {
-                            renderer.draw(&mut output, last_size.0, last_size.1)?;
-                            row_render_pending = false;
-                        }
-                        if rename_prompt
-                            .as_ref()
-                            .is_some_and(|prompt: &RenamePrompt| !renderer.has_buffer(prompt.buffer))
-                        {
-                            rename_prompt = None;
-                            renderer.set_prompt(None);
-                        }
+                    (crate::server::ROW_ATTACH_ERROR, bytes) => {
+                        return Err(io::Error::other(
+                            String::from_utf8_lossy(&bytes).into_owned(),
+                        ));
+                    }
+                    (CLOSE, _) => {
+                        crate::debug_log(format_args!("client received close session={name}"));
+                        break;
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid server frame",
+                        ));
                     }
                 }
-                Some((crate::server::ROW_ATTACH_ERROR, bytes)) => {
-                    return Err(io::Error::other(
-                        String::from_utf8_lossy(&bytes).into_owned(),
-                    ));
-                }
-                Some((CLOSE, _)) => {
-                    crate::debug_log(format_args!("client received close session={name}"));
-                    break;
-                }
-                None => {
-                    crate::debug_log(format_args!(
-                        "client server connection closed session={name}"
-                    ));
-                    break;
-                }
-                Some(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid server frame",
-                    ));
-                }
+            } else if frame_reader.is_eof() {
+                crate::debug_log(format_args!(
+                    "client server connection closed session={name}"
+                ));
+                break;
             }
         }
-        if descriptors[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        if descriptors[1].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
             crate::debug_log(format_args!(
                 "client server poll closed session={name} revents={}",
                 descriptors[1].revents
@@ -1376,7 +1470,8 @@ fn predict_cursor_input(
     bytes: &[u8],
     sequence: u64,
 ) -> io::Result<()> {
-    if renderer.predict_cursor_bytes(bytes, sequence) {
+    let changed = renderer.predict_cursor_bytes(bytes, sequence);
+    if changed {
         renderer.draw(output, size.0, size.1)?;
     }
     if renderer.take_prediction_resync_request() {
@@ -1746,6 +1841,82 @@ fn handle_prompt_input(
 mod tests {
     use super::*;
     use crate::layout::{LayoutSnapshot, WindowNode};
+
+    #[test]
+    fn incremental_frame_reader_handles_would_block_between_fragments() {
+        use std::io::Write;
+
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut reader = std::io::BufReader::new(reader);
+        let mut frames = IncrementalFrameReader::default();
+
+        assert_eq!(frames.read_available(&mut reader).unwrap(), None);
+        writer.write_all(&[41, 0, 0]).unwrap();
+        assert_eq!(frames.read_available(&mut reader).unwrap(), None);
+        assert_eq!(frames.read_available(&mut reader).unwrap(), None);
+        writer.write_all(&[0, 3, b'a']).unwrap();
+        assert_eq!(frames.read_available(&mut reader).unwrap(), None);
+        writer.write_all(b"bc").unwrap();
+        assert_eq!(frames.read_available(&mut reader).unwrap(), None);
+        assert_eq!(
+            frames.read_available(&mut reader).unwrap(),
+            Some((41, b"abc".to_vec()))
+        );
+    }
+
+    #[test]
+    fn incremental_frame_reader_preserves_coalesced_frames_and_zero_payloads() {
+        let bytes = [41, 0, 0, 0, 1, b'a', 42, 0, 0, 0, 0];
+        let mut reader = std::io::Cursor::new(bytes);
+        let mut frames = IncrementalFrameReader::default();
+        let first = loop {
+            if let Some(frame) = frames.read_available(&mut reader).unwrap() {
+                break frame;
+            }
+        };
+        assert_eq!(first, (41, b"a".to_vec()));
+        assert_eq!(frames.read_available(&mut reader).unwrap(), Some((42, Vec::new())));
+    }
+
+    #[test]
+    fn incremental_frame_reader_enforces_the_frame_size_limit() {
+        let mut payload = vec![b'x'; CLIENT_MAX_FRAME_SIZE];
+        let mut bytes = Vec::with_capacity(5 + payload.len());
+        bytes.extend_from_slice(&[41, 0, 0x10, 0, 0]);
+        bytes.append(&mut payload);
+        let mut reader = std::io::Cursor::new(bytes);
+        let mut frames = IncrementalFrameReader::default();
+        let frame = loop {
+            if let Some(frame) = frames.read_available(&mut reader).unwrap() {
+                break frame;
+            }
+        };
+        assert_eq!(frame.0, 41);
+        assert_eq!(frame.1.len(), CLIENT_MAX_FRAME_SIZE);
+
+        let mut reader = std::io::Cursor::new([41, 0, 0x10, 0, 1]);
+        let error = IncrementalFrameReader::default()
+            .read_available(&mut reader)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn incremental_frame_reader_distinguishes_truncated_headers_and_payloads() {
+        let mut reader = std::io::Cursor::new([41, 0, 0]);
+        let mut frames = IncrementalFrameReader::default();
+        assert_eq!(frames.read_available(&mut reader).unwrap(), None);
+        assert_eq!(frames.read_available(&mut reader).unwrap(), None);
+        assert!(frames.is_eof());
+
+        let mut reader = std::io::Cursor::new([41, 0, 0, 0, 3, b'a']);
+        let mut frames = IncrementalFrameReader::default();
+        assert_eq!(frames.read_available(&mut reader).unwrap(), None);
+        assert_eq!(frames.read_available(&mut reader).unwrap(), None);
+        let error = frames.read_available(&mut reader).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
 
     fn renderer_with_buffer() -> Renderer {
         let mut renderer = Renderer::default();

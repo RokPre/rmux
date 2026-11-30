@@ -34,7 +34,7 @@ import signal
 import socket
 import stat
 from pathlib import Path
-from typing import TypeAlias
+from typing import Callable, TypeAlias
 
 _CHUNK_SIZE = 64 * 1024
 _Chunk: TypeAlias = tuple[float, bytes] | None
@@ -72,6 +72,9 @@ class UnixStreamRelay:
         max_connections: int = 64,
         client_to_server_gate: DirectionGate | None = None,
         server_to_client_gate: DirectionGate | None = None,
+        server_to_client_forwarded_observer: Callable[[bytes], None] | None = None,
+        client_to_server_observer: Callable[[bytes], None] | None = None,
+        server_to_client_observer: Callable[[bytes], None] | None = None,
     ) -> None:
         if client_to_server_delay < 0 or server_to_client_delay < 0:
             raise ValueError("direction delays must be non-negative")
@@ -85,6 +88,9 @@ class UnixStreamRelay:
         self.max_connections = max_connections
         self.client_to_server_gate = client_to_server_gate or DirectionGate()
         self.server_to_client_gate = server_to_client_gate or DirectionGate()
+        self.client_to_server_observer = client_to_server_observer
+        self.server_to_client_observer = server_to_client_observer
+        self.server_to_client_forwarded_observer = server_to_client_forwarded_observer
         self._server: asyncio.AbstractServer | None = None
         self._owned_socket: tuple[int, int] | None = None
         self._connections: set[asyncio.Task[object]] = set()
@@ -200,14 +206,24 @@ class UnixStreamRelay:
         c2s = asyncio.Queue[_Chunk](maxsize=self.queue_chunks)
         s2c = asyncio.Queue[_Chunk](maxsize=self.queue_chunks)
 
-        async def receive(reader: asyncio.StreamReader, queue: asyncio.Queue[_Chunk], delay: float) -> None:
+        async def receive(
+            reader: asyncio.StreamReader,
+            queue: asyncio.Queue[_Chunk],
+            delay: float,
+            observer: Callable[[bytes], None] | None,
+        ) -> None:
             loop = asyncio.get_running_loop()
             while data := await reader.read(_CHUNK_SIZE):
+                if observer is not None:
+                    observer(data)
                 await queue.put((loop.time() + delay, data))
             await queue.put(None)
 
         async def send(
-            queue: asyncio.Queue[_Chunk], writer: asyncio.StreamWriter, gate: DirectionGate
+            queue: asyncio.Queue[_Chunk],
+            writer: asyncio.StreamWriter,
+            gate: DirectionGate,
+            forwarded_observer: Callable[[bytes], None] | None = None,
         ) -> None:
             loop = asyncio.get_running_loop()
             while True:
@@ -225,12 +241,23 @@ class UnixStreamRelay:
                 await gate.wait()
                 writer.write(data)
                 await writer.drain()
+                if forwarded_observer is not None:
+                    forwarded_observer(data)
 
         tasks = [
-            asyncio.create_task(receive(client_reader, c2s, self.client_to_server_delay)),
+            asyncio.create_task(receive(
+                client_reader, c2s, self.client_to_server_delay,
+                self.client_to_server_observer,
+            )),
             asyncio.create_task(send(c2s, server_writer, self.client_to_server_gate)),
-            asyncio.create_task(receive(server_reader, s2c, self.server_to_client_delay)),
-            asyncio.create_task(send(s2c, client_writer, self.server_to_client_gate)),
+            asyncio.create_task(receive(
+                server_reader, s2c, self.server_to_client_delay,
+                self.server_to_client_observer,
+            )),
+            asyncio.create_task(send(
+                s2c, client_writer, self.server_to_client_gate,
+                self.server_to_client_forwarded_observer,
+            )),
         ]
         try:
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)

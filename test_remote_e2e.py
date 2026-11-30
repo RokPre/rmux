@@ -236,6 +236,53 @@ class RemoteSessions(unittest.TestCase):
         fake_ssh.chmod(0o755)
         return dict(self.env, PATH=f'{fake_bin}:{self.env.get("PATH", "")}')
 
+    def test_remote_prediction_toggle_preserves_exact_pty_input(self):
+        name = self.session_name('remote-prediction')
+        self.assertNotIn(name, self.remote_ls(), 'prediction test name already exists remotely')
+        capture = self.root / 'remote-pty-input'
+        app = (
+            "import os,select,tty,sys\n"
+            "os.write(1,b'abcdef\\x1b[H')\n"
+            "tty.setraw(0)\n"
+            "while True:\n"
+            "    ready,_,_=select.select([0],[],[],0.05)\n"
+            "    if ready:\n"
+            "        data=os.read(0,4096)\n"
+            "        if not data: break\n"
+            "        with open(sys.argv[1],'ab') as capture: capture.write(data)\n"
+            "        os.write(1,b'\\x1b[1;3H')\n"
+        )
+        proc, terminal = self.start_pty(
+            'new', f'{TARGET}:{name}', '--', 'python3', '-u', '-c', app, str(capture),
+        )
+        self.wait_for(lambda: name in self.remote_ls(), 'remote prediction session did not start')
+        self.remote_names.add(name)
+        self.wait_pty_output(terminal, b'abcdef')
+
+        # Compare normal-mode keys with prediction off and on. Neither path
+        # may leak cursor-navigation input to the application's PTY.
+        os.write(terminal, b'\x1b\x1b')
+        time.sleep(.1)
+        os.write(terminal, b'lh')
+        time.sleep(.2)
+        self.assertFalse(capture.exists(), 'prediction-off cursor keys reached the application PTY')
+        os.write(terminal, b'\x1bp')
+        time.sleep(.2)
+        os.write(terminal, b'lh')
+        time.sleep(.2)
+        self.assertFalse(capture.exists(), 'prediction-on cursor keys reached the application PTY')
+
+        # Verify an actual remote PTY input and its cursor-position response
+        # still reach the client after both navigation modes.
+        os.write(terminal, b'i')
+        time.sleep(.1)
+        os.write(terminal, b'Z')
+        self.wait_for(lambda: capture.exists() and capture.read_bytes() == b'Z',
+                      'remote Insert input was lost or duplicated on the PTY')
+        self.wait_pty_output(terminal, b'\x1b[2;3H')
+        os.write(terminal, b'\x1b')
+        self.disconnect(proc)
+
     def test_remote_vim_yank_uses_isolated_local_xclip(self):
         name = self.session_name('remote-clipboard')
         self.assertNotIn(name, self.remote_ls(), 'clipboard test name already exists remotely')

@@ -130,12 +130,12 @@ impl crate::vim::SearchScreen for RowFrameCursorScreen<'_> {
     fn search_range(&self) -> (usize, usize) {
         (self.first_row, self.last_row)
     }
-
-    fn search_cell(
+    fn visit_search_cell(
         &mut self,
         row: usize,
         col: u16,
-    ) -> Option<(String, bool)> {
+        visitor: &mut dyn FnMut(&str, bool),
+    ) -> Option<()> {
         let cell = if row < self.screen_start {
             self.historical_row(row)?.cells.get(usize::from(col))?
         } else {
@@ -145,7 +145,8 @@ impl crate::vim::SearchScreen for RowFrameCursorScreen<'_> {
                 .cells
                 .get(usize::from(col))?
         };
-        Some((cell.contents.clone(), cell.continuation))
+        visitor(&cell.contents, cell.continuation);
+        Some(())
     }
 
     fn search_row_wrapped(&mut self, row: usize) -> Option<bool> {
@@ -604,6 +605,8 @@ struct PredictedSearch {
 }
 
 pub(crate) const MAX_PENDING_CURSOR_PREDICTIONS: usize = 64;
+pub(crate) const MAX_PENDING_SEARCH_PREDICTIONS: usize = 64;
+const MAX_PENDING_SEARCH_BYTES: usize = 4096;
 
 pub(crate) const MAX_CACHED_HISTORY_ROWS: usize = 4096;
 pub(crate) const MAX_CACHED_HISTORY_BYTES: usize = 8 * 1024 * 1024;
@@ -630,6 +633,7 @@ pub(crate) struct Renderer {
     predicted_visual: Option<PredictedVisual>,
     pending_cursor_predictions: VecDeque<PendingCursorPrediction>,
     pending_search_predictions: VecDeque<PendingSearchPrediction>,
+    pending_search_bytes: usize,
     predicted_search: Option<PredictedSearch>,
     cursor_prediction_requested: bool,
     cursor_prediction_ready: bool,
@@ -695,6 +699,7 @@ impl Renderer {
             cursor_prediction_requested: false,
             pending_cursor_predictions: VecDeque::new(),
             pending_search_predictions: VecDeque::new(),
+            pending_search_bytes: 0,
             predicted_search: None,
             prediction_resync_requested: false,
             checkpoint_request_ids_supported: false,
@@ -799,13 +804,33 @@ impl Renderer {
         }
     }
 
+    fn pending_prediction_sequence(&self) -> Option<u64> {
+        self.pending_cursor_predictions
+            .back()
+            .map(|prediction| prediction.sequence)
+            .into_iter()
+            .chain(
+                self.pending_search_predictions
+                    .back()
+                    .map(|prediction| prediction.sequence),
+            )
+            .max()
+    }
+
+    fn clear_search_predictions(&mut self) {
+        self.pending_search_predictions.clear();
+        self.pending_search_bytes = 0;
+        self.predicted_search = None;
+    }
+
     pub(crate) fn clear_cursor_predictions(&mut self) {
-        if let Some(prediction) = self.pending_cursor_predictions.back() {
+        if let Some(sequence) = self.pending_prediction_sequence() {
             self.cursor_prediction_barrier =
-                self.cursor_prediction_barrier.max(prediction.sequence);
+                self.cursor_prediction_barrier.max(sequence);
             self.cursor_prediction_barrier_requires_checkpoint = true;
         }
         self.pending_cursor_predictions.clear();
+        self.clear_search_predictions();
         self.cursor_overlay = None;
         self.cursor_viewport_top = None;
         self.predicted_visual = None;
@@ -868,16 +893,15 @@ impl Renderer {
     }
 
     fn discard_cursor_predictions(&mut self) {
-        if let Some(prediction) = self.pending_cursor_predictions.back() {
+        if let Some(sequence) = self.pending_prediction_sequence() {
             self.cursor_prediction_barrier =
-                self.cursor_prediction_barrier.max(prediction.sequence);
+                self.cursor_prediction_barrier.max(sequence);
             self.cursor_prediction_barrier_requires_checkpoint = true;
             self.cursor_prediction_checkpoint_active = false;
             self.cursor_prediction_checkpoint_armed = false;
         }
         self.pending_cursor_predictions.clear();
-        self.pending_search_predictions.clear();
-        self.predicted_search = None;
+        self.clear_search_predictions();
         self.cursor_overlay = None;
         self.cursor_viewport_top = None;
         self.predicted_visual = None;
@@ -891,8 +915,7 @@ impl Renderer {
         self.cursor_prediction_checkpoint_active = false;
         self.cursor_prediction_checkpoint_armed = false;
         self.pending_cursor_predictions.clear();
-        self.pending_search_predictions.clear();
-        self.predicted_search = None;
+        self.clear_search_predictions();
         self.cursor_overlay = None;
         self.cursor_viewport_top = None;
         self.predicted_visual = None;
@@ -1008,11 +1031,13 @@ impl Renderer {
         while self.pending_search_predictions.front().is_some_and(|prediction| {
             prediction.sequence <= self.fenced_prediction_sequence
         }) {
-            self.pending_search_predictions.pop_front();
+            if let Some(prediction) = self.pending_search_predictions.pop_front() {
+                self.pending_search_bytes =
+                    self.pending_search_bytes.saturating_sub(prediction.bytes.len());
+            }
         }
         if !self.rebuild_search_overlay() {
-            self.pending_search_predictions.clear();
-            self.predicted_search = None;
+            self.clear_search_predictions();
         }
     }
     fn predict_search_bytes(&mut self, bytes: &[u8], sequence: u64) -> Option<bool> {
@@ -1024,6 +1049,7 @@ impl Renderer {
             || self.cursor_prediction_suspended
             || !self.pending_cursor_predictions.is_empty()
             || view.app_control
+            || view.operator_pending.is_some()
             || !matches!(view.mode.as_str(), "search" | "normal")
         {
             return None;
@@ -1050,6 +1076,14 @@ impl Renderer {
         {
             return None;
         }
+        if self.pending_search_predictions.len() >= MAX_PENDING_SEARCH_PREDICTIONS
+            || bytes.len()
+                > MAX_PENDING_SEARCH_BYTES.saturating_sub(self.pending_search_bytes)
+        {
+            let previous_overlay = self.cursor_overlay;
+            self.record_cursor_prediction_barrier(sequence);
+            return Some(previous_overlay != self.cursor_overlay);
+        }
         let frame = self.row_screens.get(&buffer)?;
         if frame.alternate
             || frame.buffer != buffer
@@ -1059,7 +1093,7 @@ impl Renderer {
         {
             return None;
         }
-        let mut screen = RowFrameCursorScreen::with_history(
+        let screen = RowFrameCursorScreen::with_history(
             frame,
             view.history_len,
             self.history_cache.get(&buffer),
@@ -1075,6 +1109,7 @@ impl Renderer {
         let before = self.predicted_search.as_ref().map(|overlay| {
             (overlay.prompt.clone(), overlay.matches.clone(), overlay.cursor)
         });
+        self.pending_search_bytes += bytes.len();
         self.pending_search_predictions.push_back(PendingSearchPrediction {
             sequence,
             buffer,
@@ -1084,7 +1119,10 @@ impl Renderer {
         });
         drop(screen);
         if !self.rebuild_search_overlay() {
-            self.pending_search_predictions.pop_back();
+            if let Some(prediction) = self.pending_search_predictions.pop_back() {
+                self.pending_search_bytes =
+                    self.pending_search_bytes.saturating_sub(prediction.bytes.len());
+            }
             return None;
         }
         let after = self.predicted_search.as_ref().map(|overlay| {
@@ -1265,7 +1303,7 @@ impl Renderer {
             let focus = snapshot.focused_window;
             let view = self.vim.get(&buffer)?;
             let frame = self.row_screens.get(&buffer)?;
-            let mut position = if self.pending_cursor_predictions.is_empty() {
+            let position = if self.pending_cursor_predictions.is_empty() {
                 crate::vim::Position {
                     row: view.cursor_row,
                     col: view.cursor_col,
@@ -1278,7 +1316,7 @@ impl Renderer {
                 .get(&buffer)
                 .copied()
                 .unwrap_or(view.scrollback);
-            let mut viewport_top = if self.pending_cursor_predictions.is_empty() {
+            let viewport_top = if self.pending_cursor_predictions.is_empty() {
                 view.history_len.saturating_sub(scrollback)
             } else {
                 self.cursor_viewport_top
@@ -1298,11 +1336,11 @@ impl Renderer {
                 .front()
                 .and_then(|prediction| prediction.base_count)
                 .unwrap_or(view.count);
-            let mut count = pending_prediction_count(base_count, &self.pending_cursor_predictions);
+            let count = pending_prediction_count(base_count, &self.pending_cursor_predictions);
             let existing = self
                 .predicted_visual
                 .filter(|predicted| predicted.buffer == buffer);
-            let (position, viewport_top, count, predicted_visual) = predict_visual_sequence(
+            let (position, viewport_top, _, predicted_visual) = predict_visual_sequence(
                 &mut screen,
                 view,
                 buffer,
@@ -1470,8 +1508,8 @@ impl Renderer {
                 .get(&buffer)
                 .copied()
                 .unwrap_or(view.scrollback);
-            let mut viewport_top = view.history_len.saturating_sub(scrollback);
-            let mut position = crate::vim::Position {
+            let viewport_top = view.history_len.saturating_sub(scrollback);
+            let position = crate::vim::Position {
                 row: view.cursor_row,
                 col: view.cursor_col,
             };
@@ -1480,7 +1518,7 @@ impl Renderer {
                 .front()
                 .and_then(|prediction| prediction.base_count)
                 .unwrap_or(view.count);
-            let mut count = base_count;
+            let count = base_count;
             let keys: Vec<u8> = self
                 .pending_cursor_predictions
                 .iter()
@@ -2551,10 +2589,25 @@ impl Renderer {
                 )?;
             } else {
                 draw_buffer_line(output, snapshot, cols, &geometry, &self.config)?;
+                let prediction_active = self.cursor_prediction_requested
+                    && self.cursor_prediction_ready
+                    && !self.cursor_prediction_suspended
+                    && self.continuation_version_supported
+                    && self.cursor_prediction_context_matches()
+                    && snapshot.active_buffer.is_some_and(|buffer| {
+                        geometry
+                            .windows
+                            .iter()
+                            .find(|placement| placement.buffer == buffer)
+                            .is_some_and(|placement| {
+                                self.cached_history_viewport_ready(buffer, placement.rect)
+                            })
+                    });
                 draw_prediction_status(
                     output,
                     cols,
                     self.cursor_prediction_requested,
+                    prediction_active,
                     &self.config,
                 )?;
             }
@@ -2592,7 +2645,7 @@ impl Renderer {
                 view.cursor_row = search.cursor.row;
                 view.cursor_col = search.cursor.col;
             }
-            let mut predicted_view = self
+            let predicted_view = self
                 .predicted_visual
                 .filter(|predicted| predicted.buffer == placement.buffer)
                 .and_then(|predicted| {
@@ -3095,12 +3148,17 @@ fn draw_prediction_status(
     output: &mut impl Write,
     cols: u16,
     requested: bool,
+    active: bool,
     config: &crate::config::Config,
 ) -> io::Result<()> {
     if !requested {
         return Ok(());
     }
-    let label = "Predict on (inactive)";
+    let label = if active {
+        "Predict on (active)"
+    } else {
+        "Predict on (inactive)"
+    };
     let width = label.len();
     if width > usize::from(cols) {
         return Ok(());
@@ -4303,7 +4361,7 @@ mod tests {
             renderer.test_cached_history_row(1, 5000).unwrap().cells[0].contents,
             "reset"
         );
-        let mut reconnect = Renderer::default();
+        let reconnect = Renderer::default();
         assert!(reconnect.test_cached_history_row(1, 5000).is_none());
     }
     #[test]
@@ -4572,6 +4630,100 @@ mod tests {
         assert!(incomplete.predict_search_bytes(b"a", 20).is_none());
         assert!(incomplete.predicted_search.is_none());
         assert!(incomplete.pending_search_predictions.is_empty());
+    }
+    fn ready_search_prediction_renderer() -> Renderer {
+        let mut renderer = ready_prediction_renderer();
+        let view = renderer.vim.get_mut(&1).unwrap();
+        view.mode = "search".into();
+        view.prompt = Some(String::new());
+        view.search_origin = Some((12, 0));
+        view.prompt_direction = Some("forward".into());
+        renderer.history_cache.insert(
+            1,
+            (88..100)
+                .map(|id| {
+                    (
+                        id,
+                        crate::row_state::RowRecord {
+                            id,
+                            index: 0,
+                            wrapped: false,
+                            start_col: 0,
+                            cells: (0..4).map(|_| row_cell(" ", false, false)).collect(),
+                        },
+                    )
+                })
+                .collect(),
+        );
+        renderer
+    }
+
+    #[test]
+    fn search_prediction_bounds_fall_back_and_clear_with_sequence_barrier() {
+        let mut renderer = ready_search_prediction_renderer();
+        for sequence in 1..=MAX_PENDING_SEARCH_PREDICTIONS as u64 {
+            assert!(renderer.predict_cursor_bytes(b"a", sequence));
+        }
+        assert_eq!(
+            renderer.pending_search_predictions.len(),
+            MAX_PENDING_SEARCH_PREDICTIONS
+        );
+        renderer.predict_cursor_bytes(b"a", MAX_PENDING_SEARCH_PREDICTIONS as u64 + 1);
+        assert!(renderer.pending_search_predictions.is_empty());
+        assert!(renderer.predicted_search.is_none());
+        assert_eq!(
+            renderer.cursor_prediction_barrier,
+            MAX_PENDING_SEARCH_PREDICTIONS as u64 + 1
+        );
+
+        let mut oversized = ready_search_prediction_renderer();
+        let bytes = vec![b'a'; MAX_PENDING_SEARCH_BYTES + 1];
+        oversized.predict_cursor_bytes(&bytes, 1);
+        assert!(oversized.pending_search_predictions.is_empty());
+        assert_eq!(oversized.cursor_prediction_barrier, 1);
+
+        let mut cleared = ready_search_prediction_renderer();
+        assert!(cleared.predict_cursor_bytes(b"a", 7));
+        cleared.clear_cursor_predictions();
+        assert!(cleared.pending_search_predictions.is_empty());
+        assert!(cleared.predicted_search.is_none());
+        assert_eq!(cleared.cursor_prediction_barrier, 7);
+    }
+
+    #[test]
+    fn operator_pending_disables_search_prediction() {
+        let mut renderer = ready_search_prediction_renderer();
+        renderer.vim.get_mut(&1).unwrap().operator_pending = Some("d".into());
+        renderer.predict_cursor_bytes(b"/", 1);
+        assert!(renderer.pending_search_predictions.is_empty());
+        assert!(renderer.predicted_search.is_none());
+        assert_eq!(renderer.cursor_prediction_barrier, 1);
+    }
+
+
+    #[test]
+    fn search_overflow_after_delayed_opener_never_falls_through_to_cursor_motion() {
+        let mut renderer = ready_search_prediction_renderer();
+        renderer.vim.get_mut(&1).unwrap().mode = "normal".into();
+        renderer.vim.get_mut(&1).unwrap().prompt = None;
+        assert!(renderer.predict_cursor_bytes(b"/", 1));
+        for sequence in 2..=MAX_PENDING_SEARCH_PREDICTIONS as u64 {
+            renderer.predict_cursor_bytes(b"a", sequence);
+        }
+        assert_eq!(
+            renderer.pending_search_predictions.len(),
+            MAX_PENDING_SEARCH_PREDICTIONS
+        );
+
+        renderer.predict_cursor_bytes(b"h", MAX_PENDING_SEARCH_PREDICTIONS as u64 + 1);
+        assert!(renderer.pending_search_predictions.is_empty());
+        assert!(renderer.pending_cursor_predictions.is_empty());
+        assert!(renderer.predicted_search.is_none());
+        assert!(renderer.cursor_overlay.is_none());
+        assert_eq!(
+            renderer.cursor_prediction_barrier,
+            MAX_PENDING_SEARCH_PREDICTIONS as u64 + 1
+        );
     }
 
     #[test]
@@ -7324,5 +7476,39 @@ mod tests {
         assert!(output.windows(1).any(|byte| byte == b"x"));
         assert!(!output.windows(1).any(|byte| byte == b"z"));
         assert!(output.len() < 500);
+    }
+    #[test]
+    fn prediction_status_is_hidden_when_off_and_reports_active_states_when_on() {
+        let mut output = Vec::new();
+        draw_prediction_status(
+            &mut output,
+            80,
+            false,
+            false,
+            &crate::config::Config::default(),
+        )
+        .unwrap();
+        assert!(output.is_empty());
+
+        for (active, expected) in [
+            (false, "Predict on (inactive)"),
+            (true, "Predict on (active)"),
+        ] {
+            output.clear();
+            draw_prediction_status(
+                &mut output,
+                80,
+                true,
+                active,
+                &crate::config::Config::default(),
+            )
+            .unwrap();
+            assert!(
+                output
+                    .windows(expected.len())
+                    .any(|window| window == expected.as_bytes()),
+                "expected rendered status {expected:?}"
+            );
+        }
     }
 }

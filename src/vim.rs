@@ -117,7 +117,12 @@ pub(crate) trait CursorScreen {
 pub(crate) trait SearchScreen {
     fn search_dimensions(&self) -> (u16, u16);
     fn search_range(&self) -> (usize, usize);
-    fn search_cell(&mut self, row: usize, col: u16) -> Option<(String, bool)>;
+    fn visit_search_cell(
+        &mut self,
+        row: usize,
+        col: u16,
+        visitor: &mut dyn FnMut(&str, bool),
+    ) -> Option<()>;
     fn search_row_wrapped(&mut self, row: usize) -> Option<bool>;
 }
 
@@ -1841,15 +1846,23 @@ impl SearchScreen for VtSearchScreen<'_> {
         (0, last_row(self.0))
     }
 
-    fn search_cell(&mut self, row: usize, col: u16) -> Option<(String, bool)> {
+    fn visit_search_cell(
+        &mut self,
+        row: usize,
+        col: u16,
+        visitor: &mut dyn FnMut(&str, bool),
+    ) -> Option<()> {
         let old = self.0.scrollback();
         let (offset, visible_row) = row_in_screen(self.0, row);
         self.0.set_scrollback(offset);
-        let value = self.0.cell(visible_row, col).map(|cell| {
-            (cell.contents().to_owned(), cell.is_wide_continuation())
-        });
+        let found = if let Some(cell) = self.0.cell(visible_row, col) {
+            visitor(cell.contents(), cell.is_wide_continuation());
+            true
+        } else {
+            false
+        };
         self.0.set_scrollback(old);
-        value
+        found.then_some(())
     }
 
     fn search_row_wrapped(&mut self, row: usize) -> Option<bool> {
@@ -2196,15 +2209,16 @@ fn scan_search_matches(
     let mut chars = Vec::<(char, Position)>::new();
     for row in first_row..=last_row {
         for col in 0..cols {
-            let (contents, continuation) = screen.search_cell(row, col)?;
-            if continuation {
-                continue;
-            }
-            if contents.is_empty() {
-                chars.push((' ', Position { row, col }));
-            } else {
-                chars.extend(contents.chars().map(|c| (c, Position { row, col })));
-            }
+            screen.visit_search_cell(row, col, &mut |contents, continuation| {
+                if continuation {
+                    return;
+                }
+                if contents.is_empty() {
+                    chars.push((' ', Position { row, col }));
+                } else {
+                    chars.extend(contents.chars().map(|c| (c, Position { row, col })));
+                }
+            })?;
         }
         if row < last_row && !screen.search_row_wrapped(row)? {
             chars.push((
@@ -2264,8 +2278,18 @@ mod tests {
             (0, 0)
         }
 
-        fn search_cell(&mut self, _row: usize, col: u16) -> Option<(String, bool)> {
-            (col < 2).then(|| (String::new(), false))
+        fn visit_search_cell(
+            &mut self,
+            _row: usize,
+            col: u16,
+            visitor: &mut dyn FnMut(&str, bool),
+        ) -> Option<()> {
+            if col < 2 {
+                visitor("", false);
+                Some(())
+            } else {
+                None
+            }
         }
 
         fn search_row_wrapped(&mut self, _row: usize) -> Option<bool> {
