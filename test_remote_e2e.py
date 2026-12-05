@@ -215,19 +215,36 @@ class RemoteSessions(unittest.TestCase):
         self._stop_client(process)
 
     def drain_pty(self, fd):
+        output = bytearray()
+        output_lock = threading.Lock()
+
         def drain():
             while True:
                 try:
                     ready, _, _ = select.select([fd], [], [], .1)
-                    if ready and not os.read(fd, 65536):
-                        return
+                    if ready:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            return
+                        with output_lock:
+                            output.extend(chunk)
                 except (OSError, ValueError):
                     return
 
         thread = threading.Thread(target=drain, daemon=True)
         thread.start()
         self.pty_drainers.append(thread)
+        return output, output_lock
 
+    def wait_drained_pty_output(self, drained, expected, timeout=12):
+        output, output_lock = drained
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with output_lock:
+                if expected in output:
+                    return bytes(output)
+            time.sleep(.01)
+        self.fail(f'PTY did not render {expected!r}')
     def fake_ssh_env(self, label, body):
         fake_bin = self.root / f'fake-ssh-{label}'
         fake_bin.mkdir()
@@ -250,36 +267,41 @@ class RemoteSessions(unittest.TestCase):
             "        data=os.read(0,4096)\n"
             "        if not data: break\n"
             "        with open(sys.argv[1],'ab') as capture: capture.write(data)\n"
-            "        os.write(1,b'\\x1b[1;3H')\n"
+            "        if data == b'Z': os.write(1,b'\\r\\nREMOTE_Z_ACK\\r\\n')\n"
         )
         proc, terminal = self.start_pty(
-            'new', f'{TARGET}:{name}', '--', 'python3', '-u', '-c', app, str(capture),
+            'new', f'{TARGET}:{name}', '--', 'python3', '-u', '-c', app,
+            str(capture),
         )
         self.wait_for(lambda: name in self.remote_ls(), 'remote prediction session did not start')
         self.remote_names.add(name)
         self.wait_pty_output(terminal, b'abcdef')
+        drained = self.drain_pty(terminal)
 
         # Compare normal-mode keys with prediction off and on. Neither path
         # may leak cursor-navigation input to the application's PTY.
         os.write(terminal, b'\x1b\x1b')
         time.sleep(.1)
+        os.write(terminal, b'\x1bp')
+        self.wait_drained_pty_output(drained, b'Predict off')
+        time.sleep(.2)
         os.write(terminal, b'lh')
         time.sleep(.2)
         self.assertFalse(capture.exists(), 'prediction-off cursor keys reached the application PTY')
         os.write(terminal, b'\x1bp')
-        time.sleep(.2)
+        self.wait_drained_pty_output(drained, b'Predict active')
         os.write(terminal, b'lh')
         time.sleep(.2)
         self.assertFalse(capture.exists(), 'prediction-on cursor keys reached the application PTY')
 
-        # Verify an actual remote PTY input and its cursor-position response
-        # still reach the client after both navigation modes.
+        # Verify Insert input reaches the remote PTY once and its response
+        # reaches the attached client after both navigation modes.
         os.write(terminal, b'i')
         time.sleep(.1)
         os.write(terminal, b'Z')
         self.wait_for(lambda: capture.exists() and capture.read_bytes() == b'Z',
                       'remote Insert input was lost or duplicated on the PTY')
-        self.wait_pty_output(terminal, b'\x1b[2;3H')
+        self.wait_drained_pty_output(drained, b'REMOTE_Z_ACK')
         os.write(terminal, b'\x1b')
         self.disconnect(proc)
 

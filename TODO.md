@@ -3,93 +3,6 @@
 - [ ] TODO: Revisit headless session input when a concrete need arises [headless_session_input](#headless_session_input)
 - [ ] TODO: Add configurable per-window borders and gaps [window_borders](#window_borders)
 - [ ] TODO: Polish the rmux demo as features evolve [demo_polish](#demo_polish)
-- [ ] TODO: Predict Vim interactions on rmux clients [input_prediction](#input_prediction)
-  - [x] TODO: Define the safe prediction model [prediction_design](#prediction_design)
-    - [x] TODO: Set prediction constraints [prediction_constraints](#prediction_constraints)
-      - [x] TODO: Define prediction state and revision rules [prediction_invariants](#prediction_invariants)
-      - [x] TODO: Define prediction side-effect boundaries [prediction_side_effects](#prediction_side_effects)
-      - [x] TODO: Choose a shared prediction toggle [prediction_controls](#prediction_controls)
-      - [x] TODO: Define capability compatibility [prediction_protocol](#prediction_protocol)
-      - [x] TODO: Investigate a minimal safe history representation [history_representation](#history_representation)
-  - [x] TODO: Build a nonblocking latency relay [latency_infrastructure](#latency_infrastructure)
-    - [x] TODO: Implement isolated relay and traffic control [relay_core](#relay_core)
-      - [x] TODO: Relay Unix sockets through isolated paths [latency_relay](#latency_relay)
-      - [x] TODO: Delay both directions without blocking [latency_queues](#latency_queues)
-      - [x] TODO: Add deterministic traffic gates [latency_gates](#latency_gates)
-      - [x] TODO: Verify relay behavior and cleanup [latency_verify](#latency_verify)
-  - [x] TODO: Synchronize initial and incremental authoritative state [prediction_state](#prediction_state)
-    - [x] TODO: Transfer current state on attach [initial_attach](#initial_attach)
-      - [x] TODO: Send current screen on attach [history_initial](#history_initial)
-      - [x] TODO: Transfer required Vim continuation state [vim_state_transfer](#vim_state_transfer)
-      - [x] TODO: Negotiate prediction support [state_compatibility](#state_compatibility)
-    - [x] TODO: Maintain ordered incremental state [incremental_state](#incremental_state)
-      - [x] TODO: Sync ordinary output and screen changes [history_changes](#history_changes)
-      - [x] TODO: Order state, output, and acknowledgements [state_revisions](#state_revisions)
-      - [x] TODO: Recover from missed updates and reconnect [state_recovery](#state_recovery)
-      - [x] TODO: Synchronize resize changes [history_resize](#history_resize)
-      - [x] TODO: Test attach and incremental state [state_tests](#state_tests)
-      - [x] TODO: Measure incremental row-update traffic [row_bandwidth](#row_bandwidth)
-  - [x] TODO: Implement end-to-end cursor prediction [vim_prediction](#vim_prediction)
-    - [x] TODO: Predict simple cursor movement [cursor_prediction](#cursor_prediction)
-      - [x] TODO: Reuse the existing Vim engine on client state [prediction_engine](#prediction_engine)
-      - [x] TODO: Predict basic cursor motions [prediction_motion](#prediction_motion)
-      - [x] TODO: Send original input to the server once [prediction_input_once](#prediction_input_once)
-      - [x] TODO: Use one prediction toggle locally and remotely [prediction_ui_toggle](#prediction_ui_toggle)
-      - [x] TODO: Test simple cursor prediction [prediction_unit_tests](#prediction_unit_tests)
-    - [x] TODO: Reconcile pending predictions with authority [prediction_reconcile](#prediction_reconcile)
-      - [x] TODO: Track pending actions and context [pending_predictions](#pending_predictions)
-      - [x] TODO: Confirm predictions by server revision [confirm_predictions](#confirm_predictions)
-      - [x] TODO: Replay pending input after state changes [replay_predictions](#replay_predictions)
-      - [x] TODO: Fallback on focus or ownership conflicts [conflict_fallback](#conflict_fallback)
-      - [x] TODO: Prevent duplicate effects during replay [reconcile_effects](#reconcile_effects)
-      - [x] TODO: Avoid jumps for matching confirmations [reconcile_redraw](#reconcile_redraw)
-      - [x] TODO: Bound pending state and define fallback [prediction_bounds](#prediction_bounds)
-      - [x] TODO: Test ACK, replay, conflict, and bounds [reconcile_tests](#reconcile_tests)
-    - [x] TODO: Verify the cursor prediction cycle under latency [cursor_latency](#cursor_latency)
-      - [x] TODO: Verify cursor feedback before server response [cursor_latency_feedback](#cursor_latency_feedback)
-      - [x] TODO: Verify matching cursor confirmations do not jump [cursor_latency_match](#cursor_latency_match)
-      - [x] TODO: Verify cursor conflicts and bounded fallback under delay [cursor_latency_conflicts](#cursor_latency_conflicts)
-      - [x] TODO: Compare cursor prediction on and off under delay [cursor_latency_compare](#cursor_latency_compare)
-  - [x] TODO: Add bounded lazy history for prediction [lazy_history](#lazy_history)
-    - [x] TODO: Accumulate terminal history incrementally [history_accumulation](#history_accumulation)
-      - [x] TODO: Accumulate history from terminal output [history_incremental](#history_incremental)
-      - [x] TODO: Preserve row wrapping and cell fidelity [history_cells](#history_cells)
-      - [x] TODO: Fetch missing history on demand [history_fetch](#history_fetch)
-      - [x] TODO: Optionally prefetch nearby history [history_prefetch](#history_prefetch)
-      - [x] TODO: Bound cache and define eviction [history_bounds](#history_bounds)
-      - [x] TODO: Test lazy history fidelity and fallback [history_cache_tests](#history_cache_tests)
-  - [x] TODO: Extend prediction to other Vim interactions [extended_prediction](#extended_prediction)
-    - [x] TODO: Predict scrolling, counts, and modes [scroll_modes](#scroll_modes)
-      - [x] TODO: Predict safe scrolling [prediction_scroll](#prediction_scroll)
-      - [x] TODO: Predict count-prefixed motions [prediction_counts](#prediction_counts)
-      - [x] TODO: Predict mode changes [prediction_modes](#prediction_modes)
-      - [x] TODO: Test scroll/count/mode prediction [scroll_modes_tests](#scroll_modes_tests)
-    - [x] TODO: Predict search with authoritative fallback [search_prediction](#search_prediction)
-      - [x] TODO: Predict search prompts and navigation [prediction_search](#prediction_search)
-      - [x] TODO: Test search latency and reconciliation [search_tests](#search_tests)
-    - [x] TODO: Preview visual selection and yank safely [visual_yank](#visual_yank)
-      - [x] TODO: Preview visual selection [prediction_visual](#prediction_visual)
-      - [x] TODO: Preview yank feedback only [prediction_yank](#prediction_yank)
-      - [x] TODO: Write confirmed yank once [prediction_clipboard](#prediction_clipboard)
-      - [x] TODO: Test selection and yank under latency [visual_yank_tests](#visual_yank_tests)
-  - [x] TODO: Verify prediction end to end [prediction_acceptance](#prediction_acceptance)
-    - [x] TODO: Verify latency, output, and conflicts [latency_acceptance](#latency_acceptance)
-      - [x] TODO: Verify feedback precedes delayed response [latency_responsiveness](#latency_responsiveness)
-      - [x] TODO: Verify confirmations do not jump [latency_no_jumps](#latency_no_jumps)
-      - [x] TODO: Test simultaneous-client conflicts [latency_conflicts](#latency_conflicts)
-      - [x] TODO: Test prediction during terminal output [latency_output](#latency_output)
-      - [x] TODO: Test truncation, alternate screen, resize, reconnect [latency_boundaries](#latency_boundaries)
-    - [x] TODO: Verify effects, toggles, and existing workflows [effects_and_compat](#effects_and_compat)
-      - [x] TODO: Test clipboard, PTY input, and app control [latency_effects](#latency_effects)
-      - [x] TODO: Test prediction on/off locally and over SSH [latency_modes](#latency_modes)
-      - [x] TODO: Test existing local and remote workflows [latency_existing](#latency_existing)
-      - [x] TODO: Test explicit prediction and cache limits [latency_limits](#latency_limits)
-      - [x] TODO: Compare prediction modes under delay [latency_compare](#latency_compare)
-  - [x] TODO: Document and version prediction [prediction_release](#prediction_release)
-    - [x] TODO: Prepare user-facing release artifacts [release_artifacts](#release_artifacts)
-      - [x] TODO: Document prediction behavior and safety [prediction_docs](#prediction_docs)
-      - [x] TODO: Document reproducible latency comparisons [latency_docs](#latency_docs)
-      - [x] TODO: Update package version [prediction_version](#prediction_version)
 
 ## headless_session_input
 
@@ -109,677 +22,6 @@ Add optional individual borders around rmux windows, with configurable character
 - Scope: local
 
 Revisit the embedded rmux GIF or video as the project grows. Improve pacing and narration, choose a clear feature order, make the presentation more colorful and engaging, remove redundant actions, and include useful new features as they arrive.
-
-## input_prediction
-
-- Role: material
-- Scope: coordinated
-- Difficulty: 2 kyu
-- Uncertainty: high
-- Dependency: remote_sessions
-- Children: prediction_design & latency_infrastructure & prediction_state & vim_prediction & lazy_history & extended_prediction & prediction_acceptance & prediction_release
-
-
-Make Vim mode responsive under reasonable network latency. The server remains authoritative and state is shared across clients. Use the same prediction path for local and remote clients and reuse the existing Vim engine on authoritative row-backed terminal data. Keep vt100 parsing on the server; synchronize changed cells or rows incrementally, measure bandwidth, and do not fork or replace vt100 unless necessary. Start with bounded, safe cursor prediction and expand only when synchronized state and history make an action reliable. Transfer the current screen on attach, accumulate local history as output arrives, and fetch missing history lazily. Reconcile ordered pending input against server revisions, fall back safely on incomplete or conflicting state, and resume only when valid. Never duplicate PTY or application effects; show yank feedback speculatively but write the initiating client clipboard only once after authoritative confirmation. Do not predict split-window operations, buffer switches, or other application-controlled actions unless later explicitly proven safe. Verify fidelity through fragmented escapes, recovery, resize, alternate screens and history changes. Preserve existing rmux and local/remote session behavior.
-
-## prediction_design
-
-- Role: composite
-- Children: prediction_constraints
-- Scope: coordinated
-- Difficulty: 3 kyu
-
-Specify invariants, permitted side effects, compatibility, user control, and the terminal/history representation that makes client prediction safe.
-
-## latency_infrastructure
-
-- Role: composite
-- Children: relay_core
-- Scope: coordinated
-- Difficulty: 3 kyu
-
-Exercise real Unix-socket clients and servers under controlled delay with independent directional queues, concurrent in-flight traffic, and deterministic gates.
-
-## prediction_state
-
-- Role: composite
-- Children: initial_attach & incremental_state
-- Dependency: prediction_design
-- Scope: coordinated
-- Difficulty: 3 kyu
-
-Attach with authoritative current-screen cells, row identities and Vim continuation state, not all retained history. Synchronize only changed rows or cells during ordinary output; never rely on reconstructing hidden vt100 parser state. Use ordered revisions, capability checks and recovery. Measure traffic before adding compression or complicated synchronization.
-
-## vim_prediction
-
-- Role: composite
-- Children: cursor_prediction & prediction_reconcile & cursor_latency
-- Dependency: prediction_state & latency_infrastructure
-- Scope: coordinated
-- Difficulty: 3 kyu
-
-Reuse the existing Vim engine to predict simple cursor movement; use one toggle and reconcile authoritative state with pending input safely.
-
-## lazy_history
-
-- Role: composite
-- Children: history_accumulation
-- Dependency: vim_prediction
-- Scope: coordinated
-- Difficulty: 3 kyu
-
-Accumulate history incrementally and retrieve missing rows on demand, retaining exact terminal row identity, wrapping, and cell contents within explicit memory bounds.
-
-## extended_prediction
-
-- Role: composite
-- Children: scroll_modes & search_prediction & visual_yank
-- Dependency: vim_prediction & lazy_history
-- Scope: coordinated
-- Difficulty: 3 kyu
-
-Add scrolling/counts/modes, search, and visual selection/yank in separate molecules with authoritative fallback where state is incomplete.
-
-## prediction_acceptance
-
-- Role: composite
-- Children: latency_acceptance & effects_and_compat
-- Dependency: latency_infrastructure & vim_prediction & lazy_history & extended_prediction
-- Scope: coordinated
-- Difficulty: 3 kyu
-
-Prove behavior under latency, concurrency, terminal output, session boundaries, and existing local/remote workflows with prediction enabled and disabled.
-
-## prediction_release
-
-- Role: composite
-- Children: release_artifacts
-- Dependency: prediction_acceptance
-- Scope: coordinated
-- Difficulty: 3 kyu
-
-Document behavior, safety/fallback, clipboard confirmation, and reproducible latency comparisons; update package version after acceptance.
-
-## prediction_constraints
-
-- Role: molecule
-- Children: prediction_invariants & prediction_side_effects & prediction_controls & prediction_protocol & history_representation
-- Dependency: remote_sessions
-- Scope: coordinated
-- Difficulty: 4 kyu
-
-Resolve state invariants, effect ownership, protocol compatibility, controls, and the safe representation of terminal history.
-
-## prediction_invariants
-
-- Role: atomic
-- Dependency: remote_sessions
-
-Maintain a coherent server checkpoint with a monotonic state revision and the originating client input sequence it includes. An input acknowledgement alone does not confirm that matching state has arrived: retire a pending input only when its authoritative effect is included in the installed checkpoint. Keep bounded, ordered pending inputs with buffer and focus context. Apply each new checkpoint atomically, then replay only still-pending safe inputs in their original order. Server-side ordering must include competing clients, terminal output, resize and shared focus changes. On gaps, snapshot recovery, stale context or reconnect, invalidate unsafe predictions until a coherent base is available; never replay input from a previous connection.
-
-## prediction_side_effects
-
-- Role: atomic
-- Dependency: remote_sessions
-
-Send each original input to the server once. Prediction, reconciliation, history fetch and replay are visual/state computations only: they must not send input again, write to the PTY or update the clipboard. Application-controlled bindings and uncertain modes or targets use server-authoritative behavior. The server computes yank text; only the initiating client writes its clipboard after receiving the authoritative yank. Do not duplicate that write.
-
-## prediction_controls
-
-- Role: atomic
-- Dependency: remote_sessions
-
-Use one client-side prediction toggle for local and remote attachments and for the latency comparison. Prediction remains disabled for ordinary use until cursor prediction and reconciliation have been verified together. Disabling it preserves existing authoritative behavior.
-
-## prediction_protocol
-
-- Role: atomic
-- Dependency: remote_sessions
-
-Negotiate an explicit prediction protocol capability on attachment. Use revised state only when both peers support its ordering and checkpoint semantics. If either peer lacks support or synchronization becomes invalid, retain server-authoritative behavior; do not interpret an acknowledgement as a complete state checkpoint.
-
-## history_representation
-
-- Role: atomic
-- Dependency: remote_sessions
-
-The server terminal parser is authoritative. Synchronize a row-backed representation containing cell contents, attributes, wrapping and retained-row coordinates. Track ordinary primary-screen scroll and eviction; observe terminal control sequences across output chunks and invalidate the affected cache epoch for ambiguous row movement, partial scroll regions, reset, resize, alternate screens or other uncertain state. Never infer identity from matching contents. Missing or invalidated history falls back to the server. Send only the current screen initially, accumulate history incrementally, and fetch missing older rows on demand. Do not modify, fork or replace vt100 unless necessary. Bound cached rows, requests and pending inputs; fetching never resubmits input.
-
-## relay_core
-
-- Role: molecule
-- Children: latency_relay & latency_queues & latency_gates & latency_verify
-- Scope: coordinated
-- Difficulty: 4 kyu
-
-Build the relay core independently of prediction; preserve ordered byte streams without blocking client handling.
-
-## latency_relay
-
-- Role: atomic
-
-Create isolated runtime socket paths and relay real client/server connections without disturbing existing sessions.
-
-## latency_queues
-
-- Role: atomic
-
-Delay each direction independently while preserving order and allowing multiple inputs in flight; do not block the client event loop or turn ordinary delay into unintended backpressure.
-
-## latency_gates
-
-- Role: atomic
-
-Provide controls to hold and release directional traffic at known points for reproducible race and ACK tests.
-
-## latency_verify
-
-- Role: atomic
-
-Test directional delays, ordering, concurrent sessions, socket isolation, and cleanup on normal and failed shutdown.
-
-## initial_attach
-
-- Role: molecule
-- Children: history_initial & vim_state_transfer & state_compatibility
-- Dependency: prediction_design & relay_core
-- Scope: coordinated
-- Difficulty: 4 kyu
-
-Transfer the authoritative current-screen cells and the continuation state needed to start prediction; identify retained and cached row ranges without transferring complete history. Establish a coherent capability-negotiated checkpoint and retain server-authoritative fallback.
-
-## history_initial
-
-- Role: atomic
-- Dependency: prediction_design & relay_core
-
-Send authoritative current-screen cells, attributes, wrapped-row boundaries and row identities on attach; identify cached and server-retained history separately without transferring complete history.
-
-## vim_state_transfer
-
-- Role: atomic
-- Dependency: prediction_design & relay_core
-
-Transfer only shared Vim-engine state required for correct continuation, including mode, counts and sequences, search and selection anchors as applicable; fall back when continuation state is unavailable.
-
-## state_compatibility
-
-- Role: atomic
-- Dependency: prediction_design & relay_core
-
-Keep server-authoritative behavior when peer capabilities or state formats do not match.
-
-## incremental_state
-
-- Role: molecule
-- Children: history_changes & state_revisions & state_recovery & history_resize & state_tests & row_bandwidth
-- Dependency: initial_attach & relay_core
-- Scope: coordinated
-- Difficulty: 4 kyu
-
-Synchronize ordinary terminal output and Vim state updates incrementally after the initial attach snapshot.
-
-## history_changes
-
-- Role: atomic
-- Dependency: initial_attach & relay_core
-
-Synchronize ordinary output as incremental authoritative changed cells or rows, not raw terminal bytes interpreted by a second parser. Do not repeatedly send complete screens or retained history; measure traffic before adding compression or elaborate optimization.
-
-## state_revisions
-
-- Role: atomic
-- Dependency: initial_attach & relay_core
-
-Associate server processing, client ACK, buffer state, and shared focus with monotonic ordering/revisions.
-
-## state_recovery
-
-- Role: atomic
-- Dependency: initial_attach & relay_core
-
-Detect gaps and restore a valid authoritative snapshot before resuming prediction.
-
-## history_resize
-
-- Role: atomic
-- Dependency: initial_attach & relay_core
-
-Keep screen dimensions, cursor and relevant Vim state consistent across resize.
-
-## state_tests
-
-- Role: atomic
-- Dependency: initial_attach & relay_core
-
-Cover initial screen, incremental changed-row traffic, fragmented escape sequences, recovery, revisions, resize, alternate screens, history changes and unsupported peers. Compare rendered cells and attributes rather than raw output bytes.
-
-## cursor_prediction
-
-- Role: molecule
-- Children: prediction_engine & prediction_motion & prediction_input_once & prediction_ui_toggle & prediction_unit_tests
-- Dependency: prediction_state & latency_infrastructure
-- Scope: coordinated
-- Difficulty: 4 kyu
-
-Reuse the established engine for a narrow safe cursor-motion subset; pass original input through exactly once.
-
-## prediction_engine
-
-- Role: atomic
-- Dependency: prediction_state & latency_infrastructure
-
-Invoke the shared engine against client prediction state rather than a separate key interpreter.
-
-## prediction_motion
-
-- Role: atomic
-- Dependency: prediction_state & latency_infrastructure
-
-Predict simple navigation first; leave unsupported motions and uncertain commands authoritative.
-
-## prediction_input_once
-
-- Role: atomic
-- Dependency: prediction_state & latency_infrastructure
-
-Preserve normal PTY passthrough and app control; local prediction and replay never resubmit input.
-
-## prediction_ui_toggle
-
-- Role: atomic
-- Dependency: prediction_state & latency_infrastructure
-
-Use the same control and behavior for local and remote clients.
-
-## prediction_unit_tests
-
-- Role: atomic
-- Dependency: prediction_state & latency_infrastructure
-
-Test simple cursor prediction under latency, including the shared local/remote path, prediction disabled, unsafe-state fallback, application-controlled bindings and PTY passthrough.
-
-## prediction_reconcile
-
-- Role: molecule
-- Children: pending_predictions & confirm_predictions & replay_predictions & conflict_fallback & reconcile_effects & reconcile_redraw & prediction_bounds & reconcile_tests
-- Dependency: cursor_prediction & relay_core
-- Scope: coordinated
-- Difficulty: 4 kyu
-
-Maintain authoritative state plus ordered optimistic actions; match ACKs, replay safe input, and bound queued state.
-
-## pending_predictions
-
-- Role: atomic
-- Dependency: cursor_prediction & relay_core
-
-Record input order, originating client, buffer/focus context, and authoritative base revision.
-
-## confirm_predictions
-
-- Role: atomic
-- Dependency: cursor_prediction & relay_core
-
-Retire only predictions confirmed by corresponding authoritative revision and ACK.
-
-## replay_predictions
-
-- Role: atomic
-- Dependency: cursor_prediction & relay_core
-
-Replay in original order only when updated authoritative state and context permit.
-
-## conflict_fallback
-
-- Role: atomic
-- Dependency: cursor_prediction & relay_core
-
-Discard unsafe predictions when shared focus, ownership, or state is ambiguous and resume from authority.
-
-## reconcile_effects
-
-- Role: atomic
-- Dependency: cursor_prediction & relay_core
-
-Keep rollback/replay visual-only; never repeat PTY, clipboard, or application side effects.
-
-## reconcile_redraw
-
-- Role: atomic
-- Dependency: cursor_prediction & relay_core
-
-Keep displayed cursor stable when server confirms predicted state.
-
-## prediction_bounds
-
-- Role: atomic
-- Dependency: cursor_prediction & relay_core
-
-Bound pending actions, bytes and synchronization queues. On a stalled connection or exceeded limit, fall back to authoritative behavior without losing or duplicating input; resume prediction only with coherent state.
-
-## reconcile_tests
-
-- Role: atomic
-- Dependency: cursor_prediction & relay_core
-
-Exercise in-flight actions, delayed ACKs, mismatches, other-client changes, focus changes, limits, fallback, and resumption.
-
-## history_accumulation
-
-- Role: molecule
-- Children: history_incremental & history_cells & history_fetch & history_prefetch & history_bounds & history_cache_tests
-- Dependency: vim_prediction
-- Scope: coordinated
-- Difficulty: 4 kyu
-
-Accumulate locally observed history and request missing older rows on demand. Preserve row identity, wrapping and cell contents without assuming the vt100 parser can prepend rows. Bound the cache and outstanding requests; handle truncation, history clearing, alternate screens, resize, stale responses and reconnects. Fall back to server behavior when history is insufficient.
-
-## history_incremental
-
-- Role: atomic
-- Dependency: vim_prediction
-
-Accumulate locally observed history using stable retained-row coordinates through ordinary scrolling and eviction. Observe fragmented terminal sequences and invalidate affected caches whenever row identity is ambiguous; do not infer identities from contents. Fall back to authoritative server behavior when cache coverage is uncertain.
-
-## history_cells
-
-- Role: atomic
-- Dependency: vim_prediction
-
-Preserve authoritative wrapped-row boundaries, Unicode cell contents, widths and terminal attributes in the row-backed representation used by the shared Vim engine and renderer.
-
-## history_fetch
-
-- Role: atomic
-- Dependency: vim_prediction
-
-Request missing row ranges when needed; return authoritative data or safely fall back when unavailable.
-
-## history_prefetch
-
-- Role: atomic
-- Dependency: vim_prediction
-
-Consider prefetching near the cached boundary only if it improves responsiveness without unnecessary complexity; do not require a sophisticated cache.
-
-## history_bounds
-
-- Role: atomic
-- Dependency: vim_prediction
-
-Specify row/byte limits, eviction, reset/alternate-screen/resize/reconnect behavior, and explicitly mark incomplete ranges.
-
-## history_cache_tests
-
-- Role: atomic
-- Dependency: vim_prediction
-
-Test identity, wrapping/cells, demand fetch, prefetch, bounds, eviction, resets, alternate screen, resize, reconnect, and incomplete-cache fallback.
-
-## scroll_modes
-
-- Role: molecule
-- Children: prediction_scroll & prediction_counts & prediction_modes & scroll_modes_tests
-- Dependency: lazy_history & vim_prediction
-- Scope: coordinated
-- Difficulty: 4 kyu
-
-Extend only actions whose state is represented and reconciled; test latency timing and reconciliation.
-
-## prediction_scroll
-
-- Role: atomic
-- Dependency: lazy_history & vim_prediction
-
-Predict supported scrolling only when required rows and screen geometry are available.
-
-## prediction_counts
-
-- Role: atomic
-- Dependency: lazy_history & vim_prediction
-
-Handle count accumulation and cancellation consistently with the shared engine.
-
-## prediction_modes
-
-- Role: atomic
-- Dependency: lazy_history & vim_prediction
-
-Predict supported transitions while leaving unsupported/app-controlled bindings authoritative.
-
-## scroll_modes_tests
-
-- Role: atomic
-- Dependency: lazy_history & vim_prediction
-
-Under delay, verify feedback, ACK matching, replay/conflict, and incomplete-state fallback.
-
-## search_prediction
-
-- Role: molecule
-- Children: prediction_search & search_tests
-- Dependency: scroll_modes
-- Scope: coordinated
-- Difficulty: 4 kyu
-
-Show search prompt and matches only when local history is complete enough; otherwise defer to the server.
-
-## prediction_search
-
-- Role: atomic
-- Dependency: scroll_modes
-
-Predict prompt editing and match navigation when relevant history is present; otherwise use server-authoritative search, including searches that require the complete retained history.
-
-## search_tests
-
-- Role: atomic
-- Dependency: scroll_modes
-
-Test gated prompt/match feedback, delayed ACK, conflicting output, and incomplete-history fallback.
-
-## visual_yank
-
-- Role: molecule
-- Children: prediction_visual & prediction_yank & prediction_clipboard & visual_yank_tests
-- Dependency: search_prediction
-- Scope: coordinated
-- Difficulty: 4 kyu
-
-Predict selection feedback and yank preview; write initiating client clipboard exactly once after server confirmation.
-
-## prediction_visual
-
-- Role: atomic
-- Dependency: search_prediction
-
-Predict highlighting only while anchors and referenced rows remain valid.
-
-## prediction_yank
-
-- Role: atomic
-- Dependency: search_prediction
-
-Show speculative feedback without clipboard writes or external effects.
-
-## prediction_clipboard
-
-- Role: atomic
-- Dependency: search_prediction
-
-Write only the server-confirmed yank to initiating client clipboard, at most once.
-
-## visual_yank_tests
-
-- Role: atomic
-- Dependency: search_prediction
-
-Verify selection reconciliation, delayed confirmation, exactly-once clipboard, replay/conflict safety, and no speculative write.
-
-## latency_acceptance
-
-- Role: molecule
-- Children: latency_responsiveness & latency_no_jumps & latency_conflicts & latency_output & latency_boundaries
-- Dependency: extended_prediction
-- Scope: coordinated
-- Difficulty: 4 kyu
-
-Run focused end-to-end tests with relay/gates, covering prediction timing and reconciliation.
-
-## latency_responsiveness
-
-- Role: atomic
-- Dependency: extended_prediction
-
-Show supported cursor feedback before releasing the response gate.
-
-## latency_no_jumps
-
-- Role: atomic
-- Dependency: extended_prediction
-
-Confirm matching ACK leaves cursor/selection visually stable.
-
-## latency_conflicts
-
-- Role: atomic
-- Dependency: extended_prediction
-
-Interleave clients and verify authority, replay/discard, and no cross-client corruption.
-
-## latency_output
-
-- Role: atomic
-- Dependency: extended_prediction
-
-Interleave ordinary output/history changes with pending predictions.
-
-## latency_boundaries
-
-- Role: atomic
-- Dependency: extended_prediction
-
-Verify fallback and recovery across truncation, screen changes, resize, reconnect.
-
-## effects_and_compat
-
-- Role: molecule
-- Children: latency_effects & latency_modes & latency_existing & latency_limits & latency_compare
-- Dependency: extended_prediction
-- Scope: coordinated
-- Difficulty: 4 kyu
-
-Exercise no-duplicate-effect and compatibility requirements against real app/session workflows.
-
-## latency_effects
-
-- Role: atomic
-- Dependency: extended_prediction
-
-Include Neovim-controlled bindings; assert no duplicate PTY input, clipboard writes, or other effects.
-
-## latency_modes
-
-- Role: atomic
-- Dependency: extended_prediction
-
-Verify shared toggle and authority with prediction enabled and disabled locally and over SSH.
-
-## latency_existing
-
-- Role: atomic
-- Dependency: extended_prediction
-
-Run existing session workflows unchanged with prediction disabled and enabled where supported.
-
-## latency_limits
-
-- Role: atomic
-- Dependency: extended_prediction
-
-Exercise queue/cache limits, fallback at limits, and resumption after state becomes usable.
-
-## release_artifacts
-
-- Role: molecule
-- Children: prediction_docs & latency_docs & prediction_version
-- Dependency: prediction_acceptance
-- Scope: coordinated
-- Difficulty: 4 kyu
-
-Update docs after acceptance proves behavior; apply repository package versioning policy.
-
-## prediction_docs
-
-- Role: atomic
-- Dependency: prediction_acceptance
-
-Document supported predictions, authority, fallback, compatibility, toggle, and clipboard confirmation.
-
-## latency_docs
-
-- Role: atomic
-- Dependency: prediction_acceptance
-
-Describe safe relay/gate usage and comparing enabled/disabled without disrupting sessions.
-
-## prediction_version
-
-- Role: atomic
-- Dependency: prediction_acceptance
-
-Apply repository semantic-versioning policy and name any compatibility break.
-
-## latency_compare
-
-- Role: atomic
-- Dependency: extended_prediction
-
-Make manual prediction-on/off comparisons easy without affecting existing sessions or installed binaries; validate how the shared toggle is selected.
-
-## cursor_latency
-
-- Role: molecule
-- Scope: coordinated
-- Difficulty: 3 kyu
-- Dependency: prediction_reconcile & relay_core
-- Children: cursor_latency_feedback & cursor_latency_match & cursor_latency_conflicts & cursor_latency_compare
-
-Use the early latency relay to verify simple cursor prediction and reconciliation before extending prediction. This coordinated work depends on cursor reconciliation and is difficult because several inputs and competing updates may be in flight.
-
-## cursor_latency_feedback
-
-- Role: atomic
-- Dependency: prediction_reconcile & relay_core
-
-
-## cursor_latency_match
-
-- Role: atomic
-- Dependency: prediction_reconcile & relay_core
-
-
-## cursor_latency_conflicts
-
-- Role: atomic
-- Dependency: prediction_reconcile & relay_core
-
-Cover simultaneous clients, multiple inputs in flight and stalled connections.
-
-## cursor_latency_compare
-
-- Role: atomic
-- Dependency: prediction_reconcile & relay_core
-
-Use the same implementation for local and remote sessions and keep the test isolated from existing sessions and installations.
-
-## row_bandwidth
-
-- Role: atomic
-- Dependency: initial_attach & relay_core
-
-Measure bytes sent for ordinary typing, scrolling and style-heavy output relative to full-screen checkpoints. Verify unchanged rows and complete history are not repeatedly transferred; use the measurements to guide optimization without adding premature compression.
 
 # DONEs
 
@@ -1052,6 +294,121 @@ Measure bytes sent for ordinary typing, scrolling and style-heavy output relativ
       - [x] DONE: Document remote session usage and prerequisites [remote_docs](#remote_docs)
       - [x] DONE: Update the package version for remote session support [remote_version](#remote_version)
 
+- [x] DONE: Predict Vim interactions on rmux clients [input_prediction](#input_prediction)
+  - [x] DONE: Define the safe prediction model [prediction_design](#prediction_design)
+    - [x] DONE: Set prediction constraints [prediction_constraints](#prediction_constraints)
+      - [x] DONE: Define prediction state and revision rules [prediction_invariants](#prediction_invariants)
+      - [x] DONE: Define prediction side-effect boundaries [prediction_side_effects](#prediction_side_effects)
+      - [x] DONE: Choose a shared prediction toggle [prediction_controls](#prediction_controls)
+      - [x] DONE: Define capability compatibility [prediction_protocol](#prediction_protocol)
+      - [x] DONE: Investigate a minimal safe history representation [history_representation](#history_representation)
+  - [x] DONE: Build a nonblocking latency relay [latency_infrastructure](#latency_infrastructure)
+    - [x] DONE: Implement isolated relay and traffic control [relay_core](#relay_core)
+      - [x] DONE: Relay Unix sockets through isolated paths [latency_relay](#latency_relay)
+      - [x] DONE: Delay both directions without blocking [latency_queues](#latency_queues)
+      - [x] DONE: Add deterministic traffic gates [latency_gates](#latency_gates)
+      - [x] DONE: Verify relay behavior and cleanup [latency_verify](#latency_verify)
+  - [x] DONE: Synchronize initial and incremental authoritative state [prediction_state](#prediction_state)
+    - [x] DONE: Transfer current state on attach [initial_attach](#initial_attach)
+      - [x] DONE: Send current screen on attach [history_initial](#history_initial)
+      - [x] DONE: Transfer required Vim continuation state [vim_state_transfer](#vim_state_transfer)
+      - [x] DONE: Negotiate prediction support [state_compatibility](#state_compatibility)
+    - [x] DONE: Maintain ordered incremental state [incremental_state](#incremental_state)
+      - [x] DONE: Sync ordinary output and screen changes [history_changes](#history_changes)
+      - [x] DONE: Order state, output, and acknowledgements [state_revisions](#state_revisions)
+      - [x] DONE: Recover from missed updates and reconnect [state_recovery](#state_recovery)
+      - [x] DONE: Synchronize resize changes [history_resize](#history_resize)
+      - [x] DONE: Test attach and incremental state [state_tests](#state_tests)
+      - [x] DONE: Measure incremental row-update traffic [row_bandwidth](#row_bandwidth)
+  - [x] DONE: Implement end-to-end cursor prediction [vim_prediction](#vim_prediction)
+    - [x] DONE: Predict simple cursor movement [cursor_prediction](#cursor_prediction)
+      - [x] DONE: Reuse the existing Vim engine on client state [prediction_engine](#prediction_engine)
+      - [x] DONE: Predict basic cursor motions [prediction_motion](#prediction_motion)
+      - [x] DONE: Send original input to the server once [prediction_input_once](#prediction_input_once)
+      - [x] DONE: Use one prediction toggle locally and remotely [prediction_ui_toggle](#prediction_ui_toggle)
+      - [x] DONE: Test simple cursor prediction [prediction_unit_tests](#prediction_unit_tests)
+    - [x] DONE: Reconcile pending predictions with authority [prediction_reconcile](#prediction_reconcile)
+      - [x] DONE: Track pending actions and context [pending_predictions](#pending_predictions)
+      - [x] DONE: Confirm predictions by server revision [confirm_predictions](#confirm_predictions)
+      - [x] DONE: Replay pending input after state changes [replay_predictions](#replay_predictions)
+      - [x] DONE: Fallback on focus or ownership conflicts [conflict_fallback](#conflict_fallback)
+      - [x] DONE: Prevent duplicate effects during replay [reconcile_effects](#reconcile_effects)
+      - [x] DONE: Avoid jumps for matching confirmations [reconcile_redraw](#reconcile_redraw)
+      - [x] DONE: Bound pending state and define fallback [prediction_bounds](#prediction_bounds)
+      - [x] DONE: Test ACK, replay, conflict, and bounds [reconcile_tests](#reconcile_tests)
+    - [x] DONE: Verify the cursor prediction cycle under latency [cursor_latency](#cursor_latency)
+      - [x] DONE: Verify cursor feedback before server response [cursor_latency_feedback](#cursor_latency_feedback)
+      - [x] DONE: Verify matching cursor confirmations do not jump [cursor_latency_match](#cursor_latency_match)
+      - [x] DONE: Verify cursor conflicts and bounded fallback under delay [cursor_latency_conflicts](#cursor_latency_conflicts)
+      - [x] DONE: Compare cursor prediction on and off under delay [cursor_latency_compare](#cursor_latency_compare)
+  - [x] DONE: Add bounded lazy history for prediction [lazy_history](#lazy_history)
+    - [x] DONE: Accumulate terminal history incrementally [history_accumulation](#history_accumulation)
+      - [x] DONE: Accumulate history from terminal output [history_incremental](#history_incremental)
+      - [x] DONE: Preserve row wrapping and cell fidelity [history_cells](#history_cells)
+      - [x] DONE: Fetch missing history on demand [history_fetch](#history_fetch)
+      - [x] DONE: Optionally prefetch nearby history [history_prefetch](#history_prefetch)
+      - [x] DONE: Bound cache and define eviction [history_bounds](#history_bounds)
+      - [x] DONE: Test lazy history fidelity and fallback [history_cache_tests](#history_cache_tests)
+  - [x] DONE: Extend prediction to other Vim interactions [extended_prediction](#extended_prediction)
+    - [x] DONE: Predict scrolling, counts, and modes [scroll_modes](#scroll_modes)
+      - [x] DONE: Predict safe scrolling [prediction_scroll](#prediction_scroll)
+      - [x] DONE: Predict count-prefixed motions [prediction_counts](#prediction_counts)
+      - [x] DONE: Predict mode changes [prediction_modes](#prediction_modes)
+      - [x] DONE: Test scroll/count/mode prediction [scroll_modes_tests](#scroll_modes_tests)
+    - [x] DONE: Predict search with authoritative fallback [search_prediction](#search_prediction)
+      - [x] DONE: Predict search prompts and navigation [prediction_search](#prediction_search)
+      - [x] DONE: Test search latency and reconciliation [search_tests](#search_tests)
+    - [x] DONE: Preview visual selection and yank safely [visual_yank](#visual_yank)
+      - [x] DONE: Preview visual selection [prediction_visual](#prediction_visual)
+      - [x] DONE: Preview yank feedback only [prediction_yank](#prediction_yank)
+      - [x] DONE: Write confirmed yank once [prediction_clipboard](#prediction_clipboard)
+      - [x] DONE: Test selection and yank under latency [visual_yank_tests](#visual_yank_tests)
+  - [x] DONE: Verify prediction end to end [prediction_acceptance](#prediction_acceptance)
+    - [x] DONE: Verify latency, output, and conflicts [latency_acceptance](#latency_acceptance)
+      - [x] DONE: Verify feedback precedes delayed response [latency_responsiveness](#latency_responsiveness)
+      - [x] DONE: Verify confirmations do not jump [latency_no_jumps](#latency_no_jumps)
+      - [x] DONE: Test simultaneous-client conflicts [latency_conflicts](#latency_conflicts)
+      - [x] DONE: Test prediction during terminal output [latency_output](#latency_output)
+      - [x] DONE: Test truncation, alternate screen, resize, reconnect [latency_boundaries](#latency_boundaries)
+    - [x] DONE: Verify effects, toggles, and existing workflows [effects_and_compat](#effects_and_compat)
+      - [x] DONE: Test clipboard, PTY input, and app control [latency_effects](#latency_effects)
+      - [x] DONE: Test prediction on/off locally and over SSH [latency_modes](#latency_modes)
+      - [x] DONE: Test existing local and remote workflows [latency_existing](#latency_existing)
+      - [x] DONE: Test explicit prediction and cache limits [latency_limits](#latency_limits)
+      - [x] DONE: Compare prediction modes under delay [latency_compare](#latency_compare)
+  - [x] DONE: Document and version prediction [prediction_release](#prediction_release)
+    - [x] DONE: Prepare user-facing release artifacts [release_artifacts](#release_artifacts)
+      - [x] DONE: Document prediction behavior and safety [prediction_docs](#prediction_docs)
+      - [x] DONE: Document reproducible latency comparisons [latency_docs](#latency_docs)
+      - [x] DONE: Update package version [prediction_version](#prediction_version)
+  - [x] DONE: Address input prediction review feedback [prediction_review](#prediction_review)
+    - [x] DONE: Make prediction toggle observable and reliable [feedback_toggle](#feedback_toggle)
+      - [x] DONE: Handle toggle across pending mode transitions [toggle_context](#toggle_context)
+      - [x] DONE: Display clear prediction status [toggle_status](#toggle_status)
+      - [x] DONE: Verify toggle under latency and app control [toggle_verify](#toggle_verify)
+    - [x] DONE: Predict available Vim interactions [feedback_motion](#feedback_motion)
+      - [x] DONE: Inventory Vim interaction prediction coverage [motion_inventory](#motion_inventory)
+      - [x] DONE: Predict Vim actions with the shared engine [motion_shared](#motion_shared)
+      - [x] DONE: Verify Vim prediction against authority [motion_verify](#motion_verify)
+    - [x] DONE: Fetch missing prediction history [feedback_history](#feedback_history)
+      - [x] DONE: Fetch missing scrolling history [history_scroll_fix](#history_scroll_fix)
+      - [x] DONE: Fetch missing motion target history [history_targets](#history_targets)
+      - [x] DONE: Verify cache misses and reuse [feedback_history_verify](#feedback_history_verify)
+      - [x] DONE: Keep retained history fetchable after terminal changes [history_identity_recovery](#history_identity_recovery)
+      - [x] DONE: Retain history independently per buffer [history_buffer_retention](#history_buffer_retention)
+      - [x] DONE: Resume prediction after history becomes available [history_prediction_recovery](#history_prediction_recovery)
+      - [x] DONE: Add reproducible interactive shell history checks [history_shell_reproduction](#history_shell_reproduction)
+      - [x] DONE: Verify repeated shell history navigation [history_shell_warm](#history_shell_warm)
+    - [x] DONE: Verify and document prediction experience [feedback_acceptance](#feedback_acceptance)
+      - [x] DONE: Verify Vim interactions under latency [action_latency](#action_latency)
+      - [x] DONE: Assess optional prediction diagnostics [prediction_diagnostics](#prediction_diagnostics)
+      - [x] DONE: Verify local and remote regression safety [feedback_regression](#feedback_regression)
+      - [x] DONE: Update user-facing prediction guidance [feedback_docs](#feedback_docs)
+      - [x] DONE: Reduce repeated search-state traffic [match_state_traffic](#match_state_traffic)
+      - [x] DONE: Verify Visual-origin search reconciliation [visual_search_review](#visual_search_review)
+      - [x] DONE: Verify remote prediction and PTY input [remote_pty_verification](#remote_pty_verification)
+      - [x] DONE: Run final prediction acceptance checks [final_prediction_check](#final_prediction_check)
+    - [x] DONE: Compose reviewed prediction changes [feedback_compose](#feedback_compose)
 ## rmux
 
 - Role: material
@@ -2853,3 +2210,904 @@ Document SSH configuration, remote installation, list targets, remote cwd and co
 - Role: atomic
 
 Apply the repository semantic-versioning policy for the added functionality and name compatibility break.
+
+## input_prediction
+
+- Role: material
+- Scope: coordinated
+- Difficulty: 2 kyu
+- Uncertainty: high
+- Dependency: remote_sessions
+- Children: prediction_design & latency_infrastructure & prediction_state & vim_prediction & lazy_history & extended_prediction & prediction_acceptance & prediction_release & prediction_review
+
+
+Make Vim mode responsive under reasonable network latency. The server remains authoritative and state is shared across clients. Use the same prediction path for local and remote clients and reuse the existing Vim engine on authoritative row-backed terminal data. Keep vt100 parsing on the server; synchronize changed cells or rows incrementally, measure bandwidth, and do not fork or replace vt100 unless necessary. Start with bounded, safe cursor prediction and expand only when synchronized state and history make an action reliable. Transfer the current screen on attach, accumulate local history as output arrives, and fetch missing history lazily. Reconcile ordered pending input against server revisions, fall back safely on incomplete or conflicting state, and resume only when valid. Never duplicate PTY or application effects; show yank feedback speculatively but write the initiating client clipboard only once after authoritative confirmation. Do not predict split-window operations, buffer switches, or other application-controlled actions unless later explicitly proven safe. Verify fidelity through fragmented escapes, recovery, resize, alternate screens and history changes. Preserve existing rmux and local/remote session behavior.
+
+## prediction_design
+
+- Role: composite
+- Children: prediction_constraints
+- Scope: coordinated
+- Difficulty: 3 kyu
+
+Specify invariants, permitted side effects, compatibility, user control, and the terminal/history representation that makes client prediction safe.
+
+## latency_infrastructure
+
+- Role: composite
+- Children: relay_core
+- Scope: coordinated
+- Difficulty: 3 kyu
+
+Exercise real Unix-socket clients and servers under controlled delay with independent directional queues, concurrent in-flight traffic, and deterministic gates.
+
+## prediction_state
+
+- Role: composite
+- Children: initial_attach & incremental_state
+- Dependency: prediction_design
+- Scope: coordinated
+- Difficulty: 3 kyu
+
+Attach with authoritative current-screen cells, row identities and Vim continuation state, not all retained history. Synchronize only changed rows or cells during ordinary output; never rely on reconstructing hidden vt100 parser state. Use ordered revisions, capability checks and recovery. Measure traffic before adding compression or complicated synchronization.
+
+## vim_prediction
+
+- Role: composite
+- Children: cursor_prediction & prediction_reconcile & cursor_latency
+- Dependency: prediction_state & latency_infrastructure
+- Scope: coordinated
+- Difficulty: 3 kyu
+
+Reuse the existing Vim engine to predict simple cursor movement; use one toggle and reconcile authoritative state with pending input safely.
+
+## lazy_history
+
+- Role: composite
+- Children: history_accumulation
+- Dependency: vim_prediction
+- Scope: coordinated
+- Difficulty: 3 kyu
+
+Accumulate history incrementally and retrieve missing rows on demand, retaining exact terminal row identity, wrapping, and cell contents within explicit memory bounds.
+
+## extended_prediction
+
+- Role: composite
+- Children: scroll_modes & search_prediction & visual_yank
+- Dependency: vim_prediction & lazy_history
+- Scope: coordinated
+- Difficulty: 3 kyu
+
+Add scrolling/counts/modes, search, and visual selection/yank in separate molecules with authoritative fallback where state is incomplete.
+
+## prediction_acceptance
+
+- Role: composite
+- Children: latency_acceptance & effects_and_compat
+- Dependency: latency_infrastructure & vim_prediction & lazy_history & extended_prediction
+- Scope: coordinated
+- Difficulty: 3 kyu
+
+Prove behavior under latency, concurrency, terminal output, session boundaries, and existing local/remote workflows with prediction enabled and disabled.
+
+## prediction_release
+
+- Role: composite
+- Children: release_artifacts
+- Dependency: prediction_acceptance
+- Scope: coordinated
+- Difficulty: 3 kyu
+
+Document behavior, safety/fallback, clipboard confirmation, and reproducible latency comparisons; update package version after acceptance.
+
+## prediction_constraints
+
+- Role: molecule
+- Children: prediction_invariants & prediction_side_effects & prediction_controls & prediction_protocol & history_representation
+- Dependency: remote_sessions
+- Scope: coordinated
+- Difficulty: 4 kyu
+
+Resolve state invariants, effect ownership, protocol compatibility, controls, and the safe representation of terminal history.
+
+## prediction_invariants
+
+- Role: atomic
+- Dependency: remote_sessions
+
+Maintain a coherent server checkpoint with a monotonic state revision and the originating client input sequence it includes. An input acknowledgement alone does not confirm that matching state has arrived: retire a pending input only when its authoritative effect is included in the installed checkpoint. Keep bounded, ordered pending inputs with buffer and focus context. Apply each new checkpoint atomically, then replay only still-pending safe inputs in their original order. Server-side ordering must include competing clients, terminal output, resize and shared focus changes. On gaps, snapshot recovery, stale context or reconnect, invalidate unsafe predictions until a coherent base is available; never replay input from a previous connection.
+
+## prediction_side_effects
+
+- Role: atomic
+- Dependency: remote_sessions
+
+Send each original input to the server once. Prediction, reconciliation, history fetch and replay are visual/state computations only: they must not send input again, write to the PTY or update the clipboard. Application-controlled bindings and uncertain modes or targets use server-authoritative behavior. The server computes yank text; only the initiating client writes its clipboard after receiving the authoritative yank. Do not duplicate that write.
+
+## prediction_controls
+
+- Role: atomic
+- Dependency: remote_sessions
+
+Use one client-side prediction toggle for local and remote attachments and for the latency comparison. Prediction remains disabled for ordinary use until cursor prediction and reconciliation have been verified together. Disabling it preserves existing authoritative behavior.
+
+## prediction_protocol
+
+- Role: atomic
+- Dependency: remote_sessions
+
+Negotiate an explicit prediction protocol capability on attachment. Use revised state only when both peers support its ordering and checkpoint semantics. If either peer lacks support or synchronization becomes invalid, retain server-authoritative behavior; do not interpret an acknowledgement as a complete state checkpoint.
+
+## history_representation
+
+- Role: atomic
+- Dependency: remote_sessions
+
+The server terminal parser is authoritative. Synchronize a row-backed representation containing cell contents, attributes, wrapping and retained-row coordinates. Track ordinary primary-screen scroll and eviction; observe terminal control sequences across output chunks and invalidate the affected cache epoch for ambiguous row movement, partial scroll regions, reset, resize, alternate screens or other uncertain state. Never infer identity from matching contents. Missing or invalidated history falls back to the server. Send only the current screen initially, accumulate history incrementally, and fetch missing older rows on demand. Do not modify, fork or replace vt100 unless necessary. Bound cached rows, requests and pending inputs; fetching never resubmits input.
+
+## relay_core
+
+- Role: molecule
+- Children: latency_relay & latency_queues & latency_gates & latency_verify
+- Scope: coordinated
+- Difficulty: 4 kyu
+
+Build the relay core independently of prediction; preserve ordered byte streams without blocking client handling.
+
+## latency_relay
+
+- Role: atomic
+
+Create isolated runtime socket paths and relay real client/server connections without disturbing existing sessions.
+
+## latency_queues
+
+- Role: atomic
+
+Delay each direction independently while preserving order and allowing multiple inputs in flight; do not block the client event loop or turn ordinary delay into unintended backpressure.
+
+## latency_gates
+
+- Role: atomic
+
+Provide controls to hold and release directional traffic at known points for reproducible race and ACK tests.
+
+## latency_verify
+
+- Role: atomic
+
+Test directional delays, ordering, concurrent sessions, socket isolation, and cleanup on normal and failed shutdown.
+
+## initial_attach
+
+- Role: molecule
+- Children: history_initial & vim_state_transfer & state_compatibility
+- Dependency: prediction_design & relay_core
+- Scope: coordinated
+- Difficulty: 4 kyu
+
+Transfer the authoritative current-screen cells and the continuation state needed to start prediction; identify retained and cached row ranges without transferring complete history. Establish a coherent capability-negotiated checkpoint and retain server-authoritative fallback.
+
+## history_initial
+
+- Role: atomic
+- Dependency: prediction_design & relay_core
+
+Send authoritative current-screen cells, attributes, wrapped-row boundaries and row identities on attach; identify cached and server-retained history separately without transferring complete history.
+
+## vim_state_transfer
+
+- Role: atomic
+- Dependency: prediction_design & relay_core
+
+Transfer only shared Vim-engine state required for correct continuation, including mode, counts and sequences, search and selection anchors as applicable; fall back when continuation state is unavailable.
+
+## state_compatibility
+
+- Role: atomic
+- Dependency: prediction_design & relay_core
+
+Keep server-authoritative behavior when peer capabilities or state formats do not match.
+
+## incremental_state
+
+- Role: molecule
+- Children: history_changes & state_revisions & state_recovery & history_resize & state_tests & row_bandwidth
+- Dependency: initial_attach & relay_core
+- Scope: coordinated
+- Difficulty: 4 kyu
+
+Synchronize ordinary terminal output and Vim state updates incrementally after the initial attach snapshot.
+
+## history_changes
+
+- Role: atomic
+- Dependency: initial_attach & relay_core
+
+Synchronize ordinary output as incremental authoritative changed cells or rows, not raw terminal bytes interpreted by a second parser. Do not repeatedly send complete screens or retained history; measure traffic before adding compression or elaborate optimization.
+
+## state_revisions
+
+- Role: atomic
+- Dependency: initial_attach & relay_core
+
+Associate server processing, client ACK, buffer state, and shared focus with monotonic ordering/revisions.
+
+## state_recovery
+
+- Role: atomic
+- Dependency: initial_attach & relay_core
+
+Detect gaps and restore a valid authoritative snapshot before resuming prediction.
+
+## history_resize
+
+- Role: atomic
+- Dependency: initial_attach & relay_core
+
+Keep screen dimensions, cursor and relevant Vim state consistent across resize.
+
+## state_tests
+
+- Role: atomic
+- Dependency: initial_attach & relay_core
+
+Cover initial screen, incremental changed-row traffic, fragmented escape sequences, recovery, revisions, resize, alternate screens, history changes and unsupported peers. Compare rendered cells and attributes rather than raw output bytes.
+
+## cursor_prediction
+
+- Role: molecule
+- Children: prediction_engine & prediction_motion & prediction_input_once & prediction_ui_toggle & prediction_unit_tests
+- Dependency: prediction_state & latency_infrastructure
+- Scope: coordinated
+- Difficulty: 4 kyu
+
+Reuse the established engine for a narrow safe cursor-motion subset; pass original input through exactly once.
+
+## prediction_engine
+
+- Role: atomic
+- Dependency: prediction_state & latency_infrastructure
+
+Invoke the shared engine against client prediction state rather than a separate key interpreter.
+
+## prediction_motion
+
+- Role: atomic
+- Dependency: prediction_state & latency_infrastructure
+
+Predict simple navigation first; leave unsupported motions and uncertain commands authoritative.
+
+## prediction_input_once
+
+- Role: atomic
+- Dependency: prediction_state & latency_infrastructure
+
+Preserve normal PTY passthrough and app control; local prediction and replay never resubmit input.
+
+## prediction_ui_toggle
+
+- Role: atomic
+- Dependency: prediction_state & latency_infrastructure
+
+Use the same control and behavior for local and remote clients.
+
+## prediction_unit_tests
+
+- Role: atomic
+- Dependency: prediction_state & latency_infrastructure
+
+Test simple cursor prediction under latency, including the shared local/remote path, prediction disabled, unsafe-state fallback, application-controlled bindings and PTY passthrough.
+
+## prediction_reconcile
+
+- Role: molecule
+- Children: pending_predictions & confirm_predictions & replay_predictions & conflict_fallback & reconcile_effects & reconcile_redraw & prediction_bounds & reconcile_tests
+- Dependency: cursor_prediction & relay_core
+- Scope: coordinated
+- Difficulty: 4 kyu
+
+Maintain authoritative state plus ordered optimistic actions; match ACKs, replay safe input, and bound queued state.
+
+## pending_predictions
+
+- Role: atomic
+- Dependency: cursor_prediction & relay_core
+
+Record input order, originating client, buffer/focus context, and authoritative base revision.
+
+## confirm_predictions
+
+- Role: atomic
+- Dependency: cursor_prediction & relay_core
+
+Retire only predictions confirmed by corresponding authoritative revision and ACK.
+
+## replay_predictions
+
+- Role: atomic
+- Dependency: cursor_prediction & relay_core
+
+Replay in original order only when updated authoritative state and context permit.
+
+## conflict_fallback
+
+- Role: atomic
+- Dependency: cursor_prediction & relay_core
+
+Discard unsafe predictions when shared focus, ownership, or state is ambiguous and resume from authority.
+
+## reconcile_effects
+
+- Role: atomic
+- Dependency: cursor_prediction & relay_core
+
+Keep rollback/replay visual-only; never repeat PTY, clipboard, or application side effects.
+
+## reconcile_redraw
+
+- Role: atomic
+- Dependency: cursor_prediction & relay_core
+
+Keep displayed cursor stable when server confirms predicted state.
+
+## prediction_bounds
+
+- Role: atomic
+- Dependency: cursor_prediction & relay_core
+
+Bound pending actions, bytes and synchronization queues. On a stalled connection or exceeded limit, fall back to authoritative behavior without losing or duplicating input; resume prediction only with coherent state.
+
+## reconcile_tests
+
+- Role: atomic
+- Dependency: cursor_prediction & relay_core
+
+Exercise in-flight actions, delayed ACKs, mismatches, other-client changes, focus changes, limits, fallback, and resumption.
+
+## history_accumulation
+
+- Role: molecule
+- Children: history_incremental & history_cells & history_fetch & history_prefetch & history_bounds & history_cache_tests
+- Dependency: vim_prediction
+- Scope: coordinated
+- Difficulty: 4 kyu
+
+Accumulate locally observed history and request missing older rows on demand. Preserve row identity, wrapping and cell contents without assuming the vt100 parser can prepend rows. Bound the cache and outstanding requests; handle truncation, history clearing, alternate screens, resize, stale responses and reconnects. Fall back to server behavior when history is insufficient.
+
+## history_incremental
+
+- Role: atomic
+- Dependency: vim_prediction
+
+Accumulate locally observed history using stable retained-row coordinates through ordinary scrolling and eviction. Observe fragmented terminal sequences and invalidate affected caches whenever row identity is ambiguous; do not infer identities from contents. Fall back to authoritative server behavior when cache coverage is uncertain.
+
+## history_cells
+
+- Role: atomic
+- Dependency: vim_prediction
+
+Preserve authoritative wrapped-row boundaries, Unicode cell contents, widths and terminal attributes in the row-backed representation used by the shared Vim engine and renderer.
+
+## history_fetch
+
+- Role: atomic
+- Dependency: vim_prediction
+
+Request missing row ranges when needed; return authoritative data or safely fall back when unavailable.
+
+## history_prefetch
+
+- Role: atomic
+- Dependency: vim_prediction
+
+Consider prefetching near the cached boundary only if it improves responsiveness without unnecessary complexity; do not require a sophisticated cache.
+
+## history_bounds
+
+- Role: atomic
+- Dependency: vim_prediction
+
+Specify row/byte limits, eviction, reset/alternate-screen/resize/reconnect behavior, and explicitly mark incomplete ranges.
+
+## history_cache_tests
+
+- Role: atomic
+- Dependency: vim_prediction
+
+Test identity, wrapping/cells, demand fetch, prefetch, bounds, eviction, resets, alternate screen, resize, reconnect, and incomplete-cache fallback.
+
+## scroll_modes
+
+- Role: molecule
+- Children: prediction_scroll & prediction_counts & prediction_modes & scroll_modes_tests
+- Dependency: lazy_history & vim_prediction
+- Scope: coordinated
+- Difficulty: 4 kyu
+
+Extend only actions whose state is represented and reconciled; test latency timing and reconciliation.
+
+## prediction_scroll
+
+- Role: atomic
+- Dependency: lazy_history & vim_prediction
+
+Predict supported scrolling only when required rows and screen geometry are available.
+
+## prediction_counts
+
+- Role: atomic
+- Dependency: lazy_history & vim_prediction
+
+Handle count accumulation and cancellation consistently with the shared engine.
+
+## prediction_modes
+
+- Role: atomic
+- Dependency: lazy_history & vim_prediction
+
+Predict supported transitions while leaving unsupported/app-controlled bindings authoritative.
+
+## scroll_modes_tests
+
+- Role: atomic
+- Dependency: lazy_history & vim_prediction
+
+Under delay, verify feedback, ACK matching, replay/conflict, and incomplete-state fallback.
+
+## search_prediction
+
+- Role: molecule
+- Children: prediction_search & search_tests
+- Dependency: scroll_modes
+- Scope: coordinated
+- Difficulty: 4 kyu
+
+Show search prompt and matches only when local history is complete enough; otherwise defer to the server.
+
+## prediction_search
+
+- Role: atomic
+- Dependency: scroll_modes
+
+Predict prompt editing and match navigation when relevant history is present; otherwise use server-authoritative search, including searches that require the complete retained history.
+
+## search_tests
+
+- Role: atomic
+- Dependency: scroll_modes
+
+Test gated prompt/match feedback, delayed ACK, conflicting output, and incomplete-history fallback.
+
+## visual_yank
+
+- Role: molecule
+- Children: prediction_visual & prediction_yank & prediction_clipboard & visual_yank_tests
+- Dependency: search_prediction
+- Scope: coordinated
+- Difficulty: 4 kyu
+
+Predict selection feedback and yank preview; write initiating client clipboard exactly once after server confirmation.
+
+## prediction_visual
+
+- Role: atomic
+- Dependency: search_prediction
+
+Predict highlighting only while anchors and referenced rows remain valid.
+
+## prediction_yank
+
+- Role: atomic
+- Dependency: search_prediction
+
+Show speculative feedback without clipboard writes or external effects.
+
+## prediction_clipboard
+
+- Role: atomic
+- Dependency: search_prediction
+
+Write only the server-confirmed yank to initiating client clipboard, at most once.
+
+## visual_yank_tests
+
+- Role: atomic
+- Dependency: search_prediction
+
+Verify selection reconciliation, delayed confirmation, exactly-once clipboard, replay/conflict safety, and no speculative write.
+
+## latency_acceptance
+
+- Role: molecule
+- Children: latency_responsiveness & latency_no_jumps & latency_conflicts & latency_output & latency_boundaries
+- Dependency: extended_prediction
+- Scope: coordinated
+- Difficulty: 4 kyu
+
+Run focused end-to-end tests with relay/gates, covering prediction timing and reconciliation.
+
+## latency_responsiveness
+
+- Role: atomic
+- Dependency: extended_prediction
+
+Show supported cursor feedback before releasing the response gate.
+
+## latency_no_jumps
+
+- Role: atomic
+- Dependency: extended_prediction
+
+Confirm matching ACK leaves cursor/selection visually stable.
+
+## latency_conflicts
+
+- Role: atomic
+- Dependency: extended_prediction
+
+Interleave clients and verify authority, replay/discard, and no cross-client corruption.
+
+## latency_output
+
+- Role: atomic
+- Dependency: extended_prediction
+
+Interleave ordinary output/history changes with pending predictions.
+
+## latency_boundaries
+
+- Role: atomic
+- Dependency: extended_prediction
+
+Verify fallback and recovery across truncation, screen changes, resize, reconnect.
+
+## effects_and_compat
+
+- Role: molecule
+- Children: latency_effects & latency_modes & latency_existing & latency_limits & latency_compare
+- Dependency: extended_prediction
+- Scope: coordinated
+- Difficulty: 4 kyu
+
+Exercise no-duplicate-effect and compatibility requirements against real app/session workflows.
+
+## latency_effects
+
+- Role: atomic
+- Dependency: extended_prediction
+
+Include Neovim-controlled bindings; assert no duplicate PTY input, clipboard writes, or other effects.
+
+## latency_modes
+
+- Role: atomic
+- Dependency: extended_prediction
+
+Verify shared toggle and authority with prediction enabled and disabled locally and over SSH.
+
+## latency_existing
+
+- Role: atomic
+- Dependency: extended_prediction
+
+Run existing session workflows unchanged with prediction disabled and enabled where supported.
+
+## latency_limits
+
+- Role: atomic
+- Dependency: extended_prediction
+
+Exercise queue/cache limits, fallback at limits, and resumption after state becomes usable.
+
+## release_artifacts
+
+- Role: molecule
+- Children: prediction_docs & latency_docs & prediction_version
+- Dependency: prediction_acceptance
+- Scope: coordinated
+- Difficulty: 4 kyu
+
+Update docs after acceptance proves behavior; apply repository package versioning policy.
+
+## prediction_docs
+
+- Role: atomic
+- Dependency: prediction_acceptance
+
+Document supported predictions, authority, fallback, compatibility, toggle, and clipboard confirmation.
+
+## latency_docs
+
+- Role: atomic
+- Dependency: prediction_acceptance
+
+Describe safe relay/gate usage and comparing enabled/disabled without disrupting sessions.
+
+## prediction_version
+
+- Role: atomic
+- Dependency: prediction_acceptance
+
+Apply repository semantic-versioning policy and name any compatibility break.
+
+## latency_compare
+
+- Role: atomic
+- Dependency: extended_prediction
+
+Make manual prediction-on/off comparisons easy without affecting existing sessions or installed binaries; validate how the shared toggle is selected.
+
+## cursor_latency
+
+- Role: molecule
+- Scope: coordinated
+- Difficulty: 3 kyu
+- Dependency: prediction_reconcile & relay_core
+- Children: cursor_latency_feedback & cursor_latency_match & cursor_latency_conflicts & cursor_latency_compare
+
+Use the early latency relay to verify simple cursor prediction and reconciliation before extending prediction. This coordinated work depends on cursor reconciliation and is difficult because several inputs and competing updates may be in flight.
+
+## cursor_latency_feedback
+
+- Role: atomic
+- Dependency: prediction_reconcile & relay_core
+
+
+## cursor_latency_match
+
+- Role: atomic
+- Dependency: prediction_reconcile & relay_core
+
+
+## cursor_latency_conflicts
+
+- Role: atomic
+- Dependency: prediction_reconcile & relay_core
+
+Cover simultaneous clients, multiple inputs in flight and stalled connections.
+
+## cursor_latency_compare
+
+- Role: atomic
+- Dependency: prediction_reconcile & relay_core
+
+Use the same implementation for local and remote sessions and keep the test isolated from existing sessions and installations.
+
+## row_bandwidth
+
+- Role: atomic
+- Dependency: initial_attach & relay_core
+
+Measure bytes sent for ordinary typing, scrolling and style-heavy output relative to full-screen checkpoints. Verify unchanged rows and complete history are not repeatedly transferred; use the measurements to guide optimization without adding premature compression.
+
+## prediction_review
+
+- Role: composite
+- Scope: coordinated
+- Children: feedback_toggle & feedback_motion & feedback_history & feedback_acceptance & feedback_compose
+
+Implement the reviewed prediction feedback as one composite in the input_prediction worktree. First restore and verify the persistent status indicator; then add reproducible shell and st -V history checks and repair history addressing, per-buffer retention and prediction recovery; finally verify latency and regressions and update user guidance. Preserve server authority, exact-once input and clipboard effects, and the same prediction path locally and remotely. Do not include mixed-ownership work in a commit.
+
+## feedback_toggle
+
+- Role: molecule
+- Scope: coordinated
+- Children: toggle_context & toggle_status & toggle_verify
+- Difficulty: 5 kyu
+- Uncertainty: low
+
+Restore the always-visible disabled, active and unavailable indicator for debugging, including startup, and verify that it remains correct across history recovery, mode transitions and application control without changing application input.
+
+## toggle_context
+
+- Role: atomic
+- Scope: coordinated
+
+Ensure the local toggle is not lost during Vim mode transitions and does not intercept application input.
+
+## toggle_status
+
+- Role: atomic
+- Scope: local
+
+The indicator is shown from the first render and alongside rename/search prompts when space permits. It reports disabled, active or unavailable prediction; narrow headers use compact labels, while prompts reserve a cursor cell.
+
+## toggle_verify
+
+- Role: atomic
+- Scope: coordinated
+- Dependency: toggle_status
+
+All 128 renderer tests passed, including startup, status states, prompts, exact-fit widths and narrow buffer names. Gated Visual/yank and search tests and application-controlled Neovim input tests passed after the change.
+
+## feedback_motion
+
+- Role: molecule
+- Scope: coordinated
+- Children: motion_inventory & motion_shared & motion_verify
+
+Reuse the existing Vim engine to predict supported motions and interactions when sufficient authoritative row state is cached; preserve fallback and side-effect boundaries.
+
+## motion_inventory
+
+- Role: atomic
+- Scope: coordinated
+
+Compare all existing Vim interactions against prediction and identify required information and safe fallback.
+
+## motion_shared
+
+- Role: atomic
+- Scope: coordinated
+
+Predict existing Vim motions, counts, prefixes, selections and yanks when required data are available, without duplicating Vim semantics or side effects.
+
+## motion_verify
+
+- Role: atomic
+- Scope: coordinated
+
+Compare supported predicted interactions with authoritative Vim behavior including boundaries, Unicode, counts and remapped bindings.
+
+## feedback_history
+
+- Role: molecule
+- Scope: coordinated
+- Children: history_scroll_fix & history_targets & feedback_history_verify & history_identity_recovery & history_buffer_retention & history_prediction_recovery & history_shell_reproduction & history_shell_warm
+- Difficulty: 3 kyu
+- Uncertainty: high
+
+Cache up to 2,000 scrollback rows per buffer in each attached client, including observed output and fetched history, without the current shared 8 MiB cap. The current screen is separate; older history is fetched lazily rather than preloaded. Begin with reproducible shell and st -V checks, then restore addressable history, fetch missing viewports and resume prediction after valid state arrives. Preserve server authority and submit each input only once.
+
+## history_scroll_fix
+
+- Role: atomic
+- Scope: coordinated
+- Dependency: history_shell_reproduction
+
+Fetch missing viewport rows in bounded stages and prefetch adjacent older history. Distant viewports use separate ranges rather than fetching the gap. Renderer regressions cover deep motion, large viewports, cache reuse and unavailable rows; the gated title and lazy-history integration cases passed.
+
+## history_targets
+
+- Role: atomic
+- Scope: coordinated
+
+Fetch required history for gg, G and other motions when target data is missing, safely handling truncation and invalidation.
+
+## feedback_history_verify
+
+- Role: atomic
+- Scope: coordinated
+- Dependency: history_identity_recovery & history_scroll_fix & history_buffer_retention & history_prediction_recovery & history_shell_reproduction & history_shell_warm
+
+After implementation, 414 Rust tests passed; the prediction/relay suite passed 36 enabled tests with 13 isolated-SSH tests skipped; 45 local session and Vim regressions passed against the debug binary; and the real st -V interactive Bash test passed with gated historical motions, Alt-F/Alt-D and search. A cross-component read-only review found no concrete P1/P2 issue.
+
+## feedback_acceptance
+
+- Role: molecule
+- Scope: coordinated
+- Children: action_latency & prediction_diagnostics & feedback_regression & feedback_docs & match_state_traffic & visual_search_review & remote_pty_verification & final_prediction_check
+- Difficulty: 5 kyu
+- Uncertainty: high
+
+User tested navigation, selection, scrolling and search and reported that they work. Automated checks passed for gated prediction, real st -V shell interactions, local workflows and an isolated loopback SSH fixture. Composition remains separate and requires safe ownership of the overlapping worktree changes.
+
+## action_latency
+
+- Role: atomic
+- Scope: coordinated
+- Dependency: feedback_history & feedback_toggle
+
+The gated prediction matrix passed for supported motions, scrolling, selection and search. A real st -V interactive Bash test also passed for retained historical hjkl/gh/gl, Alt-F/Alt-D and search before gated ACKs with exact-once input.
+
+## prediction_diagnostics
+
+- Role: atomic
+- Scope: coordinated
+- Dependency: feedback_history & feedback_toggle
+
+The indicator and opt-in diagnostic use the same rendered eligibility, including cached viewport readiness; status is logged after successful redraw without input, terminal or clipboard contents. Focused status tests passed and independent review found no concrete defect.
+
+## feedback_regression
+
+- Role: atomic
+- Scope: coordinated
+- Dependency: feedback_history & feedback_toggle
+
+The 45 local session and Vim regressions passed against the debug binary. All 13 remote regressions passed against a private, unprivileged loopback SSHD fixture without namespaces; the standard namespace fixture could not start because newuidmap/setgroups are unavailable. Existing installed binaries and live sessions were not changed.
+
+## feedback_docs
+
+- Role: atomic
+- Scope: local
+- Dependency: feedback_history & feedback_toggle
+
+Updated prediction guidance for the persistent status and compact labels, per-buffer 2,000-row lazy cache, fallback and reproducible private latency comparison.
+
+## match_state_traffic
+
+- Role: atomic
+- Scope: coordinated
+
+A 960-match modeled continuation update was approximately 19,143 bytes before the negotiated match-table reference path and 207 bytes for an unchanged-table continuation afterward. Keep match tables bounded and generation-tagged; retain v2/v3 compatibility and authoritative fallback when a table cannot fit. Mixed-client, overflow and recovery cases have focused tests and reviews.
+
+## visual_search_review
+
+- Role: atomic
+- Scope: coordinated
+
+Reviewed Visual-origin Search eligibility and replay, including cancellation, confirmation, selection geometry and cursor-derived active-match highlighting. Focused renderer tests pass; rerun the gated suite on final source.
+
+## remote_pty_verification
+
+- Role: atomic
+- Scope: coordinated
+
+The isolated nonprivileged loopback SSH test passed with v4 state and continuation negotiation. A passive observer saw Insert → Normal → Insert; both prediction toggle labels appeared, Vim navigation did not reach the application, and the application captured exactly one Z. The client PTY must be drained; this SSH smoke did not use a latency gate.
+
+## final_prediction_check
+
+- Role: atomic
+- Scope: coordinated
+- Dependency: feedback_history & feedback_toggle & action_latency & feedback_regression & feedback_docs
+
+After the last code edit, cargo test --locked passed 415 tests; cargo build --locked passed; the prediction/relay suite passed 36 enabled tests, with 13 remote tests separately run and passed in a non-namespaced private loopback SSHD fixture. The 45 local workflow/Vim tests and real st -V warm-history gated test passed. The repository launcher currently lacks executable permission; local workflow tests used the debug binary directly instead of changing the worktree launcher.
+
+## feedback_compose
+
+- Role: atomic
+- Scope: coordinated
+- Dependency: feedback_acceptance
+
+Compose the reviewed prediction changes and task updates into one commit. The user confirmed that the overlapping unrecorded feature changes were made by coding agents and approved committing them. Leave unrelated file-mode changes and build artifacts out.
+
+## history_identity_recovery
+
+- Role: atomic
+- Scope: coordinated
+- Difficulty: 4 kyu
+- Uncertainty: high
+- Dependency: history_shell_reproduction
+
+Harmless OSC 0/1/2 title changes preserve row identities, including fragmented sequences. When an identity reset is necessary, rebase the new epoch on retained primary scrollback so older rows remain fetchable; resize and alternate-screen recovery use the same principle. Focused server tests and the gated post-title integration regression passed; independent static review found no remaining defects.
+
+## history_buffer_retention
+
+- Role: atomic
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Uncertainty: high
+
+Retain at most 2,000 scrollback rows per buffer per client, independently of the current screen. Observed history is received before the matching screen update, so ingest it first and prune rows that remain on screen after the update. Remove the shared 8 MiB history-cache limit, preserve buffer isolation and evict rows outside server retention. Focused bounds and observed-frame ordering tests passed; the change received a read-only review.
+
+## history_prediction_recovery
+
+- Role: atomic
+- Scope: coordinated
+- Difficulty: 4 kyu
+- Uncertainty: high
+- Dependency: history_identity_recovery & history_scroll_fix
+
+Rebuild queued predictions when a valid continuation becomes available only after the acknowledged prefix is fenced and installed. This resumes preview without resending input while avoiding double prediction when state arrives before an ACK. Renderer and gated reconciliation tests passed; the change received read-only review.
+
+## history_shell_reproduction
+
+- Role: atomic
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Uncertainty: high
+
+Added a gated OSC-title history regression and an opt-in st -V test with an interactive Bash session in private runtimes. Both first reproduced the post-title prediction failure and later passed after the fix. The st test checks execution order, historical cursor position, exact movement, ACK gating and exact-once input.
+
+## history_shell_warm
+
+- Role: atomic
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Uncertainty: high
+- Dependency: history_prediction_recovery
+
+An isolated real st -V interactive Bash test passed with gated ACKs for historical hjkl/gh/gl, Alt-F/Alt-D and search, checking exact movement and exactly-once input. Repeat after remaining changes as part of final acceptance.
+

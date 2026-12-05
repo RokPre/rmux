@@ -22,6 +22,14 @@ const PROMPT_ESCAPE_TIMEOUT: Duration = Duration::from_millis(40);
 const PROMPT_KEYS: &[&[u8]] = &[b"\x1b\x7f", b"\x1b\x08", b"\x1b[1;5D", b"\x1b[1;5C"];
 const CLIENT_MAX_FRAME_SIZE: usize = 1024 * 1024;
 
+fn supports_vim_continuation(version: Option<u16>) -> bool {
+    matches!(version, Some(3 | 4))
+}
+
+fn configure_vim_continuation(renderer: &mut Renderer, supported: bool) {
+    renderer.set_continuation_version_supported(supported);
+}
+
 #[derive(Default)]
 struct IncrementalFrameReader {
     header: [u8; 5],
@@ -246,6 +254,38 @@ impl InputSequence {
     }
 
 }
+fn reconcile_input_context(
+    decoder: &mut InputDecoder,
+    input: &InputSequence,
+    scope: Option<(u64, u64)>,
+    boundary_sequence: u64,
+) -> u64 {
+    let confirmed_sequence = if input.causal {
+        input.fenced
+    } else if input
+        .acknowledged_revision
+        .is_some_and(|revision| revision <= input.state_revision.installed)
+    {
+        input.acknowledged
+    } else {
+        0
+    };
+    decoder.confirm_context_sequence(confirmed_sequence);
+    decoder.finish_context_boundary(boundary_sequence, scope);
+    confirmed_sequence
+}
+fn reconcile_legacy_input_ack(
+    decoder: &mut InputDecoder,
+    input: &mut InputSequence,
+    sequence: u64,
+    context: crate::input::InputContext,
+    scope: Option<(u64, u64)>,
+) {
+    input.acknowledge(sequence, None);
+    decoder.confirm_context_sequence(input.acknowledged);
+    decoder.finish_context_boundary(input.acknowledged, scope);
+    decoder.authoritative_context_installed(context, input.acknowledged, scope);
+}
 #[derive(Default)]
 struct StateRevision {
     enabled: bool,
@@ -358,6 +398,8 @@ fn commit_state_frames(
             let snapshot = serde_json::from_slice(&payload)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             renderer.set_layout(snapshot);
+        } else if kind == crate::server::VIM_CONTINUATION {
+            renderer.apply_vim_continuation(&payload)?;
         } else {
             renderer.apply_frame(kind, &payload)?;
         }
@@ -381,10 +423,13 @@ fn stage_state_frame(
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         renderer.set_layout(snapshot);
         Ok(true)
+    } else if kind == crate::server::VIM_CONTINUATION {
+        renderer.apply_vim_continuation(&payload)?;
+        Ok(true)
     } else {
         renderer.apply_frame(kind, &payload)?;
         Ok(true)
-}
+    }
 }
 
 
@@ -599,7 +644,7 @@ pub(crate) fn attach_socket_cancellable(
             state_revision_version: Some(4),
             resize_ack_version: Some(1),
             history_rows_version: Some(2),
-            continuation_version: Some(2),
+            continuation_version: Some(4),
         },
     )?;
     let mut reader = std::io::BufReader::new(writer.try_clone()?);
@@ -616,7 +661,8 @@ pub(crate) fn attach_socket_cancellable(
     ensure_resize_support(config.resize.step_percent, response.supports_resize_step)?;
     let initial_attach_supported = matches!(response.initial_attach_version, Some(1 | 2));
     let initial_attach_negotiated = response.initial_attach_version == Some(2);
-    let continuation_version_negotiated = response.continuation_version == Some(2);
+    let vim_continuation_negotiated =
+        supports_vim_continuation(response.continuation_version);
     let state_revision_negotiated = matches!(response.state_revision_version, Some(2 | 3 | 4));
     let checkpoint_request_ids_negotiated = matches!(response.state_revision_version, Some(3 | 4));
     let history_rows_negotiated = response.history_rows_version == Some(2);
@@ -642,7 +688,7 @@ pub(crate) fn attach_socket_cancellable(
     let mut input_buffer = [0u8; 16 * 1024];
     let mut renderer = Renderer::with_config(config.clone());
     renderer.set_checkpoint_request_ids_supported(checkpoint_request_ids_negotiated);
-    renderer.set_continuation_version_supported(continuation_version_negotiated);
+    configure_vim_continuation(&mut renderer, vim_continuation_negotiated);
     renderer.set_history_rows_supported(history_rows_negotiated);
     let mut pending_state_frames = Vec::new();
     let mut pending_state_bytes = 0;
@@ -652,7 +698,6 @@ pub(crate) fn attach_socket_cancellable(
     let mut input_sequence = InputSequence::default();
     input_sequence.state_revision.enabled = state_revision_negotiated;
     input_sequence.causal = response.state_revision_version == Some(4);
-    renderer.set_cursor_prediction_ready(false);
     let mut row_render_pending = initial_attach_supported;
     let mut state_checkpoint_pending = initial_attach_supported;
     let mut checkpoint_failures = 0;
@@ -677,7 +722,11 @@ pub(crate) fn attach_socket_cancellable(
         }
         if let Some(action) = input_decoder.expire(Instant::now()) {
             let keep_escape_timeout =
-                matches!(&action, InputAction::Bytes(bytes) if bytes.ends_with(&[0x1b]));
+                matches!(
+                    &action,
+                    InputAction::Bytes(bytes) | InputAction::ModeBytes(bytes, _)
+                        if bytes.ends_with(&[0x1b])
+                );
             handle_input_action(
                 &mut writer,
                 &mut input_decoder,
@@ -695,7 +744,8 @@ pub(crate) fn attach_socket_cancellable(
         if vim_escape_started
             .is_some_and(|started: Instant| started.elapsed() >= PROMPT_ESCAPE_TIMEOUT)
         {
-            input_sequence.send(&mut writer, VIM_FLUSH_SYNC, &[])?;
+            let sequence = input_sequence.send(&mut writer, VIM_FLUSH_SYNC, &[])?;
+            predict_vim_flush(&mut writer, &mut renderer, &mut output, last_size, sequence)?;
             vim_escape_started = None;
         }
         let now = Instant::now();
@@ -781,6 +831,8 @@ pub(crate) fn attach_socket_cancellable(
                         | crate::server::ROW_CHECKPOINT
                         | crate::server::ROW_UPDATE
                         | crate::server::ROW_HISTORY_OBSERVED
+                        | crate::server::VIM_CONTINUATION
+                        | crate::server::VIM_MATCH_TABLE
                         | WINDOW_STATE,
                         _,
                     ) if suspend_state_frames => {}
@@ -802,9 +854,12 @@ pub(crate) fn attach_socket_cancellable(
                     {
                         pending_state_frames.clear();
                         pending_state_bytes = 0;
-                        renderer.clear_pending_row_frames();
-                        renderer.clear_cursor_predictions();
+                        let suspend_prediction =
+                            renderer.checkpoint_payload_requires_suspension(&bytes);
                         renderer.start_cursor_prediction_checkpoint_for_payload(&bytes);
+                        if suspend_prediction {
+                            renderer.clear_cursor_predictions();
+                        }
                         state_checkpoint_pending = true;
                         row_render_pending |= initial_attach_supported;
                         input_sequence.state_revision.checkpoint_start();
@@ -819,12 +874,18 @@ pub(crate) fn attach_socket_cancellable(
                         | crate::server::ROW_CHECKPOINT
                         | crate::server::ROW_UPDATE
                         | crate::server::ROW_HISTORY_OBSERVED
+                        | crate::server::VIM_CONTINUATION
+                        | crate::server::VIM_MATCH_TABLE
                         | WINDOW_STATE),
                         bytes,
-                    ) if (!matches!(
-                        kind,
-                        crate::server::ROW_CHECKPOINT | crate::server::ROW_UPDATE
-                    ) || initial_attach_negotiated) =>
+                    ) if (kind != crate::server::VIM_CONTINUATION
+                        || vim_continuation_negotiated)
+                        && (kind != crate::server::VIM_MATCH_TABLE
+                            || response.continuation_version == Some(4))
+                        && (!matches!(
+                            kind,
+                            crate::server::ROW_CHECKPOINT | crate::server::ROW_UPDATE
+                        ) || initial_attach_negotiated) =>
                     {
                         if !stage_state_frame(
                             &mut renderer,
@@ -854,6 +915,11 @@ pub(crate) fn attach_socket_cancellable(
                             row_render_pending = true;
                         } else {
                             renderer.draw(&mut output, last_size.0, last_size.1)?;
+                            input_decoder.authoritative_context_installed(
+                                renderer.input_context(),
+                                input_sequence.acknowledged,
+                                renderer.input_context_scope(),
+                            );
                         }
                     }
                     (YANK, bytes) => report_yank(&bytes, &mut output, last_size),
@@ -868,8 +934,25 @@ pub(crate) fn attach_socket_cancellable(
                         } else {
                             input_sequence.acknowledge(sequence, Some(revision))
                         };
+                        let confirmed_context_sequence = reconcile_input_context(
+                            &mut input_decoder,
+                            &input_sequence,
+                            renderer.input_context_scope(),
+                            if state_checkpoint_pending {
+                                input_sequence.fenced
+                            } else {
+                                input_sequence.acknowledged
+                            },
+                        );
+                        if !state_checkpoint_pending {
+                            input_decoder.authoritative_context_installed(
+                                renderer.input_context(),
+                                confirmed_context_sequence,
+                                renderer.input_context_scope(),
+                            );
+                        }
                         let overlay_changed = if let Some((sequence, revision)) = fenced {
-                            renderer.acknowledge_cursor_prediction(sequence, revision)
+                            renderer.acknowledge_causal_cursor_prediction(sequence, revision)
                         } else if !input_sequence.causal {
                             renderer.acknowledge_cursor_prediction(
                                 input_sequence.acknowledged,
@@ -878,14 +961,20 @@ pub(crate) fn attach_socket_cancellable(
                         } else {
                             false
                         };
+                        renderer.resolve_prediction_barrier_after_causal_state(
+                            input_sequence.settled(),
+                        );
                         if overlay_changed {
                             renderer.draw(&mut output, last_size.0, last_size.1)?;
                         }
-                        if renderer.take_prediction_resync_request() {
-                            if state_checkpoint_pending {
-                                prediction_resync_after_checkpoint = true;
+                        if !state_checkpoint_pending && input_sequence.settled() {
+                            if renderer.cursor_prediction_suspended() {
+                                if renderer.take_prediction_resync_request() {
+                                    request_state_resync(&mut writer, &mut renderer)?;
+                                }
                             } else {
-                                request_state_resync(&mut writer, &mut renderer)?;
+                                prediction_resync_after_checkpoint = false;
+                                renderer.take_prediction_resync_request();
                             }
                         }
                     }
@@ -906,7 +995,13 @@ pub(crate) fn attach_socket_cancellable(
                     }
                     (INPUT_ACK, bytes) if !state_revision_negotiated && bytes.len() == 8 => {
                         let sequence = u64::from_be_bytes(bytes[..8].try_into().unwrap());
-                        input_sequence.acknowledge(sequence, None);
+                        reconcile_legacy_input_ack(
+                            &mut input_decoder,
+                            &mut input_sequence,
+                            sequence,
+                            renderer.input_context(),
+                            renderer.input_context_scope(),
+                        );
                         renderer.clear_cursor_predictions();
                     }
                     (STATE_REVISION, bytes) if state_revision_negotiated && bytes.len() == 8 => {
@@ -914,6 +1009,9 @@ pub(crate) fn attach_socket_cancellable(
                             .state_revision
                             .receive(u64::from_be_bytes(bytes[..8].try_into().unwrap()))
                         {
+                            if state_checkpoint_pending {
+                                renderer.finish_cursor_prediction_checkpoint();
+                            }
                             pending_state_frames.clear();
                             pending_state_bytes = 0;
                             state_checkpoint_pending = false;
@@ -930,11 +1028,16 @@ pub(crate) fn attach_socket_cancellable(
                         let revision = u64::from_be_bytes(bytes[..8].try_into().unwrap());
                         let tagged_sequence = (bytes.len() == 16)
                             .then(|| u64::from_be_bytes(bytes[8..16].try_into().unwrap()));
-                        if renderer.validate_row_parts(&pending_state_frames).is_err() {
+                        if renderer.validate_row_parts(&pending_state_frames).is_err()
+                            || renderer.validate_match_frames(&pending_state_frames).is_err()
+                        {
                             if state_checkpoint_pending && checkpoint_failed(&mut checkpoint_failures) {
                                 return Err(io::Error::other(
                                     "repeated incomplete authoritative checkpoint",
                                 ));
+                            }
+                            if state_checkpoint_pending {
+                                renderer.finish_cursor_prediction_checkpoint();
                             }
                             pending_state_frames.clear();
                             pending_state_bytes = 0;
@@ -966,9 +1069,23 @@ pub(crate) fn attach_socket_cancellable(
                                 &mut pending_state_frames,
                                 &mut pending_state_bytes,
                             )?;
+                            let confirmed_context_sequence = reconcile_input_context(
+                                &mut input_decoder,
+                                &input_sequence,
+                                renderer.input_context_scope(),
+                                input_sequence.acknowledged,
+                            );
+                            input_decoder.authoritative_context_installed(
+                                renderer.input_context(),
+                                confirmed_context_sequence,
+                                renderer.input_context_scope(),
+                            );
                             let prediction_changed =
                                 renderer.commit_cursor_revision(revision, false);
-                            if renderer.take_prediction_resync_request() {
+                            renderer.resolve_prediction_barrier_after_causal_state(
+                                input_sequence.settled(),
+                            );
+                            if input_sequence.settled() && renderer.take_prediction_resync_request() {
                                 request_state_resync(&mut writer, &mut renderer)?;
                             }
                             if changed || prediction_changed || row_render_pending {
@@ -991,13 +1108,14 @@ pub(crate) fn attach_socket_cancellable(
                         if !state_checkpoint_pending {
                             // Ignore the end marker for a checkpoint already rejected at its event fence.
                         } else if !input_sequence.state_revision.matches_checkpoint(revision)
-                            || renderer.validate_row_parts(&pending_state_frames).is_err()
+                            || renderer.validate_match_frames(&pending_state_frames).is_err()
                         {
                             if checkpoint_failed(&mut checkpoint_failures) {
                                 return Err(io::Error::other(
                                     "repeated invalid authoritative checkpoint",
                                 ));
                             }
+                            renderer.finish_cursor_prediction_checkpoint();
                             pending_state_frames.clear();
                             pending_state_bytes = 0;
                             renderer.clear_cursor_predictions();
@@ -1009,13 +1127,15 @@ pub(crate) fn attach_socket_cancellable(
                             if let Some((sequence, ack_revision)) =
                                 input_sequence.checkpoint_ack.take()
                             {
-                                if ack_revision == revision {
+                                if ack_revision <= revision {
                                     input_sequence.fenced = sequence.min(input_sequence.sent);
-                                    input_sequence.fenced_revision = revision;
+                                    input_sequence.fenced_revision = ack_revision;
                                     renderer.record_cursor_prediction_ack(
                                         input_sequence.fenced,
-                                        revision,
+                                        ack_revision,
                                     );
+                                } else {
+                                    prediction_resync_after_checkpoint = true;
                                 }
                             }
                             commit_state_frames(
@@ -1023,6 +1143,20 @@ pub(crate) fn attach_socket_cancellable(
                                 &mut pending_state_frames,
                                 &mut pending_state_bytes,
                             )?;
+                            let confirmed_context_sequence = reconcile_input_context(
+                                &mut input_decoder,
+                                &input_sequence,
+                                renderer.input_context_scope(),
+                                input_sequence.acknowledged,
+                            );
+                            input_decoder.authoritative_context_installed(
+                                renderer.input_context(),
+                                confirmed_context_sequence,
+                                renderer.input_context_scope(),
+                            );
+                            renderer.set_checkpoint_input_sequence_settled(
+                                input_sequence.settled(),
+                            );
                             let checkpoint_prediction_changed =
                                 renderer.commit_cursor_revision(revision, true);
                             checkpoint_succeeded(&mut checkpoint_failures);
@@ -1031,14 +1165,16 @@ pub(crate) fn attach_socket_cancellable(
                                 std::mem::take(&mut resize_fallback_after_checkpoint);
                             let resync_requested = renderer.take_prediction_resync_request();
                             renderer.restart_history_fetch_after_checkpoint();
+                            let retry_prediction_resync = resync_requested
+                                || (prediction_resync_after_checkpoint
+                                    && renderer.cursor_prediction_suspended());
                             if resize_fallback {
                                 renderer.allow_ordered_resize_checkpoint_fallback();
                                 request_state_resync(&mut writer, &mut renderer)?;
-                            } else if resync_requested
-                                || (prediction_resync_after_checkpoint
-                                    && renderer.cursor_prediction_suspended())
-                            {
+                            } else if retry_prediction_resync && input_sequence.settled() {
                                 request_state_resync(&mut writer, &mut renderer)?;
+                            } else if retry_prediction_resync {
+                                prediction_resync_after_checkpoint = true;
                             } else if let Some(request) = renderer.take_history_fetch_request() {
                                 write_frame(
                                     &mut writer,
@@ -1046,7 +1182,9 @@ pub(crate) fn attach_socket_cancellable(
                                     &request,
                                 )?;
                             }
-                            prediction_resync_after_checkpoint = false;
+                            if input_sequence.settled() {
+                                prediction_resync_after_checkpoint = false;
+                            }
                             if row_render_pending || checkpoint_prediction_changed {
                                 renderer.draw(&mut output, last_size.0, last_size.1)?;
                                 row_render_pending = false;
@@ -1165,6 +1303,83 @@ mod input_ack_tests {
                 .contains("sequenced input acknowledgements")
         );
         ensure_input_ack_support(true).unwrap();
+    }
+
+    #[test]
+    fn legacy_ack_releases_only_the_sequenced_focus_boundary() {
+        let scope = Some((7, 1));
+        let mut decoder = InputDecoder::default();
+        decoder.begin_context_boundary();
+        decoder.bind_context_boundary_sequence(2);
+        let mut input = InputSequence {
+            sent: 2,
+            ..InputSequence::default()
+        };
+
+        reconcile_legacy_input_ack(
+            &mut decoder,
+            &mut input,
+            1,
+            crate::input::InputContext::Normal,
+            scope,
+        );
+        assert_eq!(
+            decoder.context_for_scope(crate::input::InputContext::Normal, scope),
+            crate::input::InputContext::AppDisabled
+        );
+        reconcile_legacy_input_ack(
+            &mut decoder,
+            &mut input,
+            2,
+            crate::input::InputContext::Normal,
+            scope,
+        );
+        assert_eq!(
+            decoder.context_for_scope(crate::input::InputContext::Normal, scope),
+            crate::input::InputContext::Normal
+        );
+    }
+
+    #[test]
+    fn legacy_search_ack_reconciles_origin_after_remote_exit() {
+        let scope = Some((1, 1));
+        let mut config = crate::config::Config::default();
+        config
+            .bindings
+            .insert("vim_search_cancel".into(), "ctrl+q".into());
+        let mut decoder = InputDecoder::configured(&config);
+        assert!(
+            decoder
+                .feed_with_context(b"/", crate::input::InputContext::Normal)
+                .iter()
+                .any(|action| matches!(action, InputAction::ModeBytes(_, crate::input::InputContext::Search)))
+        );
+        decoder.record_context_transition(crate::input::InputContext::Search);
+        decoder.bind_context_sequence(1, scope);
+        decoder.authoritative_context_installed(crate::input::InputContext::Search, 0, scope);
+        decoder.authoritative_context_installed(crate::input::InputContext::Insert, 0, scope);
+
+        let mut input = InputSequence {
+            sent: 1,
+            ..InputSequence::default()
+        };
+        reconcile_legacy_input_ack(
+            &mut decoder,
+            &mut input,
+            1,
+            crate::input::InputContext::Insert,
+            scope,
+        );
+        assert_eq!(
+            decoder.feed_with_context(b"\x11", crate::input::InputContext::Search),
+            vec![InputAction::ModeCommand(
+                crate::input::InputCommand {
+                    kind: crate::server::VIM_KEY,
+                    payload: b"\x1b",
+                },
+                crate::input::InputContext::Unknown,
+            )]
+        );
     }
 
     #[test]
@@ -1442,6 +1657,35 @@ mod input_ack_tests {
         assert_eq!(frames.len(), MAX_PENDING_STATE_FRAMES);
         assert_eq!(total_bytes, 0);
     }
+    #[test]
+    fn continuation_frame_is_staged_until_revision_commit() {
+        let mut renderer = Renderer::default();
+        let mut frames = Vec::new();
+        let mut total_bytes = 0;
+        assert!(
+            stage_state_frame(
+                &mut renderer,
+                &mut frames,
+                &mut total_bytes,
+                true,
+                crate::server::VIM_CONTINUATION,
+                vec![],
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            frames,
+            vec![(crate::server::VIM_CONTINUATION, Vec::new())]
+        );
+        assert_eq!(total_bytes, 0);
+        assert_eq!(
+            commit_state_frames(&mut renderer, &mut frames, &mut total_bytes)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(frames.is_empty());
+    }
 }
 
 fn ends_with_unpaired_escape(bytes: &[u8], previous_pending: bool) -> bool {
@@ -1453,6 +1697,7 @@ fn ends_with_unpaired_escape(bytes: &[u8], previous_pending: bool) -> bool {
     };
     (trailing + previous) % 2 == 1
 }
+
 fn request_state_resync(server: &mut UnixStream, renderer: &mut Renderer) -> io::Result<()> {
     if renderer.checkpoint_request_outstanding() {
         return Ok(());
@@ -1471,6 +1716,25 @@ fn predict_cursor_input(
     sequence: u64,
 ) -> io::Result<()> {
     let changed = renderer.predict_cursor_bytes(bytes, sequence);
+    if changed {
+        renderer.draw(output, size.0, size.1)?;
+    }
+    if renderer.take_prediction_resync_request() {
+        request_state_resync(server, renderer)?;
+    }
+    if let Some(payload) = renderer.take_history_fetch_request() {
+        write_frame(server, crate::server::ROW_HISTORY_REQUEST, &payload)?;
+    }
+    Ok(())
+}
+fn predict_vim_flush(
+    server: &mut UnixStream,
+    renderer: &mut Renderer,
+    output: &mut impl io::Write,
+    size: (u16, u16),
+    sequence: u64,
+) -> io::Result<()> {
+    let changed = renderer.predict_flush_pending(sequence);
     if changed {
         renderer.draw(output, size.0, size.1)?;
     }
@@ -1510,7 +1774,10 @@ fn send_input(
             decoder.sync_operator(operator_pending.as_deref(), count_started);
         }
     }
-    let context = renderer.input_context();
+    let context = decoder.context_for_scope(
+        renderer.input_context(),
+        renderer.input_context_scope(),
+    );
     if !decoder.should_decode_with_context(bytes, context) {
         return if matches!(
             context,
@@ -1519,6 +1786,8 @@ fn send_input(
                 | crate::input::InputContext::Search
         ) {
             let sequence = input_sequence.send(server, INPUT_SYNC, bytes)?;
+            decoder.observe_passthrough_context(context, bytes);
+            decoder.bind_context_sequence(sequence, renderer.input_context_scope());
             predict_cursor_input(server, renderer, output, size, bytes, sequence)
         } else {
             write_frame(server, INPUT, bytes)
@@ -1547,9 +1816,10 @@ fn send_vim_key(
     output: &mut impl io::Write,
     size: (u16, u16),
     bytes: &[u8],
-) -> io::Result<()> {
+)-> io::Result<u64> {
     let sequence = input_sequence.send(server, VIM_KEY_SYNC, bytes)?;
-    predict_cursor_input(server, renderer, output, size, bytes, sequence)
+    predict_cursor_input(server, renderer, output, size, bytes, sequence)?;
+    Ok(sequence)
 }
 
 fn command_changes_cursor_context(kind: u8) -> bool {
@@ -1571,6 +1841,31 @@ fn command_changes_cursor_context(kind: u8) -> bool {
     )
 }
 
+fn command_changes_input_scope(kind: u8) -> bool {
+    matches!(
+        kind,
+        crate::server::NEW_BUFFER
+            | crate::server::CLOSE_BUFFER
+            | crate::server::PREVIOUS_BUFFER
+            | crate::server::NEXT_BUFFER
+            | crate::server::SPLIT_VERTICAL
+            | crate::server::SPLIT_HORIZONTAL
+            | crate::server::CLOSE_WINDOW
+            | crate::server::FOCUS_WINDOW
+            | crate::server::MOVE_WINDOW
+            | crate::server::REORDER_BUFFER_LEFT
+            | crate::server::REORDER_BUFFER_RIGHT
+    )
+}
+
+fn command_requires_causal_fence(kind: u8) -> bool {
+    command_changes_input_scope(kind)
+        || matches!(
+            kind,
+            crate::server::RESIZE_WINDOW | crate::server::EQUALIZE_WINDOWS
+        )
+}
+
 fn handle_input_action(
     server: &mut UnixStream,
     decoder: &mut InputDecoder,
@@ -1583,7 +1878,7 @@ fn handle_input_action(
 ) -> io::Result<()> {
     if rename_prompt.is_some() {
         return match action {
-            InputAction::Bytes(bytes) => handle_prompt_input(
+            InputAction::Bytes(bytes) | InputAction::ModeBytes(bytes, _) => handle_prompt_input(
                 server,
                 decoder,
                 renderer,
@@ -1593,18 +1888,29 @@ fn handle_input_action(
                 input_sequence,
                 &bytes,
             ),
-            InputAction::Command(_) => Ok(()),
+            InputAction::Command(_) | InputAction::ModeCommand(_, _) => Ok(()),
         };
     }
     match action {
+        InputAction::ModeBytes(bytes, context) => {
+            let sequence = input_sequence.send(server, INPUT_SYNC, &bytes)?;
+            decoder.record_context_transition(context);
+            decoder.bind_context_sequence(sequence, renderer.input_context_scope());
+            predict_cursor_input(server, renderer, output, size, &bytes, sequence)
+        }
         InputAction::Bytes(bytes) => {
-            if matches!(
+            let context = decoder.context_for_scope(
                 renderer.input_context(),
+                renderer.input_context_scope(),
+            );
+            if matches!(
+                context,
                 crate::input::InputContext::Normal
                     | crate::input::InputContext::Visual
                     | crate::input::InputContext::Search
             ) {
                 let sequence = input_sequence.send(server, INPUT_SYNC, &bytes)?;
+                decoder.bind_context_sequence(sequence, renderer.input_context_scope());
                 predict_cursor_input(server, renderer, output, size, &bytes, sequence)
             } else {
                 write_frame(server, INPUT, &bytes)
@@ -1614,7 +1920,7 @@ fn handle_input_action(
             if command.kind == crate::input::TOGGLE_CURSOR_PREDICTION =>
         {
             renderer.toggle_cursor_prediction_with_settled_input(input_sequence.settled());
-            if renderer.take_prediction_resync_request() {
+            if input_sequence.settled() && renderer.take_prediction_resync_request() {
                 request_state_resync(server, renderer)?;
             }
             renderer.draw(output, size.0, size.1)
@@ -1631,17 +1937,45 @@ fn handle_input_action(
             }
             Ok(())
         }
+        InputAction::ModeCommand(command, context) => {
+            let key_sequence =
+                send_vim_key(server, input_sequence, renderer, output, size, command.payload)?;
+            decoder.record_context_transition(context);
+            let sequence = if command.payload == b"\x1b" {
+                let sequence = input_sequence.send(server, VIM_FLUSH_SYNC, &[])?;
+                predict_vim_flush(server, renderer, output, size, sequence)?;
+                sequence
+            } else {
+                key_sequence
+            };
+            decoder.bind_context_sequence(sequence, renderer.input_context_scope());
+            Ok(())
+        }
         InputAction::Command(command) if command.kind == VIM_KEY => {
-            send_vim_key(server, input_sequence, renderer, output, size, command.payload)?;
+            let key_sequence =
+                send_vim_key(server, input_sequence, renderer, output, size, command.payload)?;
+            decoder.bind_context_sequence(key_sequence, renderer.input_context_scope());
             if command.payload == b"\x1b" {
-                input_sequence.send(server, VIM_FLUSH_SYNC, &[])?;
+                let sequence = input_sequence.send(server, VIM_FLUSH_SYNC, &[])?;
+                predict_vim_flush(server, renderer, output, size, sequence)?;
             }
             Ok(())
         }
         InputAction::Command(command) => {
             let context_change = command_changes_cursor_context(command.kind)
                 && renderer.suspend_cursor_prediction_for_context_change();
+            let scope_boundary = command_changes_input_scope(command.kind);
+            let causal_fence = command_requires_causal_fence(command.kind);
+            if scope_boundary {
+                decoder.begin_context_boundary();
+            }
             write_frame(server, command.kind, command.payload)?;
+            if causal_fence {
+                let sequence = input_sequence.send(server, INPUT_SYNC, &[])?;
+                if scope_boundary {
+                    decoder.bind_context_boundary_sequence(sequence);
+                }
+            }
             if context_change {
                 renderer.draw(output, size.0, size.1)?;
                 if renderer.take_prediction_resync_request() {
@@ -1710,9 +2044,8 @@ mod handshake_tests {
         assert!(read_frame(&mut reader).unwrap().is_none());
     }
     #[test]
-    fn focus_command_suspends_prediction_and_resyncs_after_command() {
+    fn focus_command_suspends_prediction_and_sends_empty_input_fence() {
         let mut renderer = Renderer::default();
-        renderer.toggle_cursor_prediction();
         renderer.set_cursor_prediction_ready(true);
         let mut decoder = InputDecoder::default();
         let mut prompt = None;
@@ -1739,11 +2072,71 @@ mod handshake_tests {
             crate::server::read_frame(&mut peer).unwrap(),
             Some((crate::server::FOCUS_WINDOW, b"h".to_vec()))
         );
-        assert_eq!(
-            crate::server::read_frame(&mut peer).unwrap(),
-            Some((STATE_RESYNC, Vec::new()))
-        );
+        let (kind, payload) = crate::server::read_frame(&mut peer).unwrap().unwrap();
+        assert_eq!(kind, INPUT_SYNC);
+        assert_eq!(payload, 1u64.to_be_bytes());
         assert!(renderer.cursor_prediction_suspended());
+    }
+
+    #[test]
+    fn geometry_commands_fence_after_pending_input_and_wait_for_their_state_event() {
+        for (kind, command_payload) in [
+            (crate::server::RESIZE_WINDOW, b"h".as_slice()),
+            (crate::server::EQUALIZE_WINDOWS, b"".as_slice()),
+        ] {
+            let mut renderer = Renderer::default();
+            let mut decoder = InputDecoder::default();
+            let mut prompt = None;
+            let mut input_sequence = InputSequence {
+                causal: true,
+                ..InputSequence::default()
+            };
+            let mut output = Vec::new();
+            let (mut client, mut peer) = UnixStream::pair().unwrap();
+
+            input_sequence
+                .send(&mut client, INPUT_SYNC, b"prior")
+                .unwrap();
+            handle_input_action(
+                &mut client,
+                &mut decoder,
+                &mut renderer,
+                &mut prompt,
+                &mut output,
+                (20, 3),
+                &mut input_sequence,
+                InputAction::Command(crate::input::InputCommand {
+                    kind,
+                    payload: command_payload,
+                }),
+            )
+            .unwrap();
+
+            let mut prior_payload = 1u64.to_be_bytes().to_vec();
+            prior_payload.extend_from_slice(b"prior");
+            assert_eq!(
+                crate::server::read_frame(&mut peer).unwrap(),
+                Some((INPUT_SYNC, prior_payload))
+            );
+            assert_eq!(
+                crate::server::read_frame(&mut peer).unwrap(),
+                Some((kind, command_payload.to_vec()))
+            );
+            assert_eq!(
+                crate::server::read_frame(&mut peer).unwrap(),
+                Some((INPUT_SYNC, 2u64.to_be_bytes().to_vec()))
+            );
+            assert!(!input_sequence.settled());
+
+            assert_eq!(input_sequence.acknowledge(1, Some(1)), None);
+            assert_eq!(input_sequence.tagged_event(1, 1), Some((1, 1)));
+            assert!(!input_sequence.settled());
+
+            assert_eq!(input_sequence.tagged_event(2, 2), None);
+            assert!(!input_sequence.settled());
+            assert_eq!(input_sequence.acknowledge(2, Some(2)), Some((2, 2)));
+            assert!(input_sequence.settled());
+        }
     }
 
     #[test]
@@ -1928,6 +2321,134 @@ mod tests {
             buffer_names: std::collections::HashMap::from([(7, "7".into())]),
         });
         renderer
+    }
+
+    #[test]
+    fn escape_mode_transition_waits_for_the_vim_flush_sequence() {
+        let mut renderer = renderer_with_buffer();
+        let scope = renderer.input_context_scope();
+        let mut decoder = InputDecoder::default();
+        let mut prompt = None;
+        let mut input_sequence = InputSequence::default();
+        let mut output = Vec::new();
+        let (mut client, mut peer) = UnixStream::pair().unwrap();
+
+        handle_input_action(
+            &mut client,
+            &mut decoder,
+            &mut renderer,
+            &mut prompt,
+            &mut output,
+            (20, 3),
+            &mut input_sequence,
+            InputAction::ModeCommand(
+                crate::input::InputCommand {
+                    kind: VIM_KEY,
+                    payload: b"\x1b",
+                },
+                crate::input::InputContext::Insert,
+            ),
+        )
+        .unwrap();
+
+        let (kind, key_payload) = crate::server::read_frame(&mut peer).unwrap().unwrap();
+        assert_eq!(kind, crate::server::VIM_KEY_SYNC);
+        let key_sequence = u64::from_be_bytes(key_payload[..8].try_into().unwrap());
+        let (kind, flush_payload) = crate::server::read_frame(&mut peer).unwrap().unwrap();
+        assert_eq!(kind, crate::server::VIM_FLUSH_SYNC);
+        let flush_sequence = u64::from_be_bytes(flush_payload[..8].try_into().unwrap());
+        assert!(flush_sequence > key_sequence);
+        assert_eq!(
+            decoder.context_for_scope(crate::input::InputContext::Normal, scope),
+            crate::input::InputContext::Insert
+        );
+        decoder.confirm_context_sequence(key_sequence);
+        assert_eq!(
+            decoder.context_for_scope(crate::input::InputContext::Normal, scope),
+            crate::input::InputContext::Insert
+        );
+        decoder.confirm_context_sequence(flush_sequence);
+        assert_eq!(
+            decoder.context_for_scope(crate::input::InputContext::Normal, scope),
+            crate::input::InputContext::Normal
+        );
+    }
+
+
+    #[test]
+    fn focus_boundary_waits_for_its_empty_input_fence() {
+        let mut renderer = renderer_with_buffer();
+        let scope = renderer.input_context_scope();
+        let mut decoder = InputDecoder::default();
+        let mut prompt = None;
+        let mut input_sequence = InputSequence::default();
+        let mut output = Vec::new();
+        let (mut client, mut peer) = UnixStream::pair().unwrap();
+
+        handle_input_action(
+            &mut client,
+            &mut decoder,
+            &mut renderer,
+            &mut prompt,
+            &mut output,
+            (20, 3),
+            &mut input_sequence,
+            InputAction::Command(crate::input::InputCommand {
+                kind: crate::server::NEXT_BUFFER,
+                payload: b"",
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            crate::server::read_frame(&mut peer).unwrap().unwrap(),
+            (crate::server::NEXT_BUFFER, b"".to_vec())
+        );
+        let (kind, payload) = crate::server::read_frame(&mut peer).unwrap().unwrap();
+        assert_eq!(kind, INPUT_SYNC);
+        assert_eq!(payload.len(), 8);
+        let fence_sequence = u64::from_be_bytes(payload.try_into().unwrap());
+        assert_eq!(
+            decoder.context_for_scope(crate::input::InputContext::Normal, scope),
+            crate::input::InputContext::AppDisabled
+        );
+        decoder.finish_context_boundary(fence_sequence - 1, scope);
+        assert_eq!(
+            decoder.context_for_scope(crate::input::InputContext::Normal, scope),
+            crate::input::InputContext::AppDisabled
+        );
+        decoder.finish_context_boundary(fence_sequence, scope);
+        assert_eq!(
+            decoder.context_for_scope(crate::input::InputContext::Normal, scope),
+            crate::input::InputContext::Normal
+        );
+    }
+    #[test]
+    fn recovery_ack_does_not_release_focus_boundary_before_checkpoint_fence() {
+        let scope = Some((1, 1));
+        let mut decoder = InputDecoder::default();
+        decoder.begin_context_boundary();
+        decoder.bind_context_boundary_sequence(2);
+        let mut input = InputSequence {
+            sent: 2,
+            acknowledged: 2,
+            causal: true,
+            fenced: 1,
+            ..InputSequence::default()
+        };
+
+        reconcile_input_context(&mut decoder, &input, scope, input.fenced);
+        assert_eq!(
+            decoder.context_for_scope(crate::input::InputContext::Normal, scope),
+            crate::input::InputContext::AppDisabled
+        );
+
+        input.fenced = 2;
+        reconcile_input_context(&mut decoder, &input, scope, input.acknowledged);
+        assert_eq!(
+            decoder.context_for_scope(crate::input::InputContext::Insert, scope),
+            crate::input::InputContext::Insert
+        );
     }
 
     #[test]
@@ -2293,6 +2814,23 @@ mod tests {
         assert!(!ends_with_unpaired_escape(b"\x1b", true));
         assert!(ends_with_unpaired_escape(b"\x1b\x1b", true));
     }
+    #[test]
+    fn vim_continuation_frames_require_a_negotiated_version() {
+        assert!(supports_vim_continuation(Some(3)));
+        assert!(supports_vim_continuation(Some(4)));
+        assert!(!supports_vim_continuation(Some(2)));
+        assert!(!supports_vim_continuation(None));
+        let mut renderer = Renderer::default();
+        configure_vim_continuation(
+            &mut renderer,
+            supports_vim_continuation(Some(2)),
+        );
+        configure_vim_continuation(
+            &mut renderer,
+            supports_vim_continuation(Some(3)),
+        );
+    }
+
 }
 
 pub(crate) fn set_history_view(

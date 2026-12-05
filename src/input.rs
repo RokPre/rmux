@@ -10,6 +10,14 @@ pub(crate) const TOGGLE_CURSOR_PREDICTION: u8 = 0;
 const SEQUENCE_TIMEOUT: Duration = Duration::from_millis(40);
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
 const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
+const INSERT_ALT_SCROLL_DOWN: &[u8] = b"\x1bd";
+const INSERT_ALT_SCROLL_UP: &[u8] = b"\x1bf";
+fn insert_alt_scroll_prefix(bytes: &[u8]) -> bool {
+    INSERT_ALT_SCROLL_DOWN.starts_with(bytes) || INSERT_ALT_SCROLL_UP.starts_with(bytes)
+}
+fn insert_alt_scroll_exact(bytes: &[u8]) -> bool {
+    bytes == INSERT_ALT_SCROLL_DOWN || bytes == INSERT_ALT_SCROLL_UP
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InputCommand {
@@ -20,6 +28,7 @@ pub(crate) struct InputCommand {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InputContext {
     AppDisabled,
+    Unknown,
     Insert,
     Normal,
     Visual,
@@ -36,9 +45,10 @@ const PREDICTION_TOGGLE_CONTEXTS: &[InputContext] = &[
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum InputAction {
     Bytes(Vec<u8>),
+    ModeBytes(Vec<u8>, InputContext),
     Command(InputCommand),
+    ModeCommand(InputCommand, InputContext),
 }
-
 struct Binding {
     sequence: Vec<u8>,
     command: InputCommand,
@@ -395,6 +405,9 @@ pub(crate) struct InputDecoder {
     last_input: Option<Instant>,
     pending_context: InputContext,
     search_return_context: Option<InputContext>,
+    search_return_sequence: Option<u64>,
+    search_return_scope: Option<(u64, u64)>,
+    search_session_confirmed: bool,
     bindings: Vec<Binding>,
     in_bracketed_paste: bool,
     operator_pending: bool,
@@ -402,6 +415,11 @@ pub(crate) struct InputDecoder {
     operator_selector_bytes: u8,
     operator_origin: Option<InputContext>,
     operator_count_started: bool,
+    context_override: Option<(InputContext, Option<u64>, Option<(u64, u64)>)>,
+    pending_vim_prefix: bool,
+    pending_vim_prefix_sequence: Option<u64>,
+    pending_vim_count: usize,
+    context_boundary_sequence: Option<u64>,
 }
 impl Default for InputDecoder {
     fn default() -> Self {
@@ -410,6 +428,9 @@ impl Default for InputDecoder {
             last_input: None,
             pending_context: InputContext::AppDisabled,
             search_return_context: None,
+            search_return_sequence: None,
+            search_return_scope: None,
+            search_session_confirmed: false,
             bindings: BINDINGS.iter().map(|(s, k, p)| binding(s, *k, p)).collect(),
             in_bracketed_paste: false,
             operator_pending: false,
@@ -417,6 +438,11 @@ impl Default for InputDecoder {
             operator_selector_bytes: 0,
             operator_origin: None,
             operator_count_started: false,
+            context_override: None,
+            pending_vim_prefix: false,
+            pending_vim_prefix_sequence: None,
+            pending_vim_count: 0,
+            context_boundary_sequence: None,
         }
     }
 }
@@ -428,6 +454,9 @@ impl InputDecoder {
             last_input: None,
             pending_context: InputContext::AppDisabled,
             search_return_context: None,
+            search_return_sequence: None,
+            search_return_scope: None,
+            search_session_confirmed: false,
             bindings: configured_bindings(config),
             in_bracketed_paste: false,
             operator_pending: false,
@@ -435,6 +464,157 @@ impl InputDecoder {
             operator_selector_bytes: 0,
             operator_origin: None,
             operator_count_started: false,
+            context_override: None,
+            context_boundary_sequence: None,
+            pending_vim_prefix: false,
+            pending_vim_prefix_sequence: None,
+            pending_vim_count: 0,
+        }
+    }
+
+    pub(crate) fn context_for_scope(
+        &mut self,
+        committed: InputContext,
+        scope: Option<(u64, u64)>,
+    ) -> InputContext {
+        if committed == InputContext::AppDisabled {
+            self.context_override = None;
+            return committed;
+        }
+        if self.context_boundary_sequence.is_some() {
+            return InputContext::AppDisabled;
+        }
+        if self
+            .context_override
+            .is_some_and(|(_, _, override_scope)| override_scope.is_some() && override_scope != scope)
+        {
+            self.context_override = None;
+        }
+        self.context_override
+            .map_or(committed, |(local, _, _)| local)
+    }
+
+    pub(crate) fn bind_context_sequence(
+        &mut self,
+        sequence: u64,
+        scope: Option<(u64, u64)>,
+    ) {
+        if let Some((context, None, _)) = self.context_override {
+            self.context_override = Some((context, Some(sequence), scope));
+            if context == InputContext::Search {
+                self.search_return_sequence = Some(sequence);
+                self.search_return_scope = scope;
+                self.search_session_confirmed = false;
+            }
+        }
+        if self.pending_vim_prefix {
+            self.pending_vim_prefix_sequence = Some(sequence);
+        }
+    }
+
+    pub(crate) fn confirm_context_sequence(&mut self, sequence: u64) {
+        if self
+            .context_override
+            .is_some_and(|(_, pending, _)| pending.is_some_and(|pending| pending <= sequence))
+        {
+            self.context_override = None;
+        }
+    }
+    pub(crate) fn authoritative_context_installed(
+        &mut self,
+        context: InputContext,
+        sequence: u64,
+        scope: Option<(u64, u64)>,
+    ) {
+        if self.search_return_scope.is_some_and(|origin| Some(origin) != scope) {
+            self.search_return_context = None;
+            self.search_return_sequence = None;
+            self.search_return_scope = None;
+            self.search_session_confirmed = false;
+        } else if context == InputContext::Search
+            && self.search_return_context.is_some()
+            && self
+                .search_return_sequence
+                .is_some_and(|search_sequence| search_sequence <= sequence)
+        {
+            self.search_session_confirmed = true;
+        } else if context != InputContext::Search
+            && self.search_return_context.is_some()
+            && (self.search_session_confirmed
+                || self
+                    .search_return_sequence
+                    .is_some_and(|search_sequence| search_sequence <= sequence))
+        {
+            self.search_return_context = None;
+            self.search_return_sequence = None;
+            self.search_return_scope = None;
+            self.search_session_confirmed = false;
+        }
+        if !matches!(context, InputContext::Normal | InputContext::Visual)
+            && self
+                .pending_vim_prefix_sequence
+                .is_some_and(|prefix_sequence| prefix_sequence <= sequence)
+        {
+            self.set_pending_vim_prefix(false);
+        }
+    }
+
+    fn set_pending_vim_prefix(&mut self, pending: bool) {
+        if pending {
+            if !self.pending_vim_prefix {
+                self.pending_vim_count = 0;
+                self.pending_vim_prefix_sequence = None;
+            }
+        } else {
+            self.pending_vim_count = 0;
+            self.pending_vim_prefix_sequence = None;
+        }
+        self.pending_vim_prefix = pending;
+    }
+
+
+    pub(crate) fn record_context_transition(&mut self, context: InputContext) {
+        if context != InputContext::AppDisabled {
+            self.context_override = Some((context, None, None));
+        }
+    }
+
+    fn preserve_pending_vim_count(&mut self, byte: u8) -> bool {
+        if !self.pending_vim_prefix || !byte.is_ascii_digit() {
+            return false;
+        }
+        let Some(count) = crate::vim::accumulate_count(self.pending_vim_count, char::from(byte))
+        else {
+            return false;
+        };
+        self.pending_vim_count = count;
+        true
+    }
+
+    pub(crate) fn begin_context_boundary(&mut self) {
+        self.context_boundary_sequence = None;
+        self.set_pending_vim_prefix(false);
+    }
+
+    pub(crate) fn bind_context_boundary_sequence(&mut self, sequence: u64) {
+        self.context_boundary_sequence = Some(sequence);
+    }
+
+    pub(crate) fn finish_context_boundary(
+        &mut self,
+        sequence: u64,
+        scope: Option<(u64, u64)>,
+    ) {
+        if self
+            .context_boundary_sequence
+            .is_some_and(|boundary| boundary <= sequence)
+        {
+            self.context_boundary_sequence = None;
+            if self.context_override.is_some_and(|(_, _, old_scope)| {
+                old_scope.is_some() && old_scope != scope
+            }) {
+                self.context_override = None;
+            }
         }
     }
     pub fn is_idle(&self) -> bool {
@@ -470,7 +650,13 @@ impl InputDecoder {
             return true;
         }
         let mut context = context;
-        for &byte in bytes {
+        for (index, &byte) in bytes.iter().enumerate() {
+            if context == InputContext::Insert
+                && byte == b'\x1b'
+                && bytes.get(index + 1).is_none_or(|next| matches!(next, b'd' | b'f'))
+            {
+                return true;
+            }
             if BRACKETED_PASTE_START.first() == Some(&byte)
                 || self.bindings.iter().any(|binding| {
                     binding.active_in(context) && binding.sequence.first() == Some(&byte)
@@ -492,14 +678,57 @@ impl InputDecoder {
         }
         false
     }
+    pub(crate) fn observe_passthrough_context(
+        &mut self,
+        mut context: InputContext,
+        bytes: &[u8],
+    ) -> bool {
+        let initial = context;
+        for &byte in bytes {
+            if self.pending_vim_prefix {
+                if self.preserve_pending_vim_count(byte) {
+                    continue;
+                }
+                self.set_pending_vim_prefix(false);
+                if matches!(byte, b'i' | b'g') {
+                    continue;
+                }
+            }
+            if byte == b'g' && matches!(context, InputContext::Normal | InputContext::Visual) {
+                self.set_pending_vim_prefix(true);
+                continue;
+            }
+            context = self.context_after_raw_byte(context, byte);
+        }
+        self.update_local_context(initial, context)
+    }
+
+    fn update_local_context(&mut self, before: InputContext, after: InputContext) -> bool {
+        if after == InputContext::AppDisabled {
+            self.context_override = None;
+            false
+        } else if before != after {
+            self.context_override = Some((after, None, None));
+            true
+        } else {
+            false
+        }
+    }
+
 
     pub fn reset(&mut self) {
         self.pending.clear();
         self.last_input = None;
         self.pending_context = InputContext::AppDisabled;
         self.search_return_context = None;
+        self.search_return_sequence = None;
+        self.search_return_scope = None;
+        self.search_session_confirmed = false;
         self.in_bracketed_paste = false;
         self.clear_operator();
+        self.context_override = None;
+        self.context_boundary_sequence = None;
+        self.set_pending_vim_prefix(false);
     }
     pub(crate) fn sync_operator(&mut self, prefix: Option<&str>, count_started: bool) {
         self.clear_operator();
@@ -661,8 +890,11 @@ impl InputDecoder {
                     binding.active_in(self.pending_context) && binding.sequence == b"\x1b\x1b"
                 })
             {
-                passthrough.extend_from_slice(b"\x1b\x1b");
                 flush_passthrough(&mut actions, &mut passthrough);
+                actions.push(InputAction::ModeBytes(
+                    b"\x1b\x1b".to_vec(),
+                    InputContext::Normal,
+                ));
                 self.pending.clear();
                 self.last_input = None;
                 context = InputContext::Normal;
@@ -679,8 +911,7 @@ impl InputDecoder {
                             .map(|binding| binding.command)
                     {
                         flush_passthrough(&mut actions, &mut passthrough);
-                        actions.push(InputAction::Command(command));
-                        context = self.context_after_command(context, command);
+                        self.push_command_action(&mut actions, &mut context, command);
                         self.pending.clear();
                         self.last_input = None;
                     }
@@ -698,12 +929,32 @@ impl InputDecoder {
                 if let Some(binding) = matching_binding(&self.bindings, &[byte], binding_context) {
                     flush_passthrough(&mut actions, &mut passthrough);
                     if !(binding.command.kind == VIM_KEY && binding.command.payload.is_empty()) {
-                        actions.push(InputAction::Command(binding.command));
-                        context = self.context_after_command(context, binding.command);
+                        self.push_command_action(&mut actions, &mut context, binding.command);
                     }
                 } else {
-                    passthrough.push(byte);
-                    context = self.context_after_raw_byte(context, byte);
+                    let had_pending_vim_prefix = self.pending_vim_prefix;
+                    let preserve_pending_vim_prefix =
+                        had_pending_vim_prefix && self.preserve_pending_vim_count(byte);
+                    let suppress_insert_transition =
+                        had_pending_vim_prefix && byte == b'i';
+                    let is_vim_prefix = !had_pending_vim_prefix
+                        && byte == b'g'
+                        && matches!(context, InputContext::Normal | InputContext::Visual);
+                    let next = if preserve_pending_vim_prefix || suppress_insert_transition {
+                        context
+                    } else {
+                        self.context_after_raw_byte(context, byte)
+                    };
+                    self.set_pending_vim_prefix(
+                        preserve_pending_vim_prefix || is_vim_prefix,
+                    );
+                    if next != context && next != InputContext::AppDisabled {
+                        flush_passthrough(&mut actions, &mut passthrough);
+                        actions.push(InputAction::ModeBytes(vec![byte], next));
+                    } else {
+                        passthrough.push(byte);
+                    }
+                    context = next;
                 }
                 continue;
             }
@@ -725,25 +976,43 @@ impl InputDecoder {
                 }
 
                 let exact = matching_binding(&self.bindings, &self.pending, self.pending_context);
-                let has_longer = self.bindings.iter().any(|binding| {
-                    binding.active_in(self.pending_context)
-                        && binding.sequence.len() > self.pending.len()
-                        && binding.sequence.starts_with(&self.pending)
-                });
+                let raw_alt_scroll = self.pending_context == InputContext::Insert
+                    && insert_alt_scroll_exact(&self.pending);
+                let raw_alt_scroll_prefix = self.pending_context == InputContext::Insert
+                    && insert_alt_scroll_prefix(&self.pending)
+                    && !raw_alt_scroll;
+                let has_longer = raw_alt_scroll_prefix
+                    || self.bindings.iter().any(|binding| {
+                        binding.active_in(self.pending_context)
+                            && binding.sequence.len() > self.pending.len()
+                            && binding.sequence.starts_with(&self.pending)
+                    });
                 if !has_longer {
                     if let Some(binding) = exact {
                         flush_passthrough(&mut actions, &mut passthrough);
                         if !(binding.command.kind == VIM_KEY && binding.command.payload.is_empty())
                         {
-                            actions.push(InputAction::Command(binding.command));
-                            context = self.context_after_command(context, binding.command);
+                            self.push_command_action(&mut actions, &mut context, binding.command);
                         }
                         self.pending.clear();
                         self.last_input = None;
                         break;
                     }
+                    if raw_alt_scroll {
+                        flush_passthrough(&mut actions, &mut passthrough);
+                        actions.push(InputAction::ModeBytes(
+                            std::mem::take(&mut self.pending),
+                            InputContext::Normal,
+                        ));
+                        context = InputContext::Normal;
+                        self.last_input = None;
+                        break;
+                    }
                 }
-                if BRACKETED_PASTE_START.starts_with(&self.pending) || has_longer {
+                if BRACKETED_PASTE_START.starts_with(&self.pending)
+                    || has_longer
+                    || raw_alt_scroll_prefix
+                {
                     break;
                 }
                 if let Some((length, command)) = self
@@ -775,8 +1044,7 @@ impl InputDecoder {
                         self.last_input = None;
                         break;
                     }
-                    actions.push(InputAction::Command(command));
-                    context = self.context_after_command(context, command);
+                    self.push_command_action(&mut actions, &mut context, command);
                     self.pending.drain(..length);
                     if self.pending.is_empty() {
                         self.last_input = None;
@@ -784,9 +1052,17 @@ impl InputDecoder {
                     }
                     continue;
                 }
+                let pending_vim_prefix =
+                    self.pending.len() > 1 && self.pending_starts_vim_prefix();
                 let raw = self.pending.remove(0);
                 passthrough.push(raw);
-                self.track_vim_input(self.pending_context, &[raw]);
+                let preserve_prefix =
+                    self.pending_vim_prefix && self.preserve_pending_vim_count(raw);
+                let suppress_insert_transition = self.pending_vim_prefix && raw == b'i';
+                if !preserve_prefix && !suppress_insert_transition {
+                    self.track_vim_input(self.pending_context, &[raw]);
+                }
+                self.set_pending_vim_prefix(preserve_prefix || pending_vim_prefix);
                 if self.pending.is_empty() {
                     self.last_input = None;
                     break;
@@ -798,6 +1074,46 @@ impl InputDecoder {
         actions
     }
 
+    fn push_command_action(
+        &mut self,
+        actions: &mut Vec<InputAction>,
+        context: &mut InputContext,
+        command: InputCommand,
+    ) {
+        let before = *context;
+        if self.pending_vim_prefix {
+            let count_digit = command.kind == VIM_KEY
+                && command.payload.len() == 1
+                && self.preserve_pending_vim_count(command.payload[0]);
+            let unsupported_g_completion =
+                command.kind == VIM_KEY && command.payload == b"i";
+            self.set_pending_vim_prefix(count_digit);
+            if count_digit || unsupported_g_completion {
+                actions.push(InputAction::Command(command));
+                return;
+            }
+        }
+        let after = self.context_after_command(before, command);
+        if after != before && after != InputContext::AppDisabled {
+            actions.push(InputAction::ModeCommand(command, after));
+        } else {
+            actions.push(InputAction::Command(command));
+        }
+        *context = after;
+    }
+
+    fn pending_starts_vim_prefix(&self) -> bool {
+        matches!(self.pending_context, InputContext::Normal | InputContext::Visual)
+            && self.pending.first().is_some_and(|first| {
+                *first != b'\x1b'
+                    && self.bindings.iter().any(|binding| {
+                        binding.active_in(self.pending_context)
+                            && binding.vim_contexts.is_some()
+                            && binding.sequence.len() > 1
+                            && binding.sequence.first() == Some(first)
+                    })
+            })
+    }
     fn clear_operator(&mut self) {
         self.operator_pending = false;
         self.operator_selector_pending = false;
@@ -900,13 +1216,13 @@ impl InputDecoder {
                 return self
                     .search_return_context
                     .take()
-                    .unwrap_or(InputContext::Normal);
+                    .unwrap_or(InputContext::Unknown);
             }
             if matches!(byte, b'\r' | b'\n') {
                 let return_context = self
                     .search_return_context
                     .take()
-                    .unwrap_or(InputContext::Normal);
+                    .unwrap_or(InputContext::Unknown);
                 return if return_context == InputContext::Insert {
                     InputContext::Normal
                 } else {
@@ -956,9 +1272,15 @@ impl InputDecoder {
                 let command = binding.command;
                 let context = self.pending_context;
                 self.pending.clear();
-                self.context_after_command(context, command);
-                return Some(InputAction::Command(command));
+                let next = self.context_after_command(context, command);
+                return Some(if next != context && next != InputContext::AppDisabled {
+                    InputAction::ModeCommand(command, next)
+                } else {
+                    InputAction::Command(command)
+                });
             }
+            let starts_vim_prefix = self.pending_starts_vim_prefix();
+            self.set_pending_vim_prefix(starts_vim_prefix && !self.pending_vim_prefix);
             self.clear_operator();
             return Some(InputAction::Bytes(std::mem::take(&mut self.pending)));
         }
@@ -1002,6 +1324,7 @@ fn context_after_command(context: InputContext, command: InputCommand) -> InputC
             InputContext::Visual => InputContext::Normal,
             _ => context,
         },
+        b"\x1bd" | b"\x1bf" if context == InputContext::Insert => InputContext::Normal,
         b"i" => InputContext::Insert,
         b"v" | b"V" | b"\x16" => InputContext::Visual,
         b"/" | b"?" | b"\x06" => InputContext::Search,
@@ -1076,6 +1399,289 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pending_local_insert_transition_keeps_alt_p_out_of_bindings() {
+        let mut decoder = InputDecoder::configured(&crate::config::Config::default());
+        let actions = decoder.feed_with_context(b"i\x1bp", InputContext::Normal);
+        assert_eq!(
+            actions,
+            vec![
+                InputAction::ModeBytes(b"i".to_vec(), InputContext::Insert),
+                InputAction::Bytes(b"\x1bp".to_vec()),
+            ]
+        );
+        decoder.record_context_transition(InputContext::Insert);
+        decoder.bind_context_sequence(7, Some((1, 1)));
+        assert_eq!(
+            decoder.context_for_scope(InputContext::Normal, Some((1, 1))),
+            InputContext::Insert
+        );
+        decoder.begin_context_boundary();
+        decoder.bind_context_boundary_sequence(9);
+        assert_eq!(
+            decoder.context_for_scope(InputContext::Normal, Some((1, 1))),
+            InputContext::AppDisabled
+        );
+        decoder.finish_context_boundary(8, Some((2, 2)));
+        assert_eq!(
+            decoder.context_for_scope(InputContext::Normal, Some((1, 1))),
+            InputContext::AppDisabled
+        );
+        decoder.finish_context_boundary(9, Some((1, 1)));
+        assert_eq!(
+            decoder.context_for_scope(InputContext::Normal, Some((1, 1))),
+            InputContext::Insert
+        );
+        decoder.confirm_context_sequence(6);
+        assert_eq!(
+            decoder.context_for_scope(InputContext::Normal, Some((1, 1))),
+            InputContext::Insert
+        );
+        decoder.confirm_context_sequence(7);
+        assert_eq!(
+            decoder.context_for_scope(InputContext::Insert, Some((1, 1))),
+            InputContext::Insert
+        );
+        assert_eq!(
+            decoder.context_for_scope(InputContext::AppDisabled, Some((1, 1))),
+            InputContext::AppDisabled
+        );
+
+        decoder.record_context_transition(InputContext::Normal);
+        decoder.bind_context_sequence(8, Some((1, 1)));
+        decoder.begin_context_boundary();
+        decoder.bind_context_boundary_sequence(10);
+        decoder.finish_context_boundary(10, Some((2, 2)));
+        assert_eq!(
+            decoder.context_for_scope(InputContext::Insert, Some((2, 2))),
+            InputContext::Insert
+        );
+        assert_eq!(
+            decoder.context_for_scope(InputContext::AppDisabled, Some((2, 2))),
+            InputContext::AppDisabled
+        );
+    }
+
+
+    #[test]
+    fn pending_g_prefix_prevents_i_from_inference_as_insert() {
+        let mut decoder = InputDecoder::configured(&crate::config::Config::default());
+        assert!(!decoder.observe_passthrough_context(InputContext::Normal, b"g"));
+        assert!(!decoder.observe_passthrough_context(InputContext::Normal, b"i"));
+        assert_eq!(
+            decoder.context_for_scope(InputContext::Normal, Some((1, 1))),
+            InputContext::Normal
+        );
+
+        let mut same_read = InputDecoder::configured(&crate::config::Config::default());
+        assert!(!same_read.observe_passthrough_context(InputContext::Normal, b"gi"));
+        assert_eq!(
+            same_read.context_for_scope(InputContext::Normal, Some((1, 1))),
+            InputContext::Normal
+        );
+        let mut decoded_read = InputDecoder::configured(&crate::config::Config::default());
+        let actions = decoded_read.feed_with_context(b"gi", InputContext::Normal);
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, InputAction::ModeCommand(_, InputContext::Insert)))
+        );
+        assert_eq!(
+            decoded_read.context_for_scope(InputContext::Normal, Some((1, 1))),
+            InputContext::Normal
+        );
+    }
+
+    #[test]
+    fn pending_g_prefix_preserves_server_mode_changing_keys_and_counts() {
+        let mut decoder = InputDecoder::configured(&crate::config::Config::default());
+        assert!(decoder.observe_passthrough_context(InputContext::Normal, b"gvy"));
+        assert_eq!(
+            decoder.context_for_scope(InputContext::Normal, Some((1, 1))),
+            InputContext::Insert
+        );
+
+        let mut counted = InputDecoder::configured(&crate::config::Config::default());
+        assert!(!counted.observe_passthrough_context(InputContext::Normal, b"g"));
+        assert!(!counted.observe_passthrough_context(InputContext::Normal, b"2"));
+        assert!(!counted.observe_passthrough_context(InputContext::Normal, b"i"));
+        assert_eq!(
+            counted.context_for_scope(InputContext::Normal, Some((1, 1))),
+            InputContext::Normal
+        );
+        let mut decoded = InputDecoder::configured(&crate::config::Config::default());
+        let actions = decoded.feed_with_context(b"gvy", InputContext::Normal);
+        assert!(
+            actions.iter().any(
+                |action| matches!(action, InputAction::ModeBytes(_, InputContext::Visual))
+            ),
+            "{actions:?}"
+        );
+        assert!(
+            actions.iter().any(
+                |action| matches!(action, InputAction::ModeBytes(_, InputContext::Insert))
+            ),
+            "{actions:?}"
+        );
+    }
+    #[test]
+    fn zero_after_g_completes_prefix_before_insert() {
+        let mut decoder = InputDecoder::configured(&crate::config::Config::default());
+        assert!(decoder.observe_passthrough_context(InputContext::Normal, b"g0i"));
+        assert_eq!(
+            decoder.context_for_scope(InputContext::Normal, Some((1, 1))),
+            InputContext::Insert
+        );
+
+        let mut same_read = InputDecoder::configured(&crate::config::Config::default());
+        let actions = same_read.feed_with_context(b"g0i", InputContext::Normal);
+        assert!(actions.iter().any(
+            |action| matches!(action, InputAction::ModeBytes(_, InputContext::Insert))
+        ));
+    }
+
+    #[test]
+    fn older_mode_snapshot_does_not_clear_newer_pending_g_prefix() {
+        let scope = Some((1, 1));
+        let mut decoder = InputDecoder::configured(&crate::config::Config::default());
+        decoder.observe_passthrough_context(InputContext::Normal, b"i");
+        decoder.bind_context_sequence(1, scope);
+        decoder.observe_passthrough_context(InputContext::Insert, b"\x1b\x1b");
+        decoder.bind_context_sequence(2, scope);
+        assert!(!decoder.observe_passthrough_context(InputContext::Normal, b"g"));
+        decoder.bind_context_sequence(3, scope);
+
+        decoder.authoritative_context_installed(InputContext::Insert, 1, scope);
+        decoder.confirm_context_sequence(1);
+        decoder.authoritative_context_installed(InputContext::Normal, 2, scope);
+        decoder.confirm_context_sequence(2);
+        assert!(!decoder.observe_passthrough_context(InputContext::Normal, b"i"));
+        assert_eq!(
+            decoder.context_for_scope(InputContext::Normal, scope),
+            InputContext::Normal
+        );
+    }
+
+    #[test]
+    fn separately_expired_gg_does_not_leave_a_stale_g_prefix() {
+        static NORMAL: [InputContext; 1] = [InputContext::Normal];
+        let mut decoder = InputDecoder::configured(&crate::config::Config::default());
+        decoder.bindings.push(Binding {
+            sequence: b"gg".to_vec(),
+            command: InputCommand {
+                kind: VIM_KEY,
+                payload: b"gg",
+            },
+            vim_contexts: Some(&NORMAL),
+            vim_action: Some("vim_document_start".into()),
+        });
+        let now = Instant::now();
+        decoder.pending = b"g".to_vec();
+        decoder.pending_context = InputContext::Normal;
+        decoder.last_input = Some(now);
+        assert_eq!(
+            decoder.expire(now + SEQUENCE_TIMEOUT),
+            Some(InputAction::Bytes(b"g".to_vec()))
+        );
+        assert!(decoder.pending_vim_prefix);
+
+        decoder.pending = b"g".to_vec();
+        decoder.pending_context = InputContext::Normal;
+        decoder.last_input = Some(now + SEQUENCE_TIMEOUT);
+        assert_eq!(
+            decoder.expire(now + SEQUENCE_TIMEOUT * 2),
+            Some(InputAction::Bytes(b"g".to_vec()))
+        );
+        assert!(!decoder.pending_vim_prefix);
+    }
+
+
+    #[test]
+    fn focus_boundary_cancels_pending_g_prefix() {
+        let mut decoder = InputDecoder::configured(&crate::config::Config::default());
+        assert!(!decoder.observe_passthrough_context(InputContext::Normal, b"g"));
+        decoder.begin_context_boundary();
+        decoder.bind_context_boundary_sequence(4);
+        decoder.finish_context_boundary(4, Some((1, 1)));
+        assert!(decoder.observe_passthrough_context(InputContext::Normal, b"i"));
+        assert_eq!(
+            decoder.context_for_scope(InputContext::Normal, Some((1, 1))),
+            InputContext::Insert
+        );
+    }
+
+    #[test]
+    fn authoritative_search_exit_invalidates_previous_search_origin() {
+        let mut config = crate::config::Config::default();
+        config
+            .bindings
+            .insert("vim_search_cancel".into(), "ctrl+q".into());
+        let mut decoder = InputDecoder::configured(&config);
+        decoder.search_return_context = Some(InputContext::Normal);
+        decoder.context_override = Some((InputContext::Search, None, None));
+        decoder.bind_context_sequence(4, Some((1, 1)));
+        decoder.authoritative_context_installed(InputContext::Search, 4, Some((1, 1)));
+        decoder.authoritative_context_installed(InputContext::Insert, 4, Some((1, 1)));
+        assert_eq!(decoder.search_return_context, None);
+
+        assert_eq!(
+            decoder.feed_with_context(b"\x11", InputContext::Search),
+            vec![InputAction::ModeCommand(
+                InputCommand {
+                    kind: VIM_KEY,
+                    payload: b"\x1b",
+                },
+                InputContext::Unknown,
+            )]
+        );
+    }
+
+    #[test]
+    fn search_cancel_without_known_return_mode_is_unknown_until_confirmed() {
+        let mut config = crate::config::Config::default();
+        config
+            .bindings
+            .insert("vim_search_cancel".into(), "ctrl+q".into());
+        let mut decoder = InputDecoder::configured(&config);
+        assert_eq!(
+            decoder.feed_with_context(b"\x11", InputContext::Search),
+            vec![InputAction::ModeCommand(
+                InputCommand {
+                    kind: VIM_KEY,
+                    payload: b"\x1b",
+                },
+                InputContext::Unknown,
+            )]
+        );
+        decoder.record_context_transition(InputContext::Unknown);
+        decoder.bind_context_sequence(4, Some((1, 1)));
+        assert_eq!(
+            decoder.context_for_scope(InputContext::Search, Some((1, 1))),
+            InputContext::Unknown
+        );
+        assert_eq!(
+            decoder.feed_with_context(b"\x1bp", InputContext::Unknown),
+            vec![InputAction::Bytes(b"\x1bp".to_vec())]
+        );
+        decoder.confirm_context_sequence(4);
+        assert_eq!(
+            decoder.context_for_scope(InputContext::Search, Some((1, 1))),
+            InputContext::Search
+        );
+    }
+    #[test]
+    fn multiple_same_read_mode_transitions_remain_attached_to_their_actions() {
+        let mut decoder = InputDecoder::configured(&crate::config::Config::default());
+        assert_eq!(
+            decoder.feed_with_context(b"i\x1b\x1bi", InputContext::Normal),
+            vec![
+                InputAction::ModeBytes(b"i".to_vec(), InputContext::Insert),
+                InputAction::ModeBytes(b"\x1b\x1b".to_vec(), InputContext::Normal),
+                InputAction::ModeBytes(b"i".to_vec(), InputContext::Insert),
+            ]
+        );
+
+    }
     #[test]
     fn decodes_alt_shortcuts_split_across_reads_and_preserves_order() {
         let mut decoder = InputDecoder::default();
@@ -1320,10 +1926,13 @@ mod tests {
         );
         assert_eq!(
             decoder.feed(b"\x07"),
-            vec![InputAction::Command(InputCommand {
-                kind: VIM_KEY,
-                payload: b"\x16",
-            })]
+            vec![InputAction::ModeCommand(
+                InputCommand {
+                    kind: VIM_KEY,
+                    payload: b"\x16",
+                },
+                InputContext::Visual,
+            )]
         );
         assert_eq!(
             decoder.feed(b"\x1bg"),
@@ -1365,15 +1974,31 @@ mod tests {
     fn escape_binding_waits_for_alt_shortcuts_then_activates_on_timeout() {
         let mut config = crate::config::Config::default();
         config.bindings.insert("vim_normal".into(), "esc".into());
+        let mut alt_decoder = InputDecoder::configured(&config);
+        assert!(
+            alt_decoder
+                .feed_with_context(b"\x1b", InputContext::Insert)
+                .is_empty()
+        );
+        assert_eq!(
+            alt_decoder.feed_with_context(b"d", InputContext::Insert),
+            vec![InputAction::ModeBytes(
+                b"\x1bd".to_vec(),
+                InputContext::Normal
+            )]
+        );
         let mut decoder = InputDecoder::configured(&config);
         let now = Instant::now();
         assert!(decoder.feed_at(b"\x1b", now).is_empty());
         assert_eq!(
             decoder.expire(now + SEQUENCE_TIMEOUT),
-            Some(InputAction::Command(InputCommand {
-                kind: VIM_KEY,
-                payload: b"\x1b",
-            }))
+            Some(InputAction::ModeCommand(
+                InputCommand {
+                    kind: VIM_KEY,
+                    payload: b"\x1b",
+                },
+                InputContext::Insert,
+            ))
         );
     }
     #[test]
@@ -1396,24 +2021,33 @@ mod tests {
         );
         assert_eq!(
             decoder.feed_with_context(b"\x1bz", InputContext::Insert),
-            vec![InputAction::Command(InputCommand {
-                kind: VIM_KEY,
-                payload: b"\x1b\x1b",
-            })]
+            vec![InputAction::ModeCommand(
+                InputCommand {
+                    kind: VIM_KEY,
+                    payload: b"\x1b\x1b",
+                },
+                InputContext::Normal,
+            )]
         );
         assert_eq!(
             decoder.feed_with_context(b"\x1bx", InputContext::Insert),
-            vec![InputAction::Command(InputCommand {
-                kind: VIM_KEY,
-                payload: b"\x1bd",
-            })]
+            vec![InputAction::ModeCommand(
+                InputCommand {
+                    kind: VIM_KEY,
+                    payload: b"\x1bd",
+                },
+                InputContext::Normal,
+            )]
         );
         assert_eq!(
             decoder.feed_with_context(b"\x1bc", InputContext::Insert),
-            vec![InputAction::Command(InputCommand {
-                kind: VIM_KEY,
-                payload: b"\x06",
-            })]
+            vec![InputAction::ModeCommand(
+                InputCommand {
+                    kind: VIM_KEY,
+                    payload: b"\x06",
+                },
+                InputContext::Search,
+            )]
         );
         assert_eq!(
             decoder.feed_with_context(b"\x07", InputContext::Normal),
@@ -1433,14 +2067,14 @@ mod tests {
         assert!(
             actions
                 .iter()
-                .all(|action| matches!(action, InputAction::Bytes(_)))
+                .all(|action| matches!(action, InputAction::Bytes(_) | InputAction::ModeBytes(_, _)))
         );
         assert_eq!(
             actions
                 .into_iter()
                 .flat_map(|action| match action {
-                    InputAction::Bytes(bytes) => bytes,
-                    InputAction::Command(_) => unreachable!(),
+                    InputAction::Bytes(bytes) | InputAction::ModeBytes(bytes, _) => bytes,
+                    InputAction::Command(_) | InputAction::ModeCommand(_, _) => unreachable!(),
                 })
                 .collect::<Vec<_>>(),
             b"query n\x1bz"
@@ -1459,49 +2093,149 @@ mod tests {
     }
 
     #[test]
-    fn configured_vim_insert_scroll_bindings_repeat_in_insert_normal_and_visual() {
+    fn configured_alt_scroll_bindings_route_after_split_escape_input() {
         let mut config = crate::config::Config::default();
         config.bindings.extend([
-            ("vim_scroll_insert_down".into(), "alt+x".into()),
-            ("vim_scroll_insert_up".into(), "alt+y".into()),
+            ("vim_normal".into(), "esc".into()),
+            ("vim_scroll_insert_down".into(), "alt+d".into()),
+            ("vim_scroll_insert_up".into(), "alt+f".into()),
         ]);
         let mut decoder = InputDecoder::configured(&config);
-        let input = b"\x1bx\x1by\x1bx\x1by";
-        let expected = vec![
-            InputAction::Command(InputCommand {
-                kind: VIM_KEY,
-                payload: b"\x1bd",
-            }),
-            InputAction::Command(InputCommand {
-                kind: VIM_KEY,
-                payload: b"\x1bf",
-            }),
-            InputAction::Command(InputCommand {
-                kind: VIM_KEY,
-                payload: b"\x1bd",
-            }),
-            InputAction::Command(InputCommand {
-                kind: VIM_KEY,
-                payload: b"\x1bf",
-            }),
-        ];
 
         for context in [
             InputContext::Insert,
             InputContext::Normal,
             InputContext::Visual,
         ] {
+            for (key, payload) in [(b'd', b"\x1bd".as_slice()), (b'f', b"\x1bf".as_slice())] {
+                assert!(decoder.should_decode_with_context(b"\x1b", context));
+                assert!(decoder
+                    .feed_with_context(b"\x1b", context)
+                    .is_empty());
+                let expected = InputCommand {
+                    kind: VIM_KEY,
+                    payload,
+                };
+                let expected = if context == InputContext::Insert {
+                    InputAction::ModeCommand(expected, InputContext::Normal)
+                } else {
+                    InputAction::Command(expected)
+                };
+                assert_eq!(
+                    decoder.feed_with_context(&[key], context),
+                    vec![expected],
+                    "Alt-{key} in {context:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn raw_insert_alt_scroll_is_ordered_and_app_bytes_are_untouched() {
+        let config = crate::config::Config::default();
+        for (letter, bytes) in [(b'd', b"\x1bd".as_slice()), (b'f', b"\x1bf".as_slice())] {
+            let mut decoder = InputDecoder::configured(&config);
+            assert!(decoder.should_decode_with_context(b"\x1b", InputContext::Insert));
+            assert!(decoder
+                .feed_with_context(b"\x1b", InputContext::Insert)
+                .is_empty());
             assert_eq!(
-                decoder.feed_with_context(input, context),
-                expected,
-                "context {context:?}"
+                decoder.feed_with_context(&[letter], InputContext::Insert),
+                vec![InputAction::ModeBytes(
+                    bytes.to_vec(),
+                    InputContext::Normal
+                )]
             );
         }
+
+        let mut decoder = InputDecoder::configured(&config);
         assert_eq!(
-            decoder.feed_with_context(input, InputContext::Search),
-            vec![InputAction::Bytes(input.to_vec())]
+            decoder.feed_with_context(b"\x1bd", InputContext::AppDisabled),
+            vec![InputAction::Bytes(b"\x1bd".to_vec())]
+        );
+        assert_eq!(
+            decoder.feed_with_context(b"\x1bx", InputContext::Insert),
+            vec![InputAction::Bytes(b"\x1bx".to_vec())]
         );
     }
+
+    #[test]
+    fn raw_insert_alt_scroll_survives_local_reentry_after_alt_scroll() {
+        let mut decoder = InputDecoder::configured(&crate::config::Config::default());
+        let scope = Some((1, 1));
+
+        assert_eq!(
+            decoder.feed_with_context(b"\x1bd", InputContext::Insert),
+            vec![InputAction::ModeBytes(
+                b"\x1bd".to_vec(),
+                InputContext::Normal
+            )]
+        );
+        decoder.record_context_transition(InputContext::Normal);
+        decoder.bind_context_sequence(10, scope);
+
+        // Once Alt-D is acknowledged, raw `i` re-enters Insert through the
+        // passthrough path before the authoritative context catches up.
+        decoder.confirm_context_sequence(10);
+        let context = decoder.context_for_scope(InputContext::Normal, scope);
+        assert_eq!(context, InputContext::Normal);
+        assert!(!decoder.should_decode_with_context(b"i", context));
+        assert!(decoder.observe_passthrough_context(context, b"i"));
+        decoder.bind_context_sequence(11, scope);
+        decoder.confirm_context_sequence(11);
+
+        let context = decoder.context_for_scope(InputContext::Insert, scope);
+        assert_eq!(context, InputContext::Insert);
+        assert!(decoder.should_decode_with_context(b"\x1b", context));
+        assert!(decoder
+            .feed_with_context(b"\x1b", context)
+            .is_empty());
+        assert_eq!(
+            decoder.feed_with_context(b"f", context),
+            vec![InputAction::ModeBytes(
+                b"\x1bf".to_vec(),
+                InputContext::Normal
+            )]
+        );
+    }
+
+    #[test]
+    fn insert_alt_scroll_shadows_normal_context_until_ack() {
+        let mut config = crate::config::Config::default();
+        config.bindings.insert("vim_scroll_insert_down".into(), "alt+d".into());
+        let mut decoder = InputDecoder::configured(&config);
+        assert!(decoder.feed_with_context(b"\x1b", InputContext::Insert).is_empty());
+        assert_eq!(
+            decoder.feed_with_context(b"d", InputContext::Insert),
+            vec![InputAction::ModeCommand(
+                InputCommand {
+                    kind: VIM_KEY,
+                    payload: b"\x1bd",
+                },
+                InputContext::Normal,
+            )]
+        );
+
+        let scope = Some((1, 1));
+        decoder.record_context_transition(InputContext::Normal);
+        decoder.bind_context_sequence(5, scope);
+        let context = decoder.context_for_scope(InputContext::Insert, scope);
+        assert_eq!(context, InputContext::Normal);
+        assert_eq!(
+            decoder.feed_with_context(b"\x1bd", context),
+            vec![InputAction::Command(InputCommand {
+                kind: VIM_KEY,
+                payload: b"\x1bd",
+            })]
+        );
+        decoder.confirm_context_sequence(5);
+        assert_eq!(
+            decoder.context_for_scope(InputContext::Normal, scope),
+            InputContext::Normal
+        );
+    }
+
+
 
     #[test]
     fn configured_visual_shape_switches_are_available_while_visual() {
@@ -1542,10 +2276,13 @@ mod tests {
         let mut decoder = InputDecoder::configured(&config);
         assert_eq!(
             decoder.feed_with_context(b"\x11", InputContext::Search),
-            vec![InputAction::Command(InputCommand {
-                kind: VIM_KEY,
-                payload: b"\x1b",
-            })]
+            vec![InputAction::ModeCommand(
+                InputCommand {
+                    kind: VIM_KEY,
+                    payload: b"\x1b",
+                },
+                InputContext::Unknown,
+            )]
         );
         assert_eq!(
             decoder.feed_with_context(b"typed", InputContext::Search),
@@ -1560,18 +2297,27 @@ mod tests {
         let mut decoder = InputDecoder::configured(&config);
         assert_eq!(
             decoder.feed_with_context(b"\x11", InputContext::Insert),
-            vec![InputAction::Command(InputCommand {
-                kind: VIM_KEY,
-                payload: b"\x1b\x1b",
-            })]
+            vec![InputAction::ModeCommand(
+                InputCommand {
+                    kind: VIM_KEY,
+                    payload: b"\x1b\x1b",
+                },
+                InputContext::Normal,
+            )]
         );
-        for context in [InputContext::Normal, InputContext::Visual] {
+        for (context, next) in [
+            (InputContext::Normal, InputContext::Insert),
+            (InputContext::Visual, InputContext::Normal),
+        ] {
             assert_eq!(
                 decoder.feed_with_context(b"\x11", context),
-                vec![InputAction::Command(InputCommand {
-                    kind: VIM_KEY,
-                    payload: b"\x1b",
-                })]
+                vec![InputAction::ModeCommand(
+                    InputCommand {
+                        kind: VIM_KEY,
+                        payload: b"\x1b",
+                    },
+                    next,
+                )]
             );
         }
     }
@@ -1587,11 +2333,14 @@ mod tests {
         assert_eq!(
             decoder.feed_with_context(b"ix", InputContext::Normal),
             vec![
-                InputAction::Bytes(b"i".to_vec()),
-                InputAction::Command(InputCommand {
-                    kind: VIM_KEY,
-                    payload: b"\x1bd",
-                }),
+                InputAction::ModeBytes(b"i".to_vec(), InputContext::Insert),
+                InputAction::ModeCommand(
+                    InputCommand {
+                        kind: VIM_KEY,
+                        payload: b"\x1bd",
+                    },
+                    InputContext::Normal,
+                ),
             ]
         );
     }
@@ -1660,10 +2409,13 @@ mod tests {
         assert_eq!(
             decoder.feed_with_context(b"\x11x", InputContext::Normal),
             vec![
-                InputAction::Command(InputCommand {
-                    kind: VIM_KEY,
-                    payload: b"\x1b"
-                }),
+                InputAction::ModeCommand(
+                    InputCommand {
+                        kind: VIM_KEY,
+                        payload: b"\x1b",
+                    },
+                    InputContext::Insert,
+                ),
                 InputAction::Bytes(b"x".to_vec()),
             ]
         );
@@ -1685,7 +2437,7 @@ mod tests {
         );
         assert_eq!(
             decoder.feed_with_context(b"\x06", InputContext::Normal),
-            vec![InputAction::Bytes(b"\x06".to_vec())]
+            vec![InputAction::ModeBytes(b"\x06".to_vec(), InputContext::Search)]
         );
     }
 
@@ -1696,7 +2448,10 @@ mod tests {
         let mut decoder = InputDecoder::configured(&config);
         assert_eq!(
             decoder.feed_with_context(b"\x1b\x1b", InputContext::Insert),
-            vec![InputAction::Bytes(b"\x1b\x1b".to_vec())]
+            vec![InputAction::ModeBytes(
+                b"\x1b\x1b".to_vec(),
+                InputContext::Normal,
+            )]
         );
     }
 
@@ -1738,10 +2493,13 @@ mod tests {
                 now + Duration::from_millis(1),
                 InputContext::Insert
             ),
-            vec![InputAction::Command(InputCommand {
-                kind: VIM_KEY,
-                payload: b"\x1b\x1b",
-            })]
+            vec![InputAction::ModeCommand(
+                InputCommand {
+                    kind: VIM_KEY,
+                    payload: b"\x1b\x1b",
+                },
+                InputContext::Normal,
+            )]
         );
     }
 
@@ -1755,10 +2513,13 @@ mod tests {
         let mut decoder = InputDecoder::configured(&config);
         assert_eq!(
             decoder.feed_with_context(b"\x1bc", InputContext::Insert),
-            vec![InputAction::Command(InputCommand {
-                kind: VIM_KEY,
-                payload: b"\x06",
-            })]
+            vec![InputAction::ModeCommand(
+                InputCommand {
+                    kind: VIM_KEY,
+                    payload: b"\x06",
+                },
+                InputContext::Search,
+            )]
         );
         assert_eq!(
             decoder.feed_with_context(b"\x1bp", InputContext::Normal),
@@ -1773,7 +2534,7 @@ mod tests {
         );
         assert_eq!(
             decoder.feed_with_context(b"\x06", InputContext::Normal),
-            vec![InputAction::Bytes(b"\x06".to_vec())]
+            vec![InputAction::ModeBytes(b"\x06".to_vec(), InputContext::Search)]
         );
     }
 
@@ -1791,8 +2552,8 @@ mod tests {
         let bytes: Vec<u8> = actions
             .into_iter()
             .filter_map(|action| match action {
-                InputAction::Bytes(bytes) => Some(bytes),
-                InputAction::Command(_) => None,
+                InputAction::Bytes(bytes) | InputAction::ModeBytes(bytes, _) => Some(bytes),
+                InputAction::Command(_) | InputAction::ModeCommand(_, _) => None,
             })
             .flatten()
             .collect();
@@ -1809,14 +2570,20 @@ mod tests {
         assert_eq!(
             decoder.feed_with_context(b"\x11x", InputContext::Visual),
             vec![
-                InputAction::Command(InputCommand {
-                    kind: VIM_KEY,
-                    payload: b"\x1b",
-                }),
-                InputAction::Command(InputCommand {
-                    kind: VIM_KEY,
-                    payload: b"i",
-                }),
+                InputAction::ModeCommand(
+                    InputCommand {
+                        kind: VIM_KEY,
+                        payload: b"\x1b",
+                    },
+                    InputContext::Normal,
+                ),
+                InputAction::ModeCommand(
+                    InputCommand {
+                        kind: VIM_KEY,
+                        payload: b"i",
+                    },
+                    InputContext::Insert,
+                ),
             ]
         );
     }
@@ -1849,24 +2616,33 @@ mod tests {
         );
         assert_eq!(
             decoder.feed_with_context(b"\x07", InputContext::Normal),
-            vec![InputAction::Command(InputCommand {
-                kind: VIM_KEY,
-                payload: b"\x06"
-            })]
+            vec![InputAction::ModeCommand(
+                InputCommand {
+                    kind: VIM_KEY,
+                    payload: b"\x06",
+                },
+                InputContext::Search,
+            )]
         );
         assert_eq!(
             decoder.feed_with_context(b"\x05", InputContext::Search),
-            vec![InputAction::Command(InputCommand {
-                kind: VIM_KEY,
-                payload: b"\r"
-            })]
+            vec![InputAction::ModeCommand(
+                InputCommand {
+                    kind: VIM_KEY,
+                    payload: b"\r",
+                },
+                InputContext::Normal,
+            )]
         );
         assert_eq!(
             decoder.feed_with_context(b"\x03", InputContext::Search),
-            vec![InputAction::Command(InputCommand {
-                kind: VIM_KEY,
-                payload: b"\x1b"
-            })]
+            vec![InputAction::ModeCommand(
+                InputCommand {
+                    kind: VIM_KEY,
+                    payload: b"\x1b",
+                },
+                InputContext::Unknown,
+            )]
         );
         assert_eq!(
             decoder.feed_with_context(b"\x08", InputContext::Search),
@@ -1998,7 +2774,7 @@ mod tests {
         assert_eq!(
             decoder.feed_with_context(b"vx", InputContext::Normal),
             vec![
-                InputAction::Bytes(b"v".to_vec()),
+                InputAction::ModeBytes(b"v".to_vec(), InputContext::Visual),
                 InputAction::Command(InputCommand {
                     kind: VIM_KEY,
                     payload: b"o"
@@ -2081,10 +2857,13 @@ mod tests {
         );
         assert_eq!(
             decoder.feed_with_context(b"\x1b", InputContext::Search),
-            vec![InputAction::Command(InputCommand {
-                kind: VIM_KEY,
-                payload: b"\x1b"
-            })]
+            vec![InputAction::ModeCommand(
+                InputCommand {
+                    kind: VIM_KEY,
+                    payload: b"\x1b",
+                },
+                InputContext::Unknown,
+            )]
         );
     }
     #[test]
@@ -2235,10 +3014,13 @@ mod tests {
                     kind: VIM_KEY,
                     payload: b"i",
                 }),
-                InputAction::Command(InputCommand {
-                    kind: VIM_KEY,
-                    payload: b"\x1b",
-                }),
+                InputAction::ModeCommand(
+                    InputCommand {
+                        kind: VIM_KEY,
+                        payload: b"\x1b",
+                    },
+                    InputContext::Insert,
+                ),
             ]
         );
     }

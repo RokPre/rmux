@@ -450,6 +450,16 @@ class Sessions(unittest.TestCase):
                     if state['alternate'] == value:
                         return
                 self.fail(f'alternate-screen state did not become {value}')
+            def assert_rebased_checkpoint(frame, previous_epoch, alternate=False):
+                self.assertGreater(frame['epoch'], previous_epoch)
+                expected_origin = (
+                    0 if alternate else self.vim_states[-1]['history_len']
+                )
+                self.assertEqual(frame['origin'], expected_origin)
+                self.assertEqual(
+                    [row[0] for row in frame['cells']],
+                    list(range(frame['origin'], frame['origin'] + frame['rows'])),
+                )
 
             send_action(b'1')
             wait_for_cell('H', style_flag=4, foreground=('indexed', 1))
@@ -463,6 +473,7 @@ class Sessions(unittest.TestCase):
             previous_epoch = state['epoch']
             send_action(b'4')
             wait_for_alternate(True)
+            assert_rebased_checkpoint(state, previous_epoch, alternate=True)
             self.assertGreater(state['epoch'], previous_epoch)
             self.assertTrue(state['alternate'])
             self.assertTrue(state['bracketed_paste'])
@@ -473,6 +484,7 @@ class Sessions(unittest.TestCase):
             previous_epoch = state['epoch']
             send_action(b'5')
             wait_for_alternate(False)
+            assert_rebased_checkpoint(state, previous_epoch)
             self.assertGreater(state['epoch'], previous_epoch)
             self.assertFalse(state['alternate'])
             self.assertTrue(any(cell[0] == 'H' for row in state['cells'] for cell in row[3]))
@@ -505,7 +517,7 @@ class Sessions(unittest.TestCase):
             previous_epoch = state['epoch']
             self.send_frame(control, CLIENT_RESIZE, (16).to_bytes(2, 'big') + (50).to_bytes(2, 'big'))
             resized = self.read_row_checkpoint(control)
-            self.assertGreater(resized['epoch'], previous_epoch)
+            assert_rebased_checkpoint(resized, previous_epoch)
             self.assertNotEqual((resized['rows'], resized['cols']),
                                 (state['rows'], state['cols']))
             state = resized
@@ -554,8 +566,7 @@ class Sessions(unittest.TestCase):
             send_action(b'c')
             kind, partial_region = self.read_row_frame(control)
             self.assertEqual(kind, ROW_CHECKPOINT)
-            self.assertGreater(partial_region['epoch'], partial_epoch)
-            self.assertEqual(partial_region['origin'], 0)
+            assert_rebased_checkpoint(partial_region, partial_epoch)
             self.assertEqual(len(partial_region['cells']), partial_region['rows'])
             state = partial_region
 
@@ -563,15 +574,13 @@ class Sessions(unittest.TestCase):
             send_action(b'd')
             kind, partial_scroll = self.read_row_frame(control)
             self.assertEqual(kind, ROW_CHECKPOINT)
-            self.assertGreater(partial_scroll['epoch'], partial_epoch)
-            self.assertEqual(partial_scroll['origin'], 0)
+            assert_rebased_checkpoint(partial_scroll, partial_epoch)
             state = partial_scroll
 
             send_action(b'e')
             kind, full_region = self.read_row_frame(control)
             self.assertEqual(kind, ROW_CHECKPOINT)
-            self.assertGreater(full_region['epoch'], state['epoch'])
-            self.assertEqual(full_region['origin'], 0)
+            assert_rebased_checkpoint(full_region, state['epoch'])
             state = full_region
 
             send_action(b'f')
@@ -582,8 +591,7 @@ class Sessions(unittest.TestCase):
             send_action(b'g')
             kind, canceled = self.read_row_frame(control)
             self.assertEqual(kind, ROW_CHECKPOINT)
-            self.assertGreater(canceled['epoch'], canceled_epoch)
-            self.assertEqual(canceled['origin'], 0)
+            assert_rebased_checkpoint(canceled, canceled_epoch)
             state = canceled
 
             send_action(b'h')
