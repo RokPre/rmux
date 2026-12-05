@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Record a short rmux feature demo in a dedicated i3 workspace.
+"""Record rmux demos in dedicated i3 workspaces.
 
-Usage: python3 scripts/demo-rmux.py [output.gif]
+Usage: python3 scripts/demo-rmux.py [--demo full|sessions] [output.gif]
 
-Requires i3, st (with the rmux key-encoding patch), ffmpeg, xclip, and
-python-xlib with XTEST support. It types brief `echo` captions before major
-actions, uses rmux's documented default bindings, and shows split dividers /
-resizing rather than individual outlines. The script leaves its unique session
-and workspace open; it never kills the session.
+Requires i3, st, ffmpeg, xclip, and python-xlib with XTEST support. The
+sessions demo records actual CLI session creation, listing, and attachment,
+then shows buffer and layout controls. Output files are never overwritten.
+The script leaves its unique session and workspace open; it never kills the
+session.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shlex
@@ -169,6 +170,91 @@ def launch_client(st: str, rmux: str, args: list[str]) -> int:
     return window
 
 
+def launch_prompt(st: str, rmux: str) -> int:
+    previous = window_ids()
+    search_path = [str(Path(rmux).parent), os.environ["PATH"]]
+    command = shlex.join(
+        [
+            st,
+            "-V",
+            "-c",
+            "demo-terminal",
+            "-e",
+            "env",
+            "SHELL=/bin/sh",
+            "ENV=/dev/null",
+            "PS1=demo$ ",
+            f"PATH={os.pathsep.join(search_path)}",
+            "/bin/sh",
+            "-i",
+        ]
+    )
+    run_i3(f"exec --no-startup-id {command}")
+    window = wait_for_window(previous, "interactive shell terminal")
+    run_i3(f"[id={window}] move container to workspace {WORKSPACE}")
+    run_i3(f"[id={window}] focus")
+    time.sleep(0.8)
+    return window
+
+
+def execute_visible(keyboard: Keyboard, command: str) -> None:
+    keyboard.type_demo_text(command)
+    keyboard.tap("Return")
+    time.sleep(1.0)
+
+
+def record_sessions_demo(keyboard: Keyboard, st: str, rmux: str) -> None:
+    execute_visible(keyboard, "ls")
+    rename_buffer(keyboard, "home")
+
+    keyboard.chord(("Control_L",), "t")
+    time.sleep(0.8)
+    execute_visible(keyboard, "cd /tmp")
+    execute_visible(keyboard, "pwd")
+    rename_buffer(keyboard, "tmp")
+
+    keyboard.chord(("Control_L",), "t")
+    time.sleep(0.8)
+    execute_visible(keyboard, "cd /var/tmp")
+    execute_visible(keyboard, "pwd")
+    rename_buffer(keyboard, "var-tmp")
+
+    keyboard.chord(("Alt_L",), "v")
+    time.sleep(0.8)
+    keyboard.chord(("Alt_L",), "b")
+    time.sleep(0.8)
+    run_i3("split h")
+    launch_prompt(st, rmux)
+    execute_visible(keyboard, "rmux ls")
+    execute_visible(keyboard, f"rmux attach {SESSION}")
+    zoom_st(keyboard)
+    time.sleep(1.5)
+
+    for modifiers, key in (
+        (("Control_L",), "h"),
+        (("Alt_L",), "k"),
+        (("Control_L",), "h"),
+        (("Control_L",), "h"),
+        (("Alt_L",), "h"),
+        (("Control_L",), "h"),
+    ):
+        keyboard.chord(modifiers, key)
+        time.sleep(1.2)
+
+    for modifiers, key in (
+        (("Alt_L",), "l"),
+        (("Alt_L",), "w"),
+        (("Alt_L",), "l"),
+        (("Alt_L",), "w"),
+        (("Control_L",), "l"),
+        (("Control_L",), "l"),
+        (("Control_L",), "h"),
+    ):
+        keyboard.chord(modifiers, key)
+        time.sleep(1.2)
+
+
+
 def write_demo_shell(path: Path) -> None:
     path.write_text(
         "#!/bin/sh\n"
@@ -189,6 +275,65 @@ def write_demo_shell(path: Path) -> None:
     )
 
 
+
+
+def export_gif(capture: Path, output: Path) -> None:
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-n",
+            "-i",
+            str(capture),
+            "-filter_complex",
+            "fps=8,setpts=PTS/1.5,scale=1200:-1:flags=lanczos,split[a][b];"
+            "[a]palettegen=max_colors=64[p];[b][p]paletteuse=dither=bayer",
+            "-fps_mode",
+            "passthrough",
+            "-loop",
+            "0",
+            str(output),
+        ],
+        check=True,
+    )
+
+def start_recording(
+    rect: dict[str, int], width: int, height: int, capture: Path
+) -> subprocess.Popen:
+    return subprocess.Popen(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "x11grab",
+            "-framerate",
+            "12",
+            "-video_size",
+            f"{width}x{height}",
+            "-i",
+            f"{os.environ['DISPLAY']}+{rect['x']},{rect['y']}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "28",
+            "-pix_fmt",
+            "yuv420p",
+            str(capture),
+        ],
+        stdin=subprocess.DEVNULL,
+    )
+
+
+
 class Keyboard:
     def __init__(self) -> None:
         self.display = display.Display()
@@ -202,34 +347,78 @@ class Keyboard:
             raise RuntimeError(f"no X11 keycode for {name!r}")
         return keycode
 
-    def tap(self, name: str, delay: float = 0.12) -> None:
+    def tap(
+        self, name: str, delay: float = 0.12, modifiers: tuple[str, ...] = ()
+    ) -> None:
+        modifier_codes = [self.keycode(modifier) for modifier in modifiers]
         code = self.keycode(name)
+        for modifier_code in modifier_codes:
+            xtest.fake_input(self.display, X.KeyPress, modifier_code)
         xtest.fake_input(self.display, X.KeyPress, code)
         xtest.fake_input(self.display, X.KeyRelease, code)
+        for modifier_code in reversed(modifier_codes):
+            xtest.fake_input(self.display, X.KeyRelease, modifier_code)
         self.display.sync()
         time.sleep(delay)
 
     def chord(self, modifiers: tuple[str, ...], key: str) -> None:
-        modifier_codes = [self.keycode(name) for name in modifiers]
-        key_code = self.keycode(key)
-        for code in modifier_codes:
-            xtest.fake_input(self.display, X.KeyPress, code)
-        xtest.fake_input(self.display, X.KeyPress, key_code)
-        xtest.fake_input(self.display, X.KeyRelease, key_code)
-        for code in reversed(modifier_codes):
-            xtest.fake_input(self.display, X.KeyRelease, code)
+        # Send the Escape-prefixed form rmux expects, independent of st's Meta mapping.
+        if "Alt_L" in modifiers:
+            escape_code = self.keycode("Escape")
+            other_modifiers = [
+                self.keycode(name) for name in modifiers if name != "Alt_L"
+            ]
+            key_code = self.keycode(key)
+            xtest.fake_input(self.display, X.KeyPress, escape_code)
+            xtest.fake_input(self.display, X.KeyRelease, escape_code)
+            for code in other_modifiers:
+                xtest.fake_input(self.display, X.KeyPress, code)
+            xtest.fake_input(self.display, X.KeyPress, key_code)
+            xtest.fake_input(self.display, X.KeyRelease, key_code)
+            for code in reversed(other_modifiers):
+                xtest.fake_input(self.display, X.KeyRelease, code)
+        else:
+            modifier_codes = [self.keycode(name) for name in modifiers]
+            key_code = self.keycode(key)
+            for code in modifier_codes:
+                xtest.fake_input(self.display, X.KeyPress, code)
+            xtest.fake_input(self.display, X.KeyPress, key_code)
+            xtest.fake_input(self.display, X.KeyRelease, key_code)
+            for code in reversed(modifier_codes):
+                xtest.fake_input(self.display, X.KeyRelease, code)
         self.display.sync()
         time.sleep(0.16)
 
     def type_demo_text(self, text: str) -> None:
-        if not text.isascii() or any(
-            character != " "
-            and not ("a" <= character <= "z" or "0" <= character <= "9")
-            for character in text
-        ):
-            raise ValueError("demo text supports lowercase ASCII, digits, and spaces")
+        key_names = {
+            "/": "slash",
+            ".": "period",
+        }
         for character in text:
-            self.tap("space" if character == " " else character, delay=0.06)
+            if character in key_names:
+                name = key_names[character]
+            elif character == " ":
+                name = "space"
+            elif character == "-":
+                name = "minus"
+            elif character.isascii() and (
+                "a" <= character <= "z" or "0" <= character <= "9"
+            ):
+                name = character
+            else:
+                raise ValueError(f"unsupported demo character: {character!r}")
+
+            code = self.keycode(name)
+            keysym = XK.string_to_keysym(name)
+            keysyms = self.display.get_keyboard_mapping(code, 1)[0]
+            try:
+                level = keysyms.index(keysym)
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"no keysym mapping for {name!r} at keycode {code}"
+                ) from exc
+            modifiers = ("Shift_L",) if level % 2 else ()
+            self.tap(name, delay=0.06, modifiers=modifiers)
 
     def close(self) -> None:
         self.display.close()
@@ -275,9 +464,10 @@ def stop_recording(process: subprocess.Popen | None) -> None:
 
 
 def main() -> int:
-    if len(sys.argv) > 2:
-        print(f"usage: {sys.argv[0]} [output.gif]", file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser(description="Record an rmux terminal demo")
+    parser.add_argument("--demo", choices=("full", "sessions"), default="full")
+    parser.add_argument("output", nargs="?", help="GIF output path")
+    args = parser.parse_args()
     if not os.environ.get("DISPLAY"):
         raise RuntimeError("DISPLAY is not set; run this from the active X11 session")
 
@@ -287,8 +477,8 @@ def main() -> int:
         executable(command)
 
     output = (
-        Path(sys.argv[1]).expanduser()
-        if len(sys.argv) == 2
+        Path(args.output).expanduser()
+        if args.output
         else Path.cwd() / f"rmux-demo-{datetime.now():%Y%m%d-%H%M%S}.gif"
     )
     output = output.resolve()
@@ -303,9 +493,8 @@ def main() -> int:
     keyboard = Keyboard()
     screen = keyboard.display.screen()
     temporary = tempfile.TemporaryDirectory(prefix="rmux-demo-")
-    shell_script = Path(temporary.name) / "demo-shell.sh"
+    shell_script = Path(temporary.name) / "demo-shell"
     capture = Path(temporary.name) / "capture.mkv"
-    write_demo_shell(shell_script)
 
     recorder: subprocess.Popen | None = None
     output_focused = False
@@ -316,38 +505,32 @@ def main() -> int:
         time.sleep(0.7)
         rect = capture_rect(demo_output["rect"], screen.width_in_pixels, screen.height_in_pixels)
         width, height = rect["width"], rect["height"]
-        first = launch_client(st, rmux, ["new", SESSION, "--", "/bin/sh", str(shell_script)])
-        zoom_st(keyboard)
+        if args.demo == "sessions":
+            recorder = start_recording(rect, width, height, capture)
+            time.sleep(0.7)
+            first = launch_prompt(st, rmux)
+            zoom_st(keyboard)
+            execute_visible(keyboard, f"rmux new {SESSION}")
+        else:
+            write_demo_shell(shell_script)
+            first = launch_client(
+                st, rmux, ["new", SESSION, "--", "/bin/sh", str(shell_script)]
+            )
+            zoom_st(keyboard)
+            recorder = start_recording(rect, width, height, capture)
         time.sleep(1.0)
-        recorder = subprocess.Popen(
-            [
-                "ffmpeg",
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-f",
-                "x11grab",
-                "-framerate",
-                "12",
-                "-video_size",
-                f"{width}x{height}",
-                "-i",
-                f"{os.environ['DISPLAY']}+{rect['x']},{rect['y']}",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-crf",
-                "28",
-                "-pix_fmt",
-                "yuv420p",
-                str(capture),
-            ],
-            stdin=subprocess.DEVNULL,
-        )
-        time.sleep(1)
+        if args.demo == "sessions":
+            record_sessions_demo(keyboard, st, rmux)
+            stop_recording(recorder)
+            recorder = None
+            export_gif(capture, output)
+            print(f"GIF: {output}")
+            print(f"Demo session: {SESSION}")
+            print(f"Demo workspace: {WORKSPACE}")
+            print(f"Reattach with: {rmux} attach {SESSION}")
+            print("The demo client and session are left open for inspection.")
+            return 0
+
 
 
         narrate(keyboard, "next name history")
@@ -496,27 +679,7 @@ def main() -> int:
 
         stop_recording(recorder)
         recorder = None
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-n",
-                "-i",
-                str(capture),
-                "-filter_complex",
-                "fps=8,setpts=PTS/1.5,scale=1200:-1:flags=lanczos,split[a][b];"
-                "[a]palettegen=max_colors=64[p];[b][p]paletteuse=dither=bayer",
-                "-fps_mode",
-                "passthrough",
-                "-loop",
-                "0",
-                str(output),
-            ],
-            check=True,
-        )
+        export_gif(capture, output)
     finally:
         try:
             stop_recording(recorder)
