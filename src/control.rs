@@ -48,6 +48,7 @@ pub(crate) enum Action {
     FocusWindow(FocusWindowArgs),
     MoveWindow(MoveWindowArgs),
     ResizeWindow(ResizeWindowArgs),
+    EqualizeWindows,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -344,6 +345,12 @@ pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
                 step: step.unwrap_or(5),
             }))
         }
+        Some("equalize-windows") => {
+            if args.len() != 1 {
+                return Err("equalize-windows accepts no arguments".into());
+            }
+            Ok(Action::EqualizeWindows)
+        }
         _ => Err("ctl requires a supported action; see --help".into()),
     }
 }
@@ -490,6 +497,10 @@ pub(crate) fn resize_window(
     args: &ResizeWindowArgs,
 ) -> Result<(), String> {
     exchange(paths, name, "resize-window", Some(args)).map(|_| ())
+}
+
+pub(crate) fn equalize_windows(paths: &SessionPaths, name: &str) -> Result<(), String> {
+    exchange::<()>(paths, name, "equalize-windows", None).map(|_| ())
 }
 
 impl StatusSnapshot {

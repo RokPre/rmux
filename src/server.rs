@@ -2523,6 +2523,16 @@ fn handle_client(stream: UnixStream, session: Arc<Session>) -> io::Result<()> {
                         .map(|()| None);
                     write_control_result(&stream, result)?;
                 }
+                Some("equalize-windows") => {
+                    let _layout_command = reserve_layout_command(&session, 0);
+                    let result = if request.args.is_some() {
+                        Err("equalize-windows accepts no arguments".into())
+                    } else {
+                        equalize_windows(&session);
+                        Ok(None)
+                    };
+                    write_control_result(&stream, result)?;
+                }
                 _ => write_response(&stream, &error_response("unknown control action"))?,
             }
         }

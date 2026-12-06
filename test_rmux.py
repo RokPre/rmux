@@ -1287,6 +1287,63 @@ class Sessions(unittest.TestCase):
             after = json.loads(self.run_rmux('ctl', 'resize-ctl', 'status', '--json').stdout)['layout']
             self.assertEqual(after, layout)
 
+    def test_ctl_equalize_windows_preserves_views_and_focus(self):
+        self.start('new', 'equalize-ctl', '--', 'sh', '-i')
+        self.wait_for(lambda: self.run_rmux('ls').stdout == 'equalize-ctl\n')
+        self.assertIn('equalize-windows', self.run_rmux('--help').stdout)
+        single = self.run_rmux('ctl', 'equalize-ctl', 'equalize-windows')
+        self.assertEqual((single.returncode, single.stdout), (0, ''), single.stderr)
+        for expected in (2, 3):
+            created = self.run_rmux('ctl', 'equalize-ctl', 'new-buffer', '--hidden', '--',
+                                    'sh', '-c', 'sleep 30')
+            self.assertEqual((created.returncode, created.stdout), (0, f'{expected}\n'),
+                             created.stderr)
+        for action, args in (
+            ('split-vertical', ('--buffer', '2')),
+            ('split-horizontal', ('--buffer', '3')),
+            ('resize-window', ('--window', '1', 'right', '--step', '20')),
+            ('resize-window', ('--window', '2', 'down', '--step', '20')),
+        ):
+            result = self.run_rmux('ctl', 'equalize-ctl', action, *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        control = self.attach_control('equalize-ctl')
+        try:
+            before = self.read_layout(control)
+            self.assertEqual((before['tree']['ratio'], before['tree']['second']['ratio']),
+                             (70, 70))
+            self.assertEqual(before['focused_window'], 3)
+            for args in (('--window', '1'), ('unexpected',)):
+                failed = self.run_rmux('ctl', 'equalize-ctl', 'equalize-windows', *args)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertEqual(failed.stdout, '')
+                self.assertTrue(failed.stderr)
+                after = json.loads(self.run_rmux(
+                    'ctl', 'equalize-ctl', 'status', '--json').stdout)['layout']
+                self.assertEqual(after, before)
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(3)
+                sock.connect(str(Path(self.tmp.name, 'rmux-v2', 'sessions', 'equalize-ctl.sock')))
+                sock.sendall(json.dumps({'op': 'ctl', 'name': 'equalize-ctl',
+                                         'action': 'equalize-windows', 'args': {}}).encode() + b'\n')
+                with sock.makefile('rb') as reply:
+                    response = json.loads(reply.readline())
+            self.assertFalse(response['ok'])
+            self.assertIn('no arguments', response['error'])
+            result = self.run_rmux('ctl', 'equalize-ctl', 'equalize-windows')
+            self.assertEqual((result.returncode, result.stdout), (0, ''), result.stderr)
+            after = self.read_layout(control)
+            self.assertEqual((after['tree']['ratio'], after['tree']['second']['ratio']),
+                             (33, 50))
+            self.assertEqual(self.window_leaves(after['tree']), self.window_leaves(before['tree']))
+            for field in ('focused_window', 'active_buffer', 'buffers', 'buffer_names'):
+                self.assertEqual(after[field], before[field])
+            repeated = self.run_rmux('ctl', 'equalize-ctl', 'equalize-windows')
+            self.assertEqual((repeated.returncode, repeated.stdout), (0, ''), repeated.stderr)
+            self.assertEqual(json.loads(self.run_rmux(
+                'ctl', 'equalize-ctl', 'status', '--json').stdout)['layout'], after)
+        finally:
+            control.close()
+
     def test_ctl_status_accepts_large_snapshots(self):
         self.start('new', 'large-status', '--', 'sh', '-i')
         self.wait_for(lambda: self.run_rmux('ls').stdout == 'large-status\n')
