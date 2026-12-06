@@ -2516,6 +2516,13 @@ fn handle_client(stream: UnixStream, session: Arc<Session>) -> io::Result<()> {
                         .map(|()| None);
                     write_control_result(&stream, result)?;
                 }
+                Some("resize-window") => {
+                    let _layout_command = reserve_layout_command(&session, 0);
+                    let result = parse_control_args(request.args, "resize-window")
+                        .and_then(|args| resize_control_window(&session, args))
+                        .map(|()| None);
+                    write_control_result(&stream, result)?;
+                }
                 _ => write_response(&stream, &error_response("unknown control action"))?,
             }
         }
@@ -2918,6 +2925,27 @@ fn write_control_result(stream: &UnixStream, result: Result<Option<u64>, String>
         }),
         Err(error) => write_response(stream, &error_response(&error)),
     }
+}
+
+fn resize_control_window(
+    session: &Session,
+    args: crate::control::ResizeWindowArgs,
+) -> Result<(), String> {
+    if !(1..=50).contains(&args.step) {
+        return Err("resize-window step must be between 1 and 50".into());
+    }
+    let mut state = lock_state(session);
+    let window = args.window.unwrap_or_else(|| state.layout.focused_window());
+    if state.layout.window_buffer(window).is_none() {
+        return Err(format!("window does not exist: {window}"));
+    }
+    if !state.layout.resize_window(window, args.direction, args.step) {
+        return Err(format!("window {window} has no movable divider in that direction"));
+    }
+    resize_visible_buffers(&mut state);
+    send_layout(&mut state);
+    send_visible_buffer_snapshots(&mut state);
+    Ok(())
 }
 
 fn move_control_window(

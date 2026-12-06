@@ -229,7 +229,11 @@ impl WindowLayout {
     }
 
     pub(crate) fn resize_focused_window(&mut self, direction: Direction, step: u8) -> bool {
-        resize(&mut self.tree, self.focused_window, direction, step).unwrap_or(false)
+        self.resize_window(self.focused_window, direction, step)
+    }
+
+    pub(crate) fn resize_window(&mut self, window: u64, direction: Direction, step: u8) -> bool {
+        resize(&mut self.tree, window, direction, step).unwrap_or(false)
     }
 
     pub(crate) fn equalize(&mut self) -> bool {
@@ -632,12 +636,13 @@ fn resize(node: &mut WindowNode, focused: u64, direction: Direction, step: u8) -
                 return None;
             }
             // Move the split boundary in the requested direction.
+            let previous = *ratio;
             if matches!(direction, Direction::Right | Direction::Down) {
                 *ratio = (*ratio).saturating_add(step).min(99);
             } else {
                 *ratio = (*ratio).saturating_sub(step).max(1);
             }
-            Some(true)
+            Some(*ratio != previous)
         }
     }
 }

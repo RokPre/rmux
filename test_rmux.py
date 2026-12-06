@@ -1251,6 +1251,42 @@ class Sessions(unittest.TestCase):
             after = json.loads(self.run_rmux('ctl', 'move-ctl', 'status', '--json').stdout)['layout']
             self.assertEqual(after, layout)
 
+    def test_ctl_resize_window_moves_nearest_divider_and_rejects_saturation(self):
+        self.start('new', 'resize-ctl', '--', 'sh', '-i')
+        self.wait_for(lambda: self.run_rmux('ls').stdout == 'resize-ctl\n')
+        for action in ('split-vertical', 'split-horizontal'):
+            result = self.run_rmux('ctl', 'resize-ctl', action)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        initial = json.loads(self.run_rmux('ctl', 'resize-ctl', 'status', '--json').stdout)['layout']
+        self.assertEqual(initial['focused_window'], 3)
+        for args, outer_ratio, inner_ratio in (
+            (('right',), 55, 50),
+            (('--window', '2', 'down', '--step', '20'), 55, 70),
+            (('--window', '1', 'left', '--step', '50'), 5, 70),
+            (('--window', '1', 'left', '--step', '50'), 1, 70),
+        ):
+            result = self.run_rmux('ctl', 'resize-ctl', 'resize-window', *args)
+            self.assertEqual((result.returncode, result.stdout), (0, ''), result.stderr)
+            layout = json.loads(self.run_rmux('ctl', 'resize-ctl', 'status', '--json').stdout)['layout']
+            self.assertEqual(layout['tree']['ratio'], outer_ratio)
+            self.assertEqual(layout['tree']['second']['ratio'], inner_ratio)
+            self.assertEqual(layout['focused_window'], initial['focused_window'])
+            self.assertEqual(self.window_leaves(layout['tree']), self.window_leaves(initial['tree']))
+        for args in (
+            ('--window', '1', 'left'),
+            ('--window', '1', 'up'),
+            ('--window', '999', 'right'),
+            ('right', '--step', '0'),
+            ('right', '--step', '51'),
+            ('right', '--step', '-1'),
+        ):
+            failed = self.run_rmux('ctl', 'resize-ctl', 'resize-window', *args)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(failed.stdout, '')
+            self.assertTrue(failed.stderr)
+            after = json.loads(self.run_rmux('ctl', 'resize-ctl', 'status', '--json').stdout)['layout']
+            self.assertEqual(after, layout)
+
     def test_ctl_status_accepts_large_snapshots(self):
         self.start('new', 'large-status', '--', 'sh', '-i')
         self.wait_for(lambda: self.run_rmux('ls').stdout == 'large-status\n')
@@ -1533,6 +1569,11 @@ class Sessions(unittest.TestCase):
             remote_layout = json.loads(remote_run('ctl', name, 'status', '--json').stdout)['layout']
             self.assertEqual(remote_layout['focused_window'], 2)
             self.assertEqual(remote_layout['tree']['second']['id'], 3)
+            resized = self.run_rmux('ctl', destination, 'resize-window', '--window', '2',
+                                    'down', '--step', '12')
+            self.assertEqual((resized.returncode, resized.stdout), (0, ''), resized.stderr)
+            remote_layout = json.loads(remote_run('ctl', name, 'status', '--json').stdout)['layout']
+            self.assertEqual(remote_layout['tree']['first']['ratio'], 62)
 
             missing = self.run_rmux('ctl', 'example:only-local', 'status', '--json')
             self.assertEqual(missing.returncode, 1)
@@ -1578,6 +1619,7 @@ class Sessions(unittest.TestCase):
                 ['rmux', 'ctl', name, 'split-horizontal', '--window', '1', '--buffer', '2'],
                 ['rmux', 'ctl', name, 'focus-window', '--window', '2'],
                 ['rmux', 'ctl', name, 'move-window', '--window', '2', 'left'],
+                ['rmux', 'ctl', name, 'resize-window', '--window', '2', 'down', '--step', '12'],
                 ['rmux', 'ctl', 'only-local', 'status', '--json'],
                 ['rmux', 'ctl', 'only-local', 'new-buffer', '--hidden'],
                 ['rmux', 'ctl', name, 'status', '--json'],

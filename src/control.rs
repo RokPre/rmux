@@ -47,6 +47,7 @@ pub(crate) enum Action {
     SplitHorizontal(SplitWindowArgs),
     FocusWindow(FocusWindowArgs),
     MoveWindow(MoveWindowArgs),
+    ResizeWindow(ResizeWindowArgs),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,6 +93,13 @@ pub(crate) struct FocusWindowArgs {
 pub(crate) struct MoveWindowArgs {
     pub(crate) window: Option<u64>,
     pub(crate) direction: Direction,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ResizeWindowArgs {
+    pub(crate) window: Option<u64>,
+    pub(crate) direction: Direction,
+    pub(crate) step: u8,
 }
 
 pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
@@ -288,6 +296,54 @@ pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
                 direction: direction.ok_or("move-window requires a direction")?,
             }))
         }
+        Some("resize-window") => {
+            let mut window = None;
+            let mut direction = None;
+            let mut step = None;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].to_str() {
+                    Some("--window") if window.is_none() => {
+                        window = Some(
+                            args.get(index + 1)
+                                .and_then(|arg| arg.to_str())
+                                .and_then(|arg| arg.parse::<u64>().ok())
+                                .filter(|id| *id != 0)
+                                .ok_or("resize-window requires a positive window ID")?,
+                        );
+                        index += 2;
+                    }
+                    Some("--step") if step.is_none() => {
+                        step = Some(
+                            args.get(index + 1)
+                                .and_then(|arg| arg.to_str())
+                                .and_then(|arg| arg.parse::<u8>().ok())
+                                .filter(|step| (1..=50).contains(step))
+                                .ok_or("resize-window step must be between 1 and 50")?,
+                        );
+                        index += 2;
+                    }
+                    Some(value) if direction.is_none() => {
+                        direction = Some(
+                            Direction::from_name(value)
+                                .ok_or("resize-window direction must be left, right, up or down")?,
+                        );
+                        index += 1;
+                    }
+                    _ => {
+                        return Err(
+                            "resize-window accepts [--window ID] left|right|up|down [--step N]"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            Ok(Action::ResizeWindow(ResizeWindowArgs {
+                window,
+                direction: direction.ok_or("resize-window requires a direction")?,
+                step: step.unwrap_or(5),
+            }))
+        }
         _ => Err("ctl requires a supported action; see --help".into()),
     }
 }
@@ -426,6 +482,14 @@ pub(crate) fn move_window(
     args: &MoveWindowArgs,
 ) -> Result<(), String> {
     exchange(paths, name, "move-window", Some(args)).map(|_| ())
+}
+
+pub(crate) fn resize_window(
+    paths: &SessionPaths,
+    name: &str,
+    args: &ResizeWindowArgs,
+) -> Result<(), String> {
+    exchange(paths, name, "resize-window", Some(args)).map(|_| ())
 }
 
 impl StatusSnapshot {
