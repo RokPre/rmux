@@ -44,6 +44,7 @@ pub(crate) enum Action {
     RenameBuffer(RenameBufferArgs),
     MoveBuffer(MoveBufferArgs),
     SplitVertical(SplitWindowArgs),
+    SplitHorizontal(SplitWindowArgs),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -205,7 +206,7 @@ pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
                 count,
             }))
         }
-        Some("split-vertical") => {
+        Some(action @ ("split-vertical" | "split-horizontal")) => {
             let mut parsed = SplitWindowArgs {
                 window: None,
                 buffer: None,
@@ -215,18 +216,22 @@ pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
                 let target = match args[index].to_str() {
                     Some("--window") if parsed.window.is_none() => &mut parsed.window,
                     Some("--buffer") if parsed.buffer.is_none() => &mut parsed.buffer,
-                    _ => return Err("split-vertical accepts [--window ID] [--buffer ID]".into()),
+                    _ => return Err(format!("{action} accepts [--window ID] [--buffer ID]")),
                 };
                 *target = Some(
                     args.get(index + 1)
                         .and_then(|arg| arg.to_str())
                         .and_then(|arg| arg.parse::<u64>().ok())
                         .filter(|id| *id != 0)
-                        .ok_or("split-vertical requires positive IDs")?,
+                        .ok_or_else(|| format!("{action} requires positive IDs"))?,
                 );
                 index += 2;
             }
-            Ok(Action::SplitVertical(parsed))
+            if action == "split-vertical" {
+                Ok(Action::SplitVertical(parsed))
+            } else {
+                Ok(Action::SplitHorizontal(parsed))
+            }
         }
         _ => Err("ctl requires a supported action; see --help".into()),
     }

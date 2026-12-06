@@ -76,10 +76,10 @@
     - [ ] TODO: Check CLI help against all implemented action names and arguments [ctl_help_review](#ctl_help_review)
     - [ ] TODO: Document ctl targeting, outputs and local and SSH examples in the user guide [ctl_guide](#ctl_guide)
   - [ ] TODO: Bump the minor version for ctl [ctl_version](#ctl_version)
-  - [ ] TODO: Split a window horizontally and return the new window ID [ctl_split_horizontal](#ctl_split_horizontal)
-    - [ ] TODO: Parse and document split-horizontal arguments in CLI help [ctl_horizontal_args](#ctl_horizontal_args)
-    - [ ] TODO: Call the shared targeted split operation with the horizontal divider [ctl_horizontal_apply](#ctl_horizontal_apply)
-    - [ ] TODO: Verify that horizontal split creates and focuses the returned window below the original [ctl_horizontal_check](#ctl_horizontal_check)
+  - [x] TODO: Split a window horizontally and return the new window ID [ctl_split_horizontal](#ctl_split_horizontal)
+    - [x] TODO: Parse and document split-horizontal arguments in CLI help [ctl_horizontal_args](#ctl_horizontal_args)
+    - [x] TODO: Call the shared targeted split operation with the horizontal divider [ctl_horizontal_apply](#ctl_horizontal_apply)
+    - [x] TODO: Verify that horizontal split creates and focuses the returned window below the original [ctl_horizontal_check](#ctl_horizontal_check)
 
 ## headless_session_input
 

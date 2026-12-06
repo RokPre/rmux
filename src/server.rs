@@ -2492,10 +2492,11 @@ fn handle_client(stream: UnixStream, session: Arc<Session>) -> io::Result<()> {
                         .map(|()| None);
                     write_control_result(&stream, result)?;
                 }
-                Some("split-vertical") => {
+                Some(action @ ("split-vertical" | "split-horizontal")) => {
                     let _layout_command = reserve_layout_command(&session, 0);
-                    let result = parse_control_args(request.args, "split-vertical")
-                        .and_then(|args| split_control_window(&session, args, Axis::Vertical))
+                    let axis = if action == "split-vertical" { Axis::Vertical } else { Axis::Horizontal };
+                    let result = parse_control_args(request.args, action)
+                        .and_then(|args| split_control_window(&session, args, axis))
                         .map(Some);
                     write_control_result(&stream, result)?;
                 }

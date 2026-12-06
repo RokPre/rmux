@@ -1136,6 +1136,38 @@ class Sessions(unittest.TestCase):
         next_split = self.run_rmux('ctl', 'split-v', 'split-vertical')
         self.assertEqual((next_split.returncode, next_split.stdout), (0, '4\n'), next_split.stderr)
 
+    def test_ctl_split_horizontal_targets_and_focus(self):
+        self.start('new', 'split-h', '--', 'sh', '-i')
+        self.wait_for(lambda: self.run_rmux('ls').stdout == 'split-h\n')
+        hidden = self.run_rmux('ctl', 'split-h', 'new-buffer', '--hidden', '--',
+                               'sh', '-c', 'sleep 30')
+        self.assertEqual((hidden.returncode, hidden.stdout), (0, '2\n'), hidden.stderr)
+        vertical = self.run_rmux('ctl', 'split-h', 'split-vertical')
+        self.assertEqual((vertical.returncode, vertical.stdout), (0, '2\n'), vertical.stderr)
+        horizontal = self.run_rmux('ctl', 'split-h', 'split-horizontal', '--window', '1',
+                                   '--buffer', '2')
+        self.assertEqual((horizontal.returncode, horizontal.stdout), (0, '3\n'), horizontal.stderr)
+        layout = json.loads(self.run_rmux('ctl', 'split-h', 'status', '--json').stdout)['layout']
+        self.assertEqual(layout['tree']['first'], {
+            'kind': 'split', 'axis': 'horizontal', 'ratio': 50,
+            'first': {'kind': 'window', 'id': 1, 'buffer': 1},
+            'second': {'kind': 'window', 'id': 3, 'buffer': 2},
+        })
+        self.assertEqual(layout['tree']['second'], {'kind': 'window', 'id': 2, 'buffer': 1})
+        self.assertEqual(layout['focused_window'], 3)
+        inherited = self.run_rmux('ctl', 'split-h', 'split-horizontal')
+        self.assertEqual((inherited.returncode, inherited.stdout), (0, '4\n'), inherited.stderr)
+        layout = json.loads(self.run_rmux('ctl', 'split-h', 'status', '--json').stdout)['layout']
+        self.assertEqual(layout['tree']['first']['second']['second'],
+                         {'kind': 'window', 'id': 4, 'buffer': 2})
+        self.assertEqual(layout['focused_window'], 4)
+        for args in (('--window', '999'), ('--buffer', '999'), ('--buffer', '0')):
+            failed = self.run_rmux('ctl', 'split-h', 'split-horizontal', *args)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(failed.stdout, '')
+            after = json.loads(self.run_rmux('ctl', 'split-h', 'status', '--json').stdout)['layout']
+            self.assertEqual(after, layout)
+
     def test_ctl_status_accepts_large_snapshots(self):
         self.start('new', 'large-status', '--', 'sh', '-i')
         self.wait_for(lambda: self.run_rmux('ls').stdout == 'large-status\n')
@@ -1403,6 +1435,12 @@ class Sessions(unittest.TestCase):
             self.assertEqual(remote_layout['tree']['first']['buffer'], 2)
             self.assertEqual(remote_layout['tree']['second']['buffer'], 1)
             self.assertEqual(remote_layout['focused_window'], 2)
+            split_h = self.run_rmux('ctl', destination, 'split-horizontal', '--window', '1',
+                                    '--buffer', '2')
+            self.assertEqual((split_h.returncode, split_h.stdout), (0, '3\n'), split_h.stderr)
+            remote_layout = json.loads(remote_run('ctl', name, 'status', '--json').stdout)['layout']
+            self.assertEqual(remote_layout['tree']['first']['axis'], 'horizontal')
+            self.assertEqual(remote_layout['focused_window'], 3)
 
             missing = self.run_rmux('ctl', 'example:only-local', 'status', '--json')
             self.assertEqual(missing.returncode, 1)
@@ -1445,6 +1483,7 @@ class Sessions(unittest.TestCase):
                 ['rmux', 'ctl', name, 'rename-buffer', '--buffer', '2', remote_label],
                 ['rmux', 'ctl', name, 'move-buffer', '--buffer', '2', 'left', '0'],
                 ['rmux', 'ctl', name, 'split-vertical', '--buffer', '1'],
+                ['rmux', 'ctl', name, 'split-horizontal', '--window', '1', '--buffer', '2'],
                 ['rmux', 'ctl', 'only-local', 'status', '--json'],
                 ['rmux', 'ctl', 'only-local', 'new-buffer', '--hidden'],
                 ['rmux', 'ctl', name, 'status', '--json'],
