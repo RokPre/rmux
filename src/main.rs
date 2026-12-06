@@ -61,6 +61,7 @@ const USAGE: &str = "usage:
   rmux ctl SESSION|HOST:SESSION resize-window [--window ID] left|right|up|down [--step N]
   rmux ctl SESSION|HOST:SESSION equalize-windows
   rmux ctl SESSION|HOST:SESSION close-window --window ID [ID ...]
+  rmux ctl SESSION|HOST:SESSION close-buffer [--buffer ID [ID ...]] [--name NAME [NAME ...] | --name=NAME]
   rmux ls [HOST|local|localhost]
   rmux --version
   rmux -v
@@ -264,6 +265,7 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
             control::Action::ResizeWindow(args) => control::resize_window(&paths, &name, &args)?,
             control::Action::EqualizeWindows => control::equalize_windows(&paths, &name)?,
             control::Action::CloseWindow(args) => control::close_window(&paths, &name, &args)?,
+            control::Action::CloseBuffer(args) => control::close_buffer(&paths, &name, &args)?,
         }
         return Ok(ExitCode::SUCCESS);
     }

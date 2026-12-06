@@ -50,6 +50,7 @@ pub(crate) enum Action {
     ResizeWindow(ResizeWindowArgs),
     EqualizeWindows,
     CloseWindow(CloseWindowArgs),
+    CloseBuffer(CloseBufferArgs),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -107,6 +108,12 @@ pub(crate) struct ResizeWindowArgs {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct CloseWindowArgs {
     pub(crate) windows: Vec<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CloseBufferArgs {
+    pub(crate) buffers: Vec<u64>,
+    pub(crate) names: Vec<String>,
 }
 
 pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
@@ -384,6 +391,56 @@ pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
             }
             Ok(Action::CloseWindow(CloseWindowArgs { windows }))
         }
+        Some("close-buffer") => {
+            let mut buffers = Vec::new();
+            let mut names = Vec::new();
+            let is_option = |arg: &OsString| {
+                arg == "--buffer" || arg == "--name"
+                    || arg.to_str().is_some_and(|value| value.starts_with("--name="))
+            };
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].to_str() {
+                    Some("--buffer") => {
+                        index += 1;
+                        let start = index;
+                        while index < args.len() && !is_option(&args[index]) {
+                            buffers.push(args[index].to_str()
+                                .and_then(|value| value.parse::<u64>().ok())
+                                .filter(|id| *id != 0)
+                                .ok_or("close-buffer requires positive buffer IDs")?);
+                            index += 1;
+                        }
+                        if index == start {
+                            return Err("close-buffer requires at least one ID after --buffer".into());
+                        }
+                    }
+                    Some("--name") => {
+                        index += 1;
+                        let start = index;
+                        while index < args.len() && !is_option(&args[index]) {
+                            names.push(args[index].to_str()
+                                .ok_or("buffer name must be valid UTF-8")?.to_owned());
+                            index += 1;
+                        }
+                        if index == start {
+                            return Err("close-buffer requires at least one name after --name".into());
+                        }
+                    }
+                    Some(value) if value.starts_with("--name=") => {
+                        names.push(value["--name=".len()..].to_owned());
+                        index += 1;
+                    }
+                    _ => return Err(
+                        "close-buffer requires --buffer ID [ID ...] and/or --name NAME [NAME ...]".into()
+                    ),
+                }
+            }
+            if buffers.is_empty() && names.is_empty() {
+                return Err("close-buffer requires at least one buffer ID or name".into());
+            }
+            Ok(Action::CloseBuffer(CloseBufferArgs { buffers, names }))
+        }
         _ => Err("ctl requires a supported action; see --help".into()),
     }
 }
@@ -542,6 +599,14 @@ pub(crate) fn close_window(
     args: &CloseWindowArgs,
 ) -> Result<(), String> {
     exchange(paths, name, "close-window", Some(args)).map(|_| ())
+}
+
+pub(crate) fn close_buffer(
+    paths: &SessionPaths,
+    name: &str,
+    args: &CloseBufferArgs,
+) -> Result<(), String> {
+    exchange(paths, name, "close-buffer", Some(args)).map(|_| ())
 }
 
 impl StatusSnapshot {

@@ -2540,6 +2540,24 @@ fn handle_client(stream: UnixStream, session: Arc<Session>) -> io::Result<()> {
                         .map(|()| None);
                     write_control_result(&stream, result)?;
                 }
+                Some("close-buffer") => {
+                    let _layout_command = reserve_layout_command(&session, 0);
+                    match parse_control_args(request.args, "close-buffer") {
+                        Err(error) => write_control_result(&stream, Err(error))?,
+                        Ok(args) => {
+                            // Reaping must not shut down the server before the last-buffer reply.
+                            let mut state = lock_state(&session);
+                            let result = close_control_buffers(&mut state, args);
+                            let shutdown = result.as_ref().is_ok_and(|last| *last);
+                            let reply = write_control_result(&stream, result.map(|_| None));
+                            if shutdown {
+                                close_clients(&mut state);
+                                session.shutdown.store(true, Ordering::Release);
+                            }
+                            reply?;
+                        }
+                    }
+                }
                 _ => write_response(&stream, &error_response("unknown control action"))?,
             }
         }
@@ -2942,6 +2960,65 @@ fn write_control_result(stream: &UnixStream, result: Result<Option<u64>, String>
         }),
         Err(error) => write_response(stream, &error_response(&error)),
     }
+}
+
+fn close_control_buffers(
+    state: &mut SessionState,
+    args: crate::control::CloseBufferArgs,
+) -> Result<bool, String> {
+    if args.buffers.is_empty() && args.names.is_empty() {
+        return Err("close-buffer requires at least one buffer ID or name".into());
+    }
+    let mut closing = HashSet::new();
+    for id in args.buffers {
+        if !state.buffers.contains_key(&id) {
+            return Err(format!("buffer does not exist: {id}"));
+        }
+        closing.insert(id);
+    }
+    for name in args.names {
+        let matches: Vec<_> = state.order.iter().copied()
+            .filter(|id| state.buffer_names.get(id) == Some(&name))
+            .collect();
+        match matches.as_slice() {
+            [] => return Err(format!("buffer name does not exist: {name:?}")),
+            [id] => { closing.insert(*id); }
+            _ => {
+                let ids = matches.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                return Err(format!("buffer name {name:?} is ambiguous; matching IDs: {ids}"));
+            }
+        }
+    }
+    let last = closing.len() == state.order.len();
+    if !last {
+        let replacements: Vec<_> = state.order.iter().enumerate()
+            .filter(|(_, id)| closing.contains(id))
+            .map(|(index, id)| {
+                let replacement = state.order[index + 1..].iter()
+                    .chain(state.order[..index].iter())
+                    .find(|candidate| !closing.contains(candidate))
+                    .expect("at least one buffer must survive");
+                (*id, *replacement)
+            })
+            .collect();
+        for (old, new) in replacements {
+            state.layout.replace_buffer(old, new);
+        }
+    }
+    state.order.retain(|id| !closing.contains(id));
+    for id in closing {
+        if let Some(mut buffer) = state.buffers.remove(&id) {
+            terminate_child(buffer.child.as_mut(), buffer.session_id);
+        }
+        state.history_offsets.remove(&id);
+        state.buffer_names.remove(&id);
+    }
+    if !last {
+        resize_visible_buffers(state);
+        send_layout(state);
+        send_visible_buffer_snapshots(state);
+    }
+    Ok(last)
 }
 
 fn close_control_windows(
