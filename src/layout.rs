@@ -9,7 +9,8 @@ pub(crate) enum Axis {
     Horizontal,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Direction {
     Left,
     Down,
@@ -18,6 +19,16 @@ pub(crate) enum Direction {
 }
 
 impl Direction {
+    pub(crate) fn from_name(value: &str) -> Option<Self> {
+        match value {
+            "left" => Some(Self::Left),
+            "down" => Some(Self::Down),
+            "up" => Some(Self::Up),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+
     pub(crate) fn from_byte(value: u8) -> Option<Self> {
         match value {
             b'h' => Some(Self::Left),
@@ -199,18 +210,22 @@ impl WindowLayout {
     }
 
     pub(crate) fn move_focused_window(&mut self, direction: Direction) -> bool {
+        self.move_window(self.focused_window, direction)
+    }
+
+    pub(crate) fn move_window(&mut self, window: u64, direction: Direction) -> bool {
         let rects = window_rects(&self.tree);
-        let Some((_, source)) = rects.iter().find(|(id, _)| *id == self.focused_window) else {
+        let Some((_, source)) = rects.iter().find(|(id, _)| *id == window) else {
             return false;
         };
         let target = rects
             .iter()
-            .filter(|(id, rect)| *id != self.focused_window && adjacent(*source, *rect, direction))
+            .filter(|(id, rect)| *id != window && adjacent(*source, *rect, direction))
             .max_by(|(_, a), (_, b)| compare_candidates(*source, *a, *b, direction));
         let Some((target_id, _)) = target else {
             return false;
         };
-        swap_windows(&mut self.tree, self.focused_window, *target_id)
+        swap_windows(&mut self.tree, window, *target_id)
     }
 
     pub(crate) fn resize_focused_window(&mut self, direction: Direction, step: u8) -> bool {

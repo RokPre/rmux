@@ -2509,6 +2509,13 @@ fn handle_client(stream: UnixStream, session: Arc<Session>) -> io::Result<()> {
                         .map(|()| None);
                     write_control_result(&stream, result)?;
                 }
+                Some("move-window") => {
+                    let _layout_command = reserve_layout_command(&session, 0);
+                    let result = parse_control_args(request.args, "move-window")
+                        .and_then(|args| move_control_window(&session, args))
+                        .map(|()| None);
+                    write_control_result(&stream, result)?;
+                }
                 _ => write_response(&stream, &error_response("unknown control action"))?,
             }
         }
@@ -2911,6 +2918,24 @@ fn write_control_result(stream: &UnixStream, result: Result<Option<u64>, String>
         }),
         Err(error) => write_response(stream, &error_response(&error)),
     }
+}
+
+fn move_control_window(
+    session: &Session,
+    args: crate::control::MoveWindowArgs,
+) -> Result<(), String> {
+    let mut state = lock_state(session);
+    let window = args.window.unwrap_or_else(|| state.layout.focused_window());
+    if state.layout.window_buffer(window).is_none() {
+        return Err(format!("window does not exist: {window}"));
+    }
+    if !state.layout.move_window(window, args.direction) {
+        return Err(format!("window {window} has no neighbor in that direction"));
+    }
+    resize_visible_buffers(&mut state);
+    send_layout(&mut state);
+    send_visible_buffer_snapshots(&mut state);
+    Ok(())
 }
 
 fn focus_control_window(session: &Session, window: u64) -> Result<(), String> {

@@ -57,6 +57,7 @@ const USAGE: &str = "usage:
   rmux ctl SESSION|HOST:SESSION split-vertical [--window ID] [--buffer ID]
   rmux ctl SESSION|HOST:SESSION split-horizontal [--window ID] [--buffer ID]
   rmux ctl SESSION|HOST:SESSION focus-window --window ID
+  rmux ctl SESSION|HOST:SESSION move-window [--window ID] left|right|up|down
   rmux ls [HOST|local|localhost]
   rmux --version
   rmux -v
@@ -256,6 +257,7 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
                 println!("{}", control::split_window(&paths, &name, "split-horizontal", &args)?);
             }
             control::Action::FocusWindow(args) => control::focus_window(&paths, &name, &args)?,
+            control::Action::MoveWindow(args) => control::move_window(&paths, &name, &args)?,
         }
         return Ok(ExitCode::SUCCESS);
     }

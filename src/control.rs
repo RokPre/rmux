@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{Axis, LayoutSnapshot, WindowNode};
+use crate::layout::{Axis, Direction, LayoutSnapshot, WindowNode};
 use crate::runtime::SessionPaths;
 
 #[derive(Serialize)]
@@ -46,6 +46,7 @@ pub(crate) enum Action {
     SplitVertical(SplitWindowArgs),
     SplitHorizontal(SplitWindowArgs),
     FocusWindow(FocusWindowArgs),
+    MoveWindow(MoveWindowArgs),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -85,6 +86,12 @@ pub(crate) struct SplitWindowArgs {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct FocusWindowArgs {
     pub(crate) window: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct MoveWindowArgs {
+    pub(crate) window: Option<u64>,
+    pub(crate) direction: Direction,
 }
 
 pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
@@ -250,6 +257,37 @@ pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
                 .ok_or("focus-window requires a positive window ID")?;
             Ok(Action::FocusWindow(FocusWindowArgs { window }))
         }
+        Some("move-window") => {
+            let mut window = None;
+            let mut direction = None;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].to_str() {
+                    Some("--window") if window.is_none() => {
+                        window = Some(
+                            args.get(index + 1)
+                                .and_then(|arg| arg.to_str())
+                                .and_then(|arg| arg.parse::<u64>().ok())
+                                .filter(|id| *id != 0)
+                                .ok_or("move-window requires a positive window ID")?,
+                        );
+                        index += 2;
+                    }
+                    Some(value) if direction.is_none() => {
+                        direction = Some(
+                            Direction::from_name(value)
+                                .ok_or("move-window direction must be left, right, up or down")?,
+                        );
+                        index += 1;
+                    }
+                    _ => return Err("move-window accepts [--window ID] left|right|up|down".into()),
+                }
+            }
+            Ok(Action::MoveWindow(MoveWindowArgs {
+                window,
+                direction: direction.ok_or("move-window requires a direction")?,
+            }))
+        }
         _ => Err("ctl requires a supported action; see --help".into()),
     }
 }
@@ -380,6 +418,14 @@ pub(crate) fn focus_window(
     args: &FocusWindowArgs,
 ) -> Result<(), String> {
     exchange(paths, name, "focus-window", Some(args)).map(|_| ())
+}
+
+pub(crate) fn move_window(
+    paths: &SessionPaths,
+    name: &str,
+    args: &MoveWindowArgs,
+) -> Result<(), String> {
+    exchange(paths, name, "move-window", Some(args)).map(|_| ())
 }
 
 impl StatusSnapshot {
