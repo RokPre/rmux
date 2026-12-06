@@ -3,12 +3,89 @@
 - [ ] TODO: Revisit headless session input when a concrete need arises [headless_session_input](#headless_session_input)
 - [ ] TODO: Add configurable per-window borders and gaps [window_borders](#window_borders)
 - [ ] TODO: Polish the rmux demo as features evolve [demo_polish](#demo_polish)
+- [ ] TODO: Control running sessions without attaching [session_ctl](#session_ctl)
+  - [ ] TODO: Send a one-shot control request to a named session [ctl_request](#ctl_request)
+    - [ ] TODO: Parse ctl session addresses and keep action arguments separate [ctl_address](#ctl_address)
+    - [ ] TODO: Define the one-shot ctl request and reply format [ctl_wire](#ctl_wire)
+    - [ ] TODO: Exchange one ctl request and reply on the existing session socket [ctl_socket](#ctl_socket)
+    - [ ] TODO: Route ctl requests without registering a client and reject a mismatched session name [ctl_dispatch](#ctl_dispatch)
+    - [ ] TODO: Route remote ctl through SSH while preserving arguments and exit status [ctl_ssh](#ctl_ssh)
+    - [ ] TODO: Report a lost reply as outcome unknown without retrying [ctl_reply_loss](#ctl_reply_loss)
+    - [ ] TODO: Verify requests for missing sessions never create or fall back to a local session [ctl_target_check](#ctl_target_check)
+    - [ ] TODO: Verify a lost reply reports uncertainty without a second request [ctl_loss_check](#ctl_loss_check)
+  - [ ] TODO: Report one snapshot of buffers, windows, focus and attachments [ctl_status](#ctl_status)
+    - [ ] TODO: Parse status and document its JSON flag in CLI help [ctl_status_args](#ctl_status_args)
+    - [ ] TODO: Read layout, buffer names, focus and client count in one server snapshot [ctl_status_snapshot](#ctl_status_snapshot)
+    - [ ] TODO: Render the status snapshot for terminal readers [ctl_status_text](#ctl_status_text)
+    - [ ] TODO: Serialize the status snapshot for scripts [ctl_status_json](#ctl_status_json)
+    - [ ] TODO: Verify both status formats describe the same layout and count only attachments [ctl_status_check](#ctl_status_check)
+  - [ ] TODO: Create a named, visible or hidden buffer [ctl_new_buffer](#ctl_new_buffer)
+    - [ ] TODO: Parse and document new-buffer arguments in CLI help [ctl_spawn_args](#ctl_spawn_args)
+    - [ ] TODO: Start a buffer with the requested program, name, cwd and visibility [ctl_spawn_apply](#ctl_spawn_apply)
+    - [ ] TODO: Verify new-buffer returns the live buffer ID and handles invalid starts without replacing a view [ctl_spawn_check](#ctl_spawn_check)
+  - [ ] TODO: Show an existing buffer in a window [ctl_show_buffer](#ctl_show_buffer)
+    - [ ] TODO: Parse and document show-buffer arguments in CLI help [ctl_show_args](#ctl_show_args)
+    - [ ] TODO: Assign the chosen live buffer to exactly one window [ctl_show_apply](#ctl_show_apply)
+    - [ ] TODO: Verify show-buffer leaves focus and other windows unchanged [ctl_show_check](#ctl_show_check)
+  - [ ] TODO: Change a buffer display name [ctl_rename_buffer](#ctl_rename_buffer)
+    - [ ] TODO: Parse and document rename-buffer arguments in CLI help [ctl_rename_args](#ctl_rename_args)
+    - [ ] TODO: Set or reset the selected buffer display name [ctl_rename_apply](#ctl_rename_apply)
+    - [ ] TODO: Verify rename-buffer preserves the buffer ID and resets an empty name [ctl_rename_check](#ctl_rename_check)
+  - [ ] TODO: Move a buffer in the buffer line [ctl_move_buffer](#ctl_move_buffer)
+    - [ ] TODO: Parse and document move-buffer arguments in CLI help [ctl_reorder_args](#ctl_reorder_args)
+    - [ ] TODO: Move a buffer by the requested count or to the requested edge [ctl_reorder_apply](#ctl_reorder_apply)
+    - [ ] TODO: Verify buffer reordering for omitted, positive and zero counts at both edges [ctl_reorder_check](#ctl_reorder_check)
+  - [ ] TODO: Split a window vertically and return the new window ID [ctl_split_window](#ctl_split_window)
+    - [ ] TODO: Parse and document split-vertical arguments in CLI help [ctl_vertical_args](#ctl_vertical_args)
+    - [ ] TODO: Split a targeted window vertically and return the new focused window ID [ctl_vertical_apply](#ctl_vertical_apply)
+    - [ ] TODO: Verify vertical placement, inherited and explicit buffer selection, and the returned ID [ctl_vertical_check](#ctl_vertical_check)
+  - [ ] TODO: Set the shared focus by window ID [ctl_focus_window](#ctl_focus_window)
+    - [ ] TODO: Parse and document focus-window arguments in CLI help [ctl_focus_args](#ctl_focus_args)
+    - [ ] TODO: Set shared session focus to the selected window [ctl_focus_apply](#ctl_focus_apply)
+    - [ ] TODO: Verify focus-window changes the focus seen by attached and later clients [ctl_focus_check](#ctl_focus_check)
+  - [ ] TODO: Swap a window with its directional neighbor [ctl_move_window](#ctl_move_window)
+    - [ ] TODO: Parse and document move-window arguments in CLI help [ctl_swap_args](#ctl_swap_args)
+    - [ ] TODO: Swap the target with its directional neighbor without changing window IDs [ctl_swap_apply](#ctl_swap_apply)
+    - [ ] TODO: Verify directional window swap preserves buffer assignments and rejects a missing neighbor [ctl_swap_check](#ctl_swap_check)
+  - [ ] TODO: Move a window split divider [ctl_resize_window](#ctl_resize_window)
+    - [ ] TODO: Parse and document resize-window arguments in CLI help [ctl_resize_args](#ctl_resize_args)
+    - [ ] TODO: Move the nearest matching divider by the requested step [ctl_resize_apply](#ctl_resize_apply)
+    - [ ] TODO: Verify default and explicit resize steps, a missing divider and a saturated divider [ctl_resize_check](#ctl_resize_check)
+  - [ ] TODO: Equalize window areas [ctl_equalize](#ctl_equalize)
+    - [ ] TODO: Parse and document equalize-windows arguments in CLI help [ctl_balance_args](#ctl_balance_args)
+    - [ ] TODO: Apply existing split equalization to the shared layout [ctl_balance_apply](#ctl_balance_apply)
+    - [ ] TODO: Verify equalize-windows changes ratios without moving focus or reassigning buffers [ctl_balance_check](#ctl_balance_check)
+  - [ ] TODO: Close selected windows in one request [ctl_close_window](#ctl_close_window)
+    - [ ] TODO: Parse and document multiple explicit window IDs [ctl_close_win_args](#ctl_close_win_args)
+    - [ ] TODO: Validate and deduplicate window IDs before changing the layout [ctl_validate_windows](#ctl_validate_windows)
+    - [ ] TODO: Remove the validated windows and update focus without stopping buffers [ctl_remove_windows](#ctl_remove_windows)
+    - [ ] TODO: Verify invalid batches leave the layout unchanged and the last window cannot close [ctl_close_win_check](#ctl_close_win_check)
+    - [ ] TODO: Verify a valid batch preserves buffers and selects the correct surviving focus [ctl_close_win_focus](#ctl_close_win_focus)
+  - [ ] TODO: Close selected buffers in one request [ctl_close_buffer](#ctl_close_buffer)
+    - [ ] TODO: Parse and document mixed buffer IDs and names [ctl_close_buf_args](#ctl_close_buf_args)
+    - [ ] TODO: Resolve all selectors and reject missing or ambiguous names before changing state [ctl_resolve_buffers](#ctl_resolve_buffers)
+    - [ ] TODO: Stop selected buffers and replace their views using surviving buffer order [ctl_remove_buffers](#ctl_remove_buffers)
+    - [ ] TODO: Send the last-buffer success reply before shutdown [ctl_close_buf_reply](#ctl_close_buf_reply)
+    - [ ] TODO: Verify mixed selectors, duplicate targets, atomic rejection and view replacement [ctl_close_buf_check](#ctl_close_buf_check)
+    - [ ] TODO: Verify closing all buffers returns success before the session disappears [ctl_close_last_check](#ctl_close_last_check)
+  - [ ] TODO: Verify the control contract on local and SSH sessions [ctl_acceptance](#ctl_acceptance)
+    - [ ] TODO: Run the local ctl scenarios on attached and detached sessions [ctl_local_accept](#ctl_local_accept)
+    - [ ] TODO: Run the SSH ctl scenarios, including argument fidelity and session isolation [ctl_ssh_accept](#ctl_ssh_accept)
+    - [ ] TODO: Verify interactive attach and keyboard controls still work alongside ctl [ctl_existing_accept](#ctl_existing_accept)
+  - [ ] TODO: Document ctl syntax and examples [ctl_docs](#ctl_docs)
+    - [ ] TODO: Check CLI help against all implemented action names and arguments [ctl_help_review](#ctl_help_review)
+    - [ ] TODO: Document ctl targeting, outputs and local and SSH examples in the user guide [ctl_guide](#ctl_guide)
+  - [ ] TODO: Bump the minor version for ctl [ctl_version](#ctl_version)
+  - [ ] TODO: Split a window horizontally and return the new window ID [ctl_split_horizontal](#ctl_split_horizontal)
+    - [ ] TODO: Parse and document split-horizontal arguments in CLI help [ctl_horizontal_args](#ctl_horizontal_args)
+    - [ ] TODO: Call the shared targeted split operation with the horizontal divider [ctl_horizontal_apply](#ctl_horizontal_apply)
+    - [ ] TODO: Verify that horizontal split creates and focuses the returned window below the original [ctl_horizontal_check](#ctl_horizontal_check)
 
 ## headless_session_input
 
 - Scope: coordinated
 
-Deferred idea only; do not implement now. Revisit if a concrete workflow needs controlling a live rmux session without attaching. Investigate whether the agent harness or application offers a native interface, then define safe operations for a named session and target buffer: splitting or focusing windows, selecting buffers, and, if needed, delivering input or commands. Distinguish raw PTY input from starting a process: the active program or shell may consume input, and input does not prove completion; a separate exec starts a process rather than communicating with an existing agent. Specify target selection, submission, acknowledgement, and failure semantics before implementation.
+Deferred: sending input to a program already running in a buffer is separate from session_ctl. If a concrete workflow needs it, check whether the program provides a native interface. Define target selection, submission, acknowledgement and failure behavior before implementing it. Raw terminal input can be consumed without the requested action completing. Starting a new process does not control an existing program.
 
 ## window_borders
 
@@ -22,6 +99,553 @@ Add optional individual borders around rmux windows, with configurable character
 - Scope: local
 
 Revisit the embedded rmux GIF or video as the project grows. Improve pacing and narration, choose a clear feature order, make the presentation more colorful and engaging, remove redundant actions, and include useful new features as they arrive.
+
+## session_ctl
+
+- Scope: coordinated
+- Difficulty: 4 kyu
+- Children: ctl_request & ctl_status & ctl_new_buffer & ctl_show_buffer & ctl_rename_buffer & ctl_move_buffer & ctl_split_window & ctl_focus_window & ctl_move_window & ctl_resize_window & ctl_equalize & ctl_close_window & ctl_close_buffer & ctl_acceptance & ctl_docs & ctl_version & ctl_split_horizontal
+- Role: material
+
+Provide `rmux ctl SESSION ACTION [ARGS...]` and `rmux ctl HOST:SESSION ACTION [ARGS...]` for existing sessions with or without attached clients. Reuse the session server and existing layout behavior. Never create a session or fall back from a remote target to a local one. Sending input to an existing program remains a separate task.
+
+### Worktree and review order
+
+The whole feature is one material: branch `session-ctl`, worktree `/home/rok/sync/worktrees/rmux/session-ctl`, merge target `master`. Create the branch after the plan is approved and committed on `master`.
+
+Each row is one composite (one commit) and contains one molecule (one implementation and review unit). The task IDs identify the groups of atomic work included in that molecule. Finish the focused checks, review the molecule, and record its completion before making that commit and starting the next row. The dependency chain keeps the rows in this order.
+
+| Order | Composite (commit) | Molecule (review unit) |
+| --- | --- | --- |
+| 1 | Add `status` | Read-only control, end to end (`ctl_request`, `ctl_status`). Add the one-shot socket request and SSH routing with the first working command; do not register an attachment. |
+| 2 | Add `new-buffer` | Buffer creation and placement (`ctl_new_buffer`). |
+| 3 | Add `show-buffer` | Display an existing buffer in a window (`ctl_show_buffer`). |
+| 4 | Add `rename-buffer` | Set and reset a buffer label (`ctl_rename_buffer`). |
+| 5 | Add `move-buffer` | Reorder buffers by count or to an edge (`ctl_move_buffer`). |
+| 6 | Add `split-vertical` | Add shared split handling and the right-hand split (`ctl_split_window`). |
+| 7 | Add `split-horizontal` | Reuse the same split handling for the lower window (`ctl_split_horizontal`). |
+| 8 | Add `focus-window` | Set shared window focus (`ctl_focus_window`). |
+| 9 | Add `move-window` | Swap windows by direction (`ctl_move_window`). |
+| 10 | Add `resize-window` | Move split dividers (`ctl_resize_window`). |
+| 11 | Add `equalize-windows` | Rebalance window areas (`ctl_equalize`). |
+| 12 | Add `close-window` | Close a batch of windows without stopping buffers (`ctl_close_window`). |
+| 13 | Add `close-buffer` | Close a batch by ID or name and reply before last-buffer shutdown (`ctl_close_buffer`). |
+| 14 | Prepare the release | Verify the full local and SSH interface, finish the user guide, and bump the minor version (`ctl_acceptance`, `ctl_docs`, `ctl_version`). |
+
+## ctl_request
+
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Children: ctl_address & ctl_wire & ctl_socket & ctl_dispatch & ctl_ssh & ctl_reply_loss & ctl_target_check & ctl_loss_check
+
+Return success only after the server confirms the operation. Exit 0 on success; on failure exit nonzero and explain why on stderr. If the reply is lost, report outcome unknown and do not retry. Optional window targets resolve to the server-side focused window; all IDs identify objects within one running session.
+
+## ctl_status
+
+- Dependency: ctl_request
+- Scope: coordinated
+- Difficulty: 6 kyu
+- Children: ctl_status_args & ctl_status_snapshot & ctl_status_text & ctl_status_json & ctl_status_check
+
+status prints a readable summary; status --json returns the same data in JSON. Include ordered buffer IDs and display names, including hidden buffers; the split layout, window IDs and buffer assignments; the focused window; and the attached-client count. A control connection does not count as an attachment. Do not report device names.
+
+## ctl_new_buffer
+
+- Dependency: ctl_status
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Children: ctl_spawn_args & ctl_spawn_apply & ctl_spawn_check
+- Role: molecule
+
+new-buffer [--name NAME] [--cwd DIR] [--window ID | --hidden] [-- PROGRAM ARG...] prints the new buffer ID alone. Start an interactive shell by default and use the session starting directory unless asked otherwise. Display in the focused window by default; an explicit window or hidden creation does not change focus. Leave the old buffer running. The program and cwd are on the session host. Success confirms startup, not completion.
+
+## ctl_show_buffer
+
+- Dependency: ctl_new_buffer
+- Scope: coordinated
+- Difficulty: 7 kyu
+- Children: ctl_show_args & ctl_show_apply & ctl_show_check
+- Role: molecule
+
+show-buffer --buffer ID [--window ID] changes only that window; no process starts or stops. No stdout on success.
+
+## ctl_rename_buffer
+
+- Dependency: ctl_show_buffer
+- Scope: coordinated
+- Difficulty: 7 kyu
+- Children: ctl_rename_args & ctl_rename_apply & ctl_rename_check
+- Role: molecule
+
+rename-buffer --buffer ID NAME keeps the ID; an empty name restores the numeric label. No stdout on success.
+
+## ctl_move_buffer
+
+- Dependency: ctl_rename_buffer
+- Scope: coordinated
+- Difficulty: 6 kyu
+- Children: ctl_reorder_args & ctl_reorder_apply & ctl_reorder_check
+- Role: molecule
+
+move-buffer --buffer ID left|right [COUNT] defaults to one. A positive count stops at the edge and fails if already there; zero means move all the way and succeeds if already there. Do not change any window assignment. No stdout on success.
+
+## ctl_split_window
+
+- Dependency: ctl_move_buffer
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Children: ctl_vertical_args & ctl_vertical_apply & ctl_vertical_check
+- Role: molecule
+
+split-vertical [--window ID] [--buffer ID] splits the target in half. Keep the original on the left, create the new window on the right, and focus it. Show the original buffer unless another existing buffer is selected. Print the new window ID alone. Introduce the shared split handling in this commit.
+
+## ctl_focus_window
+
+- Dependency: ctl_split_horizontal
+- Scope: coordinated
+- Difficulty: 7 kyu
+- Children: ctl_focus_args & ctl_focus_apply & ctl_focus_check
+- Role: molecule
+
+focus-window --window ID sets focus for all clients and the next attachment. No stdout on success.
+
+## ctl_move_window
+
+- Dependency: ctl_focus_window
+- Scope: coordinated
+- Difficulty: 6 kyu
+- Children: ctl_swap_args & ctl_swap_apply & ctl_swap_check
+- Role: molecule
+
+move-window [--window ID] left|right|up|down uses the keyboard neighbor rule and retains IDs and buffer assignments. Fail if there is no neighbor. No stdout on success.
+
+## ctl_resize_window
+
+- Dependency: ctl_move_window
+- Scope: coordinated
+- Difficulty: 6 kyu
+- Children: ctl_resize_args & ctl_resize_apply & ctl_resize_check
+- Role: molecule
+
+resize-window [--window ID] left|right|up|down [--step N] moves the nearest matching divider in the requested direction. Default to 5 percentage points; accept 1–50. Fail if there is no matching divider or it cannot move farther. No stdout on success.
+
+## ctl_equalize
+
+- Dependency: ctl_resize_window
+- Scope: coordinated
+- Difficulty: 7 kyu
+- Children: ctl_balance_args & ctl_balance_apply & ctl_balance_check
+- Role: molecule
+
+equalize-windows keeps window order, buffer assignments and focus. No stdout on success.
+
+## ctl_close_window
+
+- Dependency: ctl_equalize
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Children: ctl_close_win_args & ctl_validate_windows & ctl_remove_windows & ctl_close_win_check & ctl_close_win_focus
+- Role: molecule
+
+close-window --window ID [ID ...] checks every target before changing the layout, deduplicates IDs, and refuses to close every window. Buffers keep running. If focus is removed, select the next surviving window in layout order or the previous one if there is no next one. No stdout on success.
+
+## ctl_close_buffer
+
+- Dependency: ctl_close_window
+- Scope: coordinated
+- Difficulty: 4 kyu
+- Children: ctl_close_buf_args & ctl_resolve_buffers & ctl_remove_buffers & ctl_close_buf_reply & ctl_close_buf_check & ctl_close_last_check
+- Role: molecule
+
+close-buffer accepts --buffer ID [ID ...], --name NAME [NAME ...], or both. Resolve all targets before changing anything, reject missing or ambiguous names, report the matching IDs on ambiguity, and deduplicate resolved IDs. Stop selected programs and show the next surviving buffer in each affected window, wrapping in buffer-line order. If no buffers survive, acknowledge success before session shutdown. No stdout on success.
+
+## ctl_acceptance
+
+- Scope: coordinated
+- Dependency: ctl_new_buffer & ctl_show_buffer & ctl_rename_buffer & ctl_move_buffer & ctl_split_window & ctl_split_horizontal & ctl_focus_window & ctl_move_window & ctl_resize_window & ctl_equalize & ctl_close_window & ctl_close_buffer
+- Difficulty: 5 kyu
+- Children: ctl_local_accept & ctl_ssh_accept & ctl_existing_accept
+
+Exercise detached and attached sessions, status and attachment counts, returned IDs, session isolation and missing targets, buffer movement at both edges, invalid batch targets leaving state unchanged, duplicate and ambiguous selectors, the last-window guard, and acknowledgement before the last-buffer shutdown. Verify failed remote requests never affect a local session and a lost reply is not retried.
+
+## ctl_docs
+
+- Dependency: ctl_acceptance
+- Scope: coordinated
+- Difficulty: 8 kyu
+- Children: ctl_help_review & ctl_guide
+
+Update CLI help and the user guide with targeting, output, local and SSH examples, and the difference between closing a window and closing a buffer.
+
+## ctl_version
+
+- Dependency: ctl_acceptance & ctl_docs
+- Role: atomic
+
+Update the package version and any affected tracked version metadata after the new CLI passes acceptance checks.
+
+## ctl_split_horizontal
+
+- Dependency: ctl_split_window
+- Scope: coordinated
+- Difficulty: 7 kyu
+- Children: ctl_horizontal_args & ctl_horizontal_apply & ctl_horizontal_check
+- Role: molecule
+
+split-horizontal [--window ID] [--buffer ID] uses the same rules as split-vertical, with the original on top and the new window below. Print the new window ID alone.
+
+## ctl_address
+
+- Role: atomic
+
+
+## ctl_wire
+
+- Role: atomic
+- Dependency: ctl_address
+
+
+## ctl_socket
+
+- Role: atomic
+- Dependency: ctl_wire
+
+
+## ctl_dispatch
+
+- Role: atomic
+- Dependency: ctl_wire
+
+
+## ctl_ssh
+
+- Role: atomic
+- Dependency: ctl_address
+
+
+## ctl_reply_loss
+
+- Role: atomic
+- Dependency: ctl_socket & ctl_ssh
+
+
+## ctl_target_check
+
+- Role: atomic
+- Dependency: ctl_dispatch & ctl_reply_loss
+
+
+## ctl_loss_check
+
+- Role: atomic
+- Dependency: ctl_dispatch & ctl_reply_loss
+
+
+## ctl_status_args
+
+- Role: atomic
+- Dependency: ctl_request
+
+
+## ctl_status_snapshot
+
+- Role: atomic
+- Dependency: ctl_status_args
+
+
+## ctl_status_text
+
+- Role: atomic
+- Dependency: ctl_status_snapshot
+
+
+## ctl_status_json
+
+- Role: atomic
+- Dependency: ctl_status_snapshot
+
+
+## ctl_status_check
+
+- Role: atomic
+- Dependency: ctl_status_text & ctl_status_json
+
+
+## ctl_spawn_args
+
+- Role: atomic
+- Dependency: ctl_status
+
+
+## ctl_spawn_apply
+
+- Role: atomic
+- Dependency: ctl_spawn_args
+
+
+## ctl_spawn_check
+
+- Role: atomic
+- Dependency: ctl_spawn_apply
+
+
+## ctl_show_args
+
+- Role: atomic
+- Dependency: ctl_new_buffer
+
+
+## ctl_show_apply
+
+- Role: atomic
+- Dependency: ctl_show_args
+
+
+## ctl_show_check
+
+- Role: atomic
+- Dependency: ctl_show_apply
+
+
+## ctl_rename_args
+
+- Role: atomic
+- Dependency: ctl_show_buffer
+
+
+## ctl_rename_apply
+
+- Role: atomic
+- Dependency: ctl_rename_args
+
+
+## ctl_rename_check
+
+- Role: atomic
+- Dependency: ctl_rename_apply
+
+
+## ctl_reorder_args
+
+- Role: atomic
+- Dependency: ctl_rename_buffer
+
+
+## ctl_reorder_apply
+
+- Role: atomic
+- Dependency: ctl_reorder_args
+
+
+## ctl_reorder_check
+
+- Role: atomic
+- Dependency: ctl_reorder_apply
+
+
+## ctl_vertical_args
+
+- Role: atomic
+- Dependency: ctl_move_buffer
+
+
+## ctl_vertical_apply
+
+- Role: atomic
+- Dependency: ctl_vertical_args
+
+
+## ctl_vertical_check
+
+- Role: atomic
+- Dependency: ctl_vertical_apply
+
+
+## ctl_horizontal_args
+
+- Role: atomic
+- Dependency: ctl_split_window
+
+
+## ctl_horizontal_apply
+
+- Role: atomic
+- Dependency: ctl_horizontal_args
+
+
+## ctl_horizontal_check
+
+- Role: atomic
+- Dependency: ctl_horizontal_apply
+
+
+## ctl_focus_args
+
+- Role: atomic
+- Dependency: ctl_split_horizontal
+
+
+## ctl_focus_apply
+
+- Role: atomic
+- Dependency: ctl_focus_args
+
+
+## ctl_focus_check
+
+- Role: atomic
+- Dependency: ctl_focus_apply
+
+
+## ctl_swap_args
+
+- Role: atomic
+- Dependency: ctl_focus_window
+
+
+## ctl_swap_apply
+
+- Role: atomic
+- Dependency: ctl_swap_args
+
+
+## ctl_swap_check
+
+- Role: atomic
+- Dependency: ctl_swap_apply
+
+
+## ctl_resize_args
+
+- Role: atomic
+- Dependency: ctl_move_window
+
+
+## ctl_resize_apply
+
+- Role: atomic
+- Dependency: ctl_resize_args
+
+
+## ctl_resize_check
+
+- Role: atomic
+- Dependency: ctl_resize_apply
+
+
+## ctl_balance_args
+
+- Role: atomic
+- Dependency: ctl_resize_window
+
+
+## ctl_balance_apply
+
+- Role: atomic
+- Dependency: ctl_balance_args
+
+
+## ctl_balance_check
+
+- Role: atomic
+- Dependency: ctl_balance_apply
+
+
+## ctl_close_win_args
+
+- Role: atomic
+- Dependency: ctl_equalize
+
+
+## ctl_validate_windows
+
+- Role: atomic
+- Dependency: ctl_close_win_args
+
+
+## ctl_remove_windows
+
+- Role: atomic
+- Dependency: ctl_validate_windows
+
+
+## ctl_close_win_check
+
+- Role: atomic
+- Dependency: ctl_remove_windows
+
+
+## ctl_close_win_focus
+
+- Role: atomic
+- Dependency: ctl_remove_windows
+
+
+## ctl_close_buf_args
+
+- Role: atomic
+- Dependency: ctl_close_window
+
+
+## ctl_resolve_buffers
+
+- Role: atomic
+- Dependency: ctl_close_buf_args
+
+
+## ctl_remove_buffers
+
+- Role: atomic
+- Dependency: ctl_resolve_buffers
+
+
+## ctl_close_buf_reply
+
+- Role: atomic
+- Dependency: ctl_remove_buffers
+
+
+## ctl_close_buf_check
+
+- Role: atomic
+- Dependency: ctl_remove_buffers
+
+
+## ctl_close_last_check
+
+- Role: atomic
+- Dependency: ctl_close_buf_reply
+
+
+## ctl_local_accept
+
+- Role: atomic
+- Dependency: ctl_close_buffer
+
+
+## ctl_ssh_accept
+
+- Role: atomic
+- Dependency: ctl_close_buffer
+
+
+## ctl_existing_accept
+
+- Role: atomic
+- Dependency: ctl_close_buffer
+
+
+## ctl_help_review
+
+- Role: atomic
+- Dependency: ctl_acceptance
+
+
+## ctl_guide
+
+- Role: atomic
+- Dependency: ctl_acceptance
+
 
 # DONEs
 
