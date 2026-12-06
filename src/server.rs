@@ -2533,6 +2533,13 @@ fn handle_client(stream: UnixStream, session: Arc<Session>) -> io::Result<()> {
                     };
                     write_control_result(&stream, result)?;
                 }
+                Some("close-window") => {
+                    let _layout_command = reserve_layout_command(&session, 0);
+                    let result = parse_control_args(request.args, "close-window")
+                        .and_then(|args| close_control_windows(&session, args))
+                        .map(|()| None);
+                    write_control_result(&stream, result)?;
+                }
                 _ => write_response(&stream, &error_response("unknown control action"))?,
             }
         }
@@ -2935,6 +2942,18 @@ fn write_control_result(stream: &UnixStream, result: Result<Option<u64>, String>
         }),
         Err(error) => write_response(stream, &error_response(&error)),
     }
+}
+
+fn close_control_windows(
+    session: &Session,
+    args: crate::control::CloseWindowArgs,
+) -> Result<(), String> {
+    let mut state = lock_state(session);
+    state.layout.close_windows(&args.windows)?;
+    resize_visible_buffers(&mut state);
+    send_layout(&mut state);
+    send_visible_buffer_snapshots(&mut state);
+    Ok(())
 }
 
 fn resize_control_window(

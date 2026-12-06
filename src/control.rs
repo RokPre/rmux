@@ -49,6 +49,7 @@ pub(crate) enum Action {
     MoveWindow(MoveWindowArgs),
     ResizeWindow(ResizeWindowArgs),
     EqualizeWindows,
+    CloseWindow(CloseWindowArgs),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -101,6 +102,11 @@ pub(crate) struct ResizeWindowArgs {
     pub(crate) window: Option<u64>,
     pub(crate) direction: Direction,
     pub(crate) step: u8,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CloseWindowArgs {
+    pub(crate) windows: Vec<u64>,
 }
 
 pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
@@ -351,6 +357,33 @@ pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
             }
             Ok(Action::EqualizeWindows)
         }
+        Some("close-window") => {
+            let mut windows = Vec::new();
+            let mut index = 1;
+            while index < args.len() {
+                if args[index] != "--window" {
+                    return Err("close-window requires --window ID [ID ...]".into());
+                }
+                index += 1;
+                let start = index;
+                while index < args.len() && args[index] != "--window" {
+                    let id = args[index]
+                        .to_str()
+                        .and_then(|arg| arg.parse::<u64>().ok())
+                        .filter(|id| *id != 0)
+                        .ok_or("close-window requires positive window IDs")?;
+                    windows.push(id);
+                    index += 1;
+                }
+                if index == start {
+                    return Err("close-window requires at least one ID after --window".into());
+                }
+            }
+            if windows.is_empty() {
+                return Err("close-window requires --window ID [ID ...]".into());
+            }
+            Ok(Action::CloseWindow(CloseWindowArgs { windows }))
+        }
         _ => Err("ctl requires a supported action; see --help".into()),
     }
 }
@@ -501,6 +534,14 @@ pub(crate) fn resize_window(
 
 pub(crate) fn equalize_windows(paths: &SessionPaths, name: &str) -> Result<(), String> {
     exchange::<()>(paths, name, "equalize-windows", None).map(|_| ())
+}
+
+pub(crate) fn close_window(
+    paths: &SessionPaths,
+    name: &str,
+    args: &CloseWindowArgs,
+) -> Result<(), String> {
+    exchange(paths, name, "close-window", Some(args)).map(|_| ())
 }
 
 impl StatusSnapshot {

@@ -1344,6 +1344,90 @@ class Sessions(unittest.TestCase):
         finally:
             control.close()
 
+    def test_ctl_close_window_batches_are_atomic_and_preserve_buffers(self):
+        self.start('new', 'close-windows', '--', 'sh', '-i')
+        self.wait_for(lambda: self.run_rmux('ls').stdout == 'close-windows\n')
+        self.assertIn('close-window --window ID [ID ...]', self.run_rmux('--help').stdout)
+        pids = []
+        for expected in (2, 3, 4):
+            marker = Path(self.tmp.name, f'close-window-{expected}.pid')
+            created = self.run_rmux('ctl', 'close-windows', 'new-buffer', '--hidden', '--',
+                                    'sh', '-c', 'echo $$ > "$1"; exec sleep 30', 'sh', str(marker))
+            self.assertEqual((created.returncode, created.stdout), (0, f'{expected}\n'),
+                             created.stderr)
+            self.wait_for(marker.exists)
+            pids.append(int(marker.read_text().strip()))
+        for action, args in (
+            ('split-vertical', ('--buffer', '2')),
+            ('split-horizontal', ('--buffer', '3')),
+            ('split-horizontal', ('--buffer', '4')),
+            ('split-vertical', ('--window', '2', '--buffer', '2')),
+            ('focus-window', ('--window', '2')),
+        ):
+            result = self.run_rmux('ctl', 'close-windows', action, *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        control = self.attach_control('close-windows')
+        try:
+            before = self.read_layout(control)
+            self.assertEqual([leaf['id'] for leaf in self.window_leaves(before['tree'])],
+                             [1, 2, 5, 3, 4])
+            self.assertEqual(before['focused_window'], 2)
+            for args in (
+                (), ('--window',), ('--window', '0'),
+                ('--window', '2', '999'), ('--window', '999', '2'),
+                ('--window', '1', '2', '3', '4', '5', '2'),
+                ('--window', '2', '--window'),
+            ):
+                failed = self.run_rmux('ctl', 'close-windows', 'close-window', *args)
+                self.assertNotEqual(failed.returncode, 0, args)
+                self.assertEqual(failed.stdout, '', args)
+                self.assertTrue(failed.stderr, args)
+                self.assertEqual(json.loads(self.run_rmux(
+                    'ctl', 'close-windows', 'status', '--json').stdout)['layout'], before, args)
+            for windows in ([], [2, 999], [2, 0]):
+                with socket.socket(socket.AF_UNIX) as sock:
+                    sock.settimeout(3)
+                    sock.connect(str(Path(self.tmp.name, 'rmux-v2', 'sessions',
+                                          'close-windows.sock')))
+                    sock.sendall(json.dumps({'op': 'ctl', 'name': 'close-windows',
+                                             'action': 'close-window',
+                                             'args': {'windows': windows}}).encode() + b'\n')
+                    with sock.makefile('rb') as reply:
+                        self.assertFalse(json.loads(reply.readline())['ok'])
+                self.assertEqual(json.loads(self.run_rmux(
+                    'ctl', 'close-windows', 'status', '--json').stdout)['layout'], before)
+            result = self.run_rmux('ctl', 'close-windows', 'close-window',
+                                   '--window', '2', '5', '--window', '2')
+            self.assertEqual((result.returncode, result.stdout), (0, ''), result.stderr)
+            layout = self.read_layout(control)
+            self.assertEqual([leaf['id'] for leaf in self.window_leaves(layout['tree'])], [1, 3, 4])
+            self.assertEqual((layout['focused_window'], layout['active_buffer']), (3, 3))
+            self.assertEqual((layout['buffers'], layout['buffer_names']),
+                             (before['buffers'], before['buffer_names']))
+            for pid in pids:
+                os.kill(pid, 0)
+
+            result = self.run_rmux('ctl', 'close-windows', 'close-window', '--window', '1')
+            self.assertEqual((result.returncode, result.stdout), (0, ''), result.stderr)
+            self.assertEqual(self.read_layout(control)['focused_window'], 3)
+            focused = self.run_rmux('ctl', 'close-windows', 'focus-window', '--window', '4')
+            self.assertEqual(focused.returncode, 0, focused.stderr)
+            self.read_layout(control)
+            result = self.run_rmux('ctl', 'close-windows', 'close-window', '--window', '4')
+            self.assertEqual((result.returncode, result.stdout), (0, ''), result.stderr)
+            final = self.read_layout(control)
+            self.assertEqual((final['focused_window'], final['active_buffer']), (3, 3))
+            self.assertEqual([leaf['id'] for leaf in self.window_leaves(final['tree'])], [3])
+            failed = self.run_rmux('ctl', 'close-windows', 'close-window', '--window', '3', '3')
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(failed.stdout, '')
+            self.assertEqual(json.loads(self.run_rmux(
+                'ctl', 'close-windows', 'status', '--json').stdout)['layout'], final)
+            for pid in pids:
+                os.kill(pid, 0)
+        finally:
+            control.close()
+
     def test_ctl_status_accepts_large_snapshots(self):
         self.start('new', 'large-status', '--', 'sh', '-i')
         self.wait_for(lambda: self.run_rmux('ls').stdout == 'large-status\n')

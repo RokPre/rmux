@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -193,6 +193,39 @@ impl WindowLayout {
         collect_ids(&self.tree, &mut remaining);
         self.focused_window = remaining[index.min(remaining.len() - 1)];
         true
+    }
+
+    pub(crate) fn close_windows(&mut self, windows: &[u64]) -> Result<(), String> {
+        if windows.is_empty() {
+            return Err("close-window requires at least one window ID".into());
+        }
+        let mut order = Vec::new();
+        collect_ids(&self.tree, &mut order);
+        let existing: HashSet<_> = order.iter().copied().collect();
+        let mut closing = HashSet::new();
+        for &window in windows {
+            if !existing.contains(&window) {
+                return Err(format!("window does not exist: {window}"));
+            }
+            closing.insert(window);
+        }
+        if closing.len() == order.len() {
+            return Err("cannot close every window".into());
+        }
+        let focus = if closing.contains(&self.focused_window) {
+            let index = order.iter().position(|id| *id == self.focused_window)
+                .expect("focused window must exist");
+            *order[index + 1..].iter().find(|id| !closing.contains(id))
+                .or_else(|| order[..index].iter().rev().find(|id| !closing.contains(id)))
+                .expect("at least one window must survive")
+        } else {
+            self.focused_window
+        };
+        for window in order.iter().filter(|id| closing.contains(id)) {
+            assert!(remove_window(&mut self.tree, *window), "validated window must exist");
+        }
+        self.focused_window = focus;
+        Ok(())
     }
 
     pub(crate) fn focus_direction(&mut self, direction: Direction) -> bool {
