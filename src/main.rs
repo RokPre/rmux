@@ -1,5 +1,6 @@
 mod client;
 mod config;
+mod control;
 mod input;
 mod layout;
 mod remote;
@@ -48,6 +49,7 @@ pub(crate) fn debug_log(message: std::fmt::Arguments<'_>) {
 const USAGE: &str = "usage:
   rmux new|up SESSION|HOST:SESSION [--cwd DIRECTORY] [-- COMMAND [ARG...]]
   rmux attach|kill SESSION|HOST:SESSION
+  rmux ctl SESSION|HOST:SESSION status [--json]
   rmux ls [HOST|local|localhost]
   rmux --version
   rmux -v
@@ -59,6 +61,8 @@ pub(crate) struct Request {
     pub op: String,
     #[serde(default)]
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
     #[serde(default)]
     pub rows: u16,
     #[serde(default)]
@@ -181,8 +185,29 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
             .map_err(|error| error.to_string())?;
             return Ok(ExitCode::SUCCESS);
         }
-        let remote_argv = remote::operation_argv(&mode, name.as_deref())?;
-        let status = ssh.run(&remote_argv, &cancellation)?;
+        let remote_argv = if mode == "ctl" {
+            let mut argv = vec![
+                OsString::from("rmux"),
+                OsString::from("ctl"),
+                OsString::from(name.as_deref().expect("ctl requires a session name")),
+            ];
+            argv.extend(command);
+            argv
+        } else {
+            remote::operation_argv(&mode, name.as_deref())?
+        };
+        let status = ssh.run(&remote_argv, &cancellation).map_err(|error| {
+            if mode == "ctl" {
+                format!("remote control outcome unknown; request was not retried: {error}")
+            } else {
+                error
+            }
+        })?;
+        if mode == "ctl" && !matches!(status.code(), Some(0 | 1 | 126 | 127)) {
+            eprintln!(
+                "rmux: remote control outcome unknown for {target:?} ({status}); request was not retried"
+            );
+        }
         return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
     }
     let paths = SessionPaths::new().map_err(|error| error.to_string())?;
@@ -190,6 +215,21 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
     if mode == "ls" {
         for name in paths.live_sessions().map_err(|error| error.to_string())? {
             println!("{name}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if mode == "ctl" {
+        let name = name.expect("ctl requires a session name");
+        let status = control::status(&paths, &name)?;
+        if command.len() == 2 {
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            serde_json::to_writer(&mut stdout, &status)
+                .and_then(|()| stdout.write_all(b"\n").map_err(serde_json::Error::io))
+                .map_err(|error| format!("could not write status: {error}"))?;
+        } else {
+            print!("{}", status.text()?);
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -325,7 +365,7 @@ fn parse_args(
         }
         return Ok(("ls".into(), None, remote, None, Vec::new()));
     }
-    if !matches!(mode, "new" | "up" | "attach" | "kill") || args.len() < 2 {
+    if !matches!(mode, "new" | "up" | "attach" | "kill" | "ctl") || args.len() < 2 {
         return Err(usage());
     }
 
@@ -349,6 +389,17 @@ fn parse_args(
                 }
                 command.extend_from_slice(&args[index + 1..]);
             }
+        }
+        "ctl" => {
+            if !args.get(index).is_some_and(|arg| arg == "status") {
+                return Err(format!("ctl requires the status action\n{USAGE}"));
+            }
+            if args.len() > index + 2
+                || (args.len() == index + 2 && args[index + 1] != "--json")
+            {
+                return Err(format!("status accepts only --json\n{USAGE}"));
+            }
+            command.extend_from_slice(&args[index..]);
         }
         _ if index != args.len() => return Err(usage()),
         _ => {}

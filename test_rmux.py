@@ -803,6 +803,313 @@ class Sessions(unittest.TestCase):
                 self.assertEqual(result.stdout, f'rmux {version}\n')
                 self.assertEqual(result.stderr, '')
 
+    def test_ctl_status_reports_shared_layout_and_attachments(self):
+        self.env['SHELL'] = '/bin/sh'
+        process, _ = self.start('new', 'status', '--', 'sh', '-i')
+        self.wait_for(lambda: self.run_rmux('ls').stdout == 'status\n')
+        control = self.attach_control('status')
+        try:
+            self.read_layout(control)
+            for kind, payload in (
+                (RENAME_BUFFER, (1).to_bytes(8, 'big') + 'α hidden'.encode()),
+                (NEW_BUFFER, b''),
+                (NEW_BUFFER, b''),
+                (SPLIT_VERTICAL, b''),
+                (PREVIOUS_BUFFER, b''),
+                (RENAME_BUFFER, (2).to_bytes(8, 'big') + b'two'),
+                (REORDER_BUFFER_LEFT, b''),
+                (SPLIT_HORIZONTAL, b''),
+            ):
+                self.send_frame(control, kind, payload)
+                layout = self.read_layout(control)
+
+            result = self.run_rmux('ctl', 'status', 'status', '--json')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            status = json.loads(result.stdout)
+            self.assertEqual(status['session'], 'status')
+            self.assertEqual(status['attached_clients'], 2)
+            self.assertEqual(status['layout'], layout)
+            self.assertEqual(layout['buffers'], [2, 1, 3])
+            self.assertEqual(layout['buffer_names'], {'1': 'α hidden', '2': 'two', '3': '3'})
+            self.assertEqual(layout['tree'], {
+                'kind': 'split', 'axis': 'vertical', 'ratio': 50,
+                'first': {'kind': 'window', 'id': 1, 'buffer': 3},
+                'second': {
+                    'kind': 'split', 'axis': 'horizontal', 'ratio': 50,
+                    'first': {'kind': 'window', 'id': 2, 'buffer': 2},
+                    'second': {'kind': 'window', 'id': 3, 'buffer': 2},
+                },
+            })
+            self.assertEqual(layout['focused_window'], 3)
+            self.assertEqual(layout['active_buffer'], 2)
+
+            text = self.run_rmux('ctl', 'status', 'status')
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assertEqual(text.stdout, (
+                'Session: \"status\"\n'
+                'Attached clients: 2\n'
+                'Buffers (in order):\n'
+                '  2: \"two\"\n'
+                '  1: \"α hidden\"\n'
+                '  3: \"3\"\n'
+                'Layout:\n'
+                '  split vertical: 50%\n'
+                '    window 1: buffer 3\n'
+                '    split horizontal: 50%\n'
+                '      window 2: buffer 2\n'
+                '      window 3: buffer 2\n'
+                'Focused window: 3\n'
+                'Active buffer: 2\n'
+            ))
+
+            process.terminate()
+            process.wait(timeout=5)
+            self.wait_for(lambda: json.loads(self.run_rmux(
+                'ctl', 'status', 'status', '--json').stdout)['attached_clients'] == 1)
+        finally:
+            control.close()
+        self.wait_for(lambda: json.loads(self.run_rmux(
+            'ctl', 'status', 'status', '--json').stdout)['attached_clients'] == 0)
+        detached = self.run_rmux('ctl', 'status', 'status', '--json')
+        self.assertEqual(json.loads(detached.stdout)['layout'], layout)
+
+    def test_ctl_status_accepts_large_snapshots(self):
+        self.start('new', 'large-status', '--', 'sh', '-i')
+        self.wait_for(lambda: self.run_rmux('ls').stdout == 'large-status\n')
+        control = self.attach_control('large-status')
+        try:
+            self.read_layout(control)
+            name = '雪long ' * 1400
+            self.send_frame(control, RENAME_BUFFER, (1).to_bytes(8, 'big') + name.encode())
+            self.assertEqual(self.read_layout(control)['buffer_names']['1'], name)
+            result = self.run_rmux('ctl', 'large-status', 'status', '--json')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertGreater(len(result.stdout.encode()), 4096)
+            self.assertEqual(json.loads(result.stdout)['layout']['buffer_names']['1'], name)
+            text = self.run_rmux('ctl', 'large-status', 'status')
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assertIn(name, text.stdout)
+        finally:
+            control.close()
+
+    def test_ctl_status_accepts_deep_split_trees(self):
+        self.start('new', 'deep-status', '--', 'sh', '-i')
+        self.wait_for(lambda: self.run_rmux('ls').stdout == 'deep-status\n')
+        control = self.attach_control('deep-status')
+        try:
+            self.read_layout(control)
+            for _ in range(140):
+                self.send_frame(control, SPLIT_VERTICAL)
+                self.read_layout(control)
+            result = self.run_rmux('ctl', 'deep-status', 'status', '--json')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            layout = json.loads(result.stdout)['layout']
+            node = layout['tree']
+            for window_id in range(1, 141):
+                self.assertEqual(node['kind'], 'split')
+                self.assertEqual(node['axis'], 'vertical')
+                self.assertEqual(node['first'],
+                                 {'kind': 'window', 'id': window_id, 'buffer': 1})
+                node = node['second']
+            self.assertEqual(node, {'kind': 'window', 'id': 141, 'buffer': 1})
+            self.assertEqual(layout['focused_window'], 141)
+            text = self.run_rmux('ctl', 'deep-status', 'status')
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assertEqual(text.stdout.count('split vertical: 50%'), 140)
+            self.assertIn('window 141: buffer 1\n', text.stdout)
+        finally:
+            control.close()
+
+    def test_ctl_rejects_bad_requests_without_creating_sessions(self):
+        help_text = self.run_rmux('--help')
+        self.assertIn('rmux ctl SESSION|HOST:SESSION status [--json]', help_text.stdout)
+        for args in (
+            ('ctl', 'missing', 'status'),
+            ('ctl', 'missing'),
+            ('ctl', 'missing', 'unknown'),
+            ('ctl', 'missing', 'status', '--bad'),
+            ('ctl', 'missing', 'status', '--json', 'extra'),
+        ):
+            result = self.run_rmux(*args)
+            self.assertNotEqual(result.returncode, 0, args)
+            self.assertTrue(result.stderr, args)
+            self.assertEqual(result.stdout, '', args)
+        self.assertEqual(self.run_rmux('ls').stdout, '')
+
+        self.start('new', 'real', '--', 'sh', '-i')
+        self.wait_for(lambda: self.run_rmux('ls').stdout == 'real\n')
+        for request, message in (
+            ({'op': 'ctl', 'name': 'other', 'action': 'status'}, 'name does not match'),
+            ({'op': 'ctl', 'name': 'real', 'action': 'unknown'}, 'unknown control action'),
+        ):
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(3)
+                sock.connect(str(Path(self.tmp.name, 'rmux-v2', 'sessions', 'real.sock')))
+                sock.sendall(json.dumps(request).encode() + b'\n')
+                with sock.makefile('rb') as reply:
+                    response = json.loads(reply.readline())
+            self.assertFalse(response['ok'])
+            self.assertIn(message, response['error'])
+        self.assertEqual(self.run_rmux('ls').stdout, 'real\n')
+
+    def test_ctl_lost_reply_is_unknown_and_never_retried(self):
+        self.assertEqual(self.run_rmux('ls').returncode, 0)
+        path = Path(self.tmp.name, 'rmux-v2', 'sessions', 'lost.sock')
+        requests = []
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(path))
+            listener.listen()
+            listener.settimeout(1)
+
+            def drop_reply():
+                with listener.accept()[0] as connection:
+                    with connection.makefile('rb') as request:
+                        requests.append(json.loads(request.readline()))
+                    connection.sendall(b'{\"ok\":true}')
+                try:
+                    connection, _ = listener.accept()
+                except socket.timeout:
+                    return
+                with connection:
+                    requests.append('retried')
+
+            worker = threading.Thread(target=drop_reply)
+            worker.start()
+            result = self.run_rmux('ctl', 'lost', 'status', '--json')
+            worker.join(timeout=3)
+            self.assertFalse(worker.is_alive())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('outcome unknown', result.stderr)
+        self.assertIn('not retried', result.stderr)
+        self.assertEqual(requests, [{'op': 'ctl', 'name': 'lost', 'action': 'status'}])
+
+    def test_ctl_reports_older_server_rejection(self):
+        self.assertEqual(self.run_rmux('ls').returncode, 0)
+        path = Path(self.tmp.name, 'rmux-v2', 'sessions', 'old.sock')
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(path))
+            listener.listen()
+
+            def reject():
+                with listener.accept()[0] as connection:
+                    with connection.makefile('rb') as request:
+                        request.readline()
+                    connection.sendall(b'{\"ok\":false,\"error\":\"unknown request\"}\n')
+
+            worker = threading.Thread(target=reject)
+            worker.start()
+            result = self.run_rmux('ctl', 'old', 'status')
+            worker.join(timeout=3)
+            self.assertFalse(worker.is_alive())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('does not support control requests', result.stderr)
+        self.assertIn('older rmux', result.stderr)
+        self.assertNotIn('outcome unknown', result.stderr)
+
+    def test_ctl_remote_routes_arguments_and_never_falls_back_or_retries(self):
+        import shlex
+
+        remote_runtime = Path(self.tmp.name, 'remote-runtime')
+        remote_runtime.mkdir()
+        remote_env = dict(self.env, XDG_RUNTIME_DIR=str(remote_runtime))
+        name = "ctl 'quoted; $(echo nope)"
+        master, slave = pty.openpty()
+        process = subprocess.Popen([str(RMUX), 'new', name, '--', 'sh', '-i'],
+                                   env=remote_env, stdin=slave, stdout=slave, stderr=slave,
+                                   start_new_session=True)
+        os.close(slave)
+        self.clients.append((process, master))
+        threading.Thread(target=self.drain_terminal_output, args=(master,), daemon=True).start()
+
+        def remote_run(*args):
+            return subprocess.run([str(RMUX), *args], env=remote_env, text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+
+        try:
+            self.wait_for(lambda: remote_run('ls').stdout == name + '\n')
+            process.terminate()
+            process.wait(timeout=5)
+            self.start('new', name, '--', 'sh', '-i')
+            self.start('new', 'only-local', '--', 'sh', '-i')
+            self.wait_for(lambda: len(self.run_rmux('ls').stdout.splitlines()) == 2)
+
+            fake_bin = Path(self.tmp.name, 'fake-bin')
+            fake_bin.mkdir()
+            ssh = fake_bin / 'ssh'
+            log = Path(self.tmp.name, 'ssh-commands')
+            ssh.write_text(
+                '#!/usr/bin/env python3\n'
+                'import json, os, pathlib, sys, time\n'
+                'args = sys.argv[1:]\n'
+                'if \"-M\" in args:\n'
+                '    if os.environ.get(\"RMUX_TEST_SSH_AUTH_FAIL\"):\n'
+                '        print(\"permission denied\", file=sys.stderr)\n'
+                '        raise SystemExit(255)\n'
+                '    pathlib.Path(args[args.index(\"-S\") + 1]).touch()\n'
+                '    while True: time.sleep(10)\n'
+                'if \"-O\" in args: raise SystemExit(0)\n'
+                'with open(os.environ[\"RMUX_TEST_SSH_LOG\"], \"a\") as log:\n'
+                '    log.write(json.dumps(args[-1]) + \"\\n\")\n'
+                'if os.environ.get(\"RMUX_TEST_SSH_LOST\"):\n'
+                '    print(\"connection lost\", file=sys.stderr)\n'
+                '    raise SystemExit(int(os.environ[\"RMUX_TEST_SSH_LOST\"]))\n'
+                'os.environ[\"XDG_RUNTIME_DIR\"] = os.environ[\"RMUX_TEST_REMOTE_RUNTIME\"]\n'
+                'os.environ[\"PATH\"] = os.environ[\"RMUX_TEST_REPO\"] + \":\" + os.environ[\"PATH\"]\n'
+                'os.execv(\"/bin/sh\", [\"sh\", \"-c\", args[-1]])\n'
+            )
+            ssh.chmod(0o755)
+            self.env.update(PATH=f'{fake_bin}:{self.env.get("PATH", "")}',
+                            RMUX_TEST_REMOTE_RUNTIME=str(remote_runtime),
+                            RMUX_TEST_SSH_LOG=str(log),
+                            RMUX_TEST_REPO=str(RMUX.parent))
+            destination = f'example:{name}'
+            result = self.run_rmux('ctl', destination, 'status', '--json')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            snapshot = json.loads(result.stdout)
+            self.assertEqual(snapshot['session'], name)
+            self.assertEqual(snapshot['attached_clients'], 0)
+            local = json.loads(self.run_rmux('ctl', name, 'status', '--json').stdout)
+            self.assertEqual(local['attached_clients'], 1)
+            text = self.run_rmux('ctl', destination, 'status')
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assertIn('Attached clients: 0\n', text.stdout)
+
+            missing = self.run_rmux('ctl', 'example:only-local', 'status', '--json')
+            self.assertEqual(missing.returncode, 1)
+            self.assertEqual(missing.stdout, '')
+            self.assertIn('only-local', missing.stderr)
+            self.assertIn('cannot reach', missing.stderr)
+            self.assertEqual(remote_run('ls').stdout, name + '\n')
+
+            for exit_status in (255, 42):
+                self.env['RMUX_TEST_SSH_LOST'] = str(exit_status)
+                lost = self.run_rmux('ctl', destination, 'status', '--json')
+                self.assertEqual(lost.returncode, exit_status)
+                self.assertEqual(lost.stdout, '')
+                self.assertIn('outcome unknown', lost.stderr)
+                self.assertIn('not retried', lost.stderr)
+            self.env.pop('RMUX_TEST_SSH_LOST')
+            self.env['RMUX_TEST_SSH_AUTH_FAIL'] = '1'
+            failed = self.run_rmux('ctl', destination, 'status', '--json')
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(failed.stdout, '')
+            self.assertIn('ssh authentication failed', failed.stderr)
+            self.assertIn('permission denied', failed.stderr)
+            commands = [shlex.split(json.loads(line)) for line in log.read_text().splitlines()]
+            self.assertEqual(commands, [
+                ['rmux', 'ctl', name, 'status', '--json'],
+                ['rmux', 'ctl', name, 'status'],
+                ['rmux', 'ctl', 'only-local', 'status', '--json'],
+                ['rmux', 'ctl', name, 'status', '--json'],
+                ['rmux', 'ctl', name, 'status', '--json'],
+            ])
+            self.assertEqual(json.loads(self.run_rmux(
+                'ctl', 'only-local', 'status', '--json').stdout)['attached_clients'], 1)
+        finally:
+            remote_run('kill', name)
+
     def test_lifecycle_and_up(self):
         marker = Path(self.tmp.name, 'marker')
         command = f'printf "%s\\n" "$$:$PWD:$1" >> {marker}; exec sh -i'

@@ -2436,6 +2436,32 @@ fn handle_client(stream: UnixStream, session: Arc<Session>) -> io::Result<()> {
             let _ = reader.read(&mut closing);
             session.shutdown.store(true, Ordering::Release);
         }
+        "ctl" => {
+            if request.name != session.name {
+                write_response(&stream, &error_response("session name does not match"))?;
+                return Ok(());
+            }
+            if request.action.as_deref() != Some("status") {
+                write_response(&stream, &error_response("unknown control action"))?;
+                return Ok(());
+            }
+            let status = {
+                let state = lock_state(&session);
+                crate::control::StatusSnapshot {
+                    session: session.name.clone(),
+                    attached_clients: state.clients.len(),
+                    layout: state.layout.snapshot_data(&state.order, &state.buffer_names),
+                }
+            };
+            write_response(
+                &stream,
+                &crate::control::ControlResponse {
+                    ok: true,
+                    error: String::new(),
+                    status: Some(status),
+                },
+            )?;
+        }
         "attach" => {
             if request.name != session.name {
                 write_response(&stream, &error_response("session name does not match"))?;
@@ -4410,7 +4436,7 @@ fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
     serde_json::from_str(&line).map_err(io::Error::other)
 }
 
-fn write_response(stream: &UnixStream, response: &Response) -> io::Result<()> {
+fn write_response(stream: &UnixStream, response: &impl serde::Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut &*stream, response)?;
     (&*stream).write_all(b"\n")
 }

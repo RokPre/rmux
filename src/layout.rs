@@ -203,15 +203,23 @@ impl WindowLayout {
         replace_buffer(&mut self.tree, old, new)
     }
 
-    pub(crate) fn snapshot(&self, buffers: &[u64], buffer_names: &HashMap<u64, String>) -> Vec<u8> {
-        serde_json::to_vec(&LayoutSnapshot {
+    pub(crate) fn snapshot_data(
+        &self,
+        buffers: &[u64],
+        buffer_names: &HashMap<u64, String>,
+    ) -> LayoutSnapshot {
+        LayoutSnapshot {
             tree: self.tree.clone(),
             focused_window: self.focused_window,
             active_buffer: self.focused_buffer(),
             buffers: buffers.to_vec(),
             buffer_names: buffer_names.clone(),
-        })
-        .expect("serializing a window layout cannot fail")
+        }
+    }
+
+    pub(crate) fn snapshot(&self, buffers: &[u64], buffer_names: &HashMap<u64, String>) -> Vec<u8> {
+        serde_json::to_vec(&self.snapshot_data(buffers, buffer_names))
+            .expect("serializing a window layout cannot fail")
     }
 }
 

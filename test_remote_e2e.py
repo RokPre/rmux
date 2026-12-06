@@ -419,6 +419,52 @@ class RemoteSessions(unittest.TestCase):
             self.assertEqual(self.run_rmux('ls', selector).stdout.splitlines(), [name])
         self.assertEqual(self.remote_ls(), [name], 'same-name remote session was not isolated')
 
+    def test_remote_ctl_status_attached_detached_and_session_isolation(self):
+        name = self.session_name("ctl 'quoted; $(echo nope)")
+        self.assertNotIn(name, self.remote_ls())
+        self.local_names.add(name)
+        local, _ = self.start_pty('new', name, '--', 'sh', '-c', 'while :; do sleep 1; done')
+        self.wait_for(lambda: name in self.run_rmux('ls').stdout.splitlines(),
+                      'local status session did not start')
+        self.disconnect(local)
+
+        remote, terminal = self.start_pty('new', f'{TARGET}:{name}', '--', 'sh', '-c',
+                                          'while :; do sleep 1; done')
+        self.drain_pty(terminal)
+        self.wait_for(lambda: name in self.remote_ls(), 'remote status session did not start')
+        self.remote_names.add(name)
+
+        def remote_status():
+            return json.loads(self.run_rmux('ctl', f'{TARGET}:{name}', 'status', '--json').stdout)
+
+        self.wait_for(lambda: remote_status()['attached_clients'] == 1,
+                      'remote attachment was not counted')
+        attached = remote_status()
+        self.assertEqual(attached['session'], name)
+        self.assertEqual(attached['layout']['buffers'], [1])
+        self.assertEqual(attached['layout']['buffer_names'], {'1': '1'})
+        self.assertEqual(attached['layout']['tree'], {'kind': 'window', 'id': 1, 'buffer': 1})
+        self.assertEqual(attached['layout']['focused_window'], 1)
+        self.assertEqual(attached['layout']['active_buffer'], 1)
+        local_status = json.loads(self.run_rmux('ctl', name, 'status', '--json').stdout)
+        self.assertEqual(local_status['attached_clients'], 0)
+        text = self.run_rmux('ctl', f'{TARGET}:{name}', 'status').stdout
+        self.assertIn('Attached clients: 1\n', text)
+        self.assertIn('window 1: buffer 1\n', text)
+
+        only_local = self.start_local_session('ctl-only-local')
+        missing = self.run_rmux('ctl', f'{TARGET}:{only_local}', 'status', '--json', check=False)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(missing.stdout, '')
+        self.assertIn(only_local, missing.stderr)
+        self.assertNotIn(only_local, self.remote_ls())
+        self.assertIn(only_local, self.run_rmux('ls').stdout.splitlines())
+
+        self.disconnect(remote)
+        self.wait_for(lambda: remote_status()['attached_clients'] == 0,
+                      'remote detachment was not counted')
+        self.assertEqual(remote_status()['layout'], attached['layout'])
+
     def test_remote_cwd_and_argv_metacharacters_are_not_shell_interpreted(self):
         name = self.session_name('remote-argv')
         self.assertNotIn(name, self.remote_ls(), 'argv test name already exists remotely')

@@ -637,6 +637,7 @@ pub(crate) fn attach_socket_cancellable(
         &Request {
             op: "attach".into(),
             name: name.into(),
+            action: None,
             rows: rows.max(1),
             cols: cols.max(1),
             resize_step: config.resize.step_percent,
