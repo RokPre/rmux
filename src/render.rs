@@ -2388,8 +2388,7 @@ impl Renderer {
             .collect();
         for (kind, payload) in frames {
             if *kind == crate::server::WINDOW_STATE {
-                let snapshot: LayoutSnapshot = serde_json::from_slice(payload)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                let snapshot = crate::client::decode_layout(payload)?;
                 baselines.retain(|buffer, _| snapshot.buffers.contains(buffer));
                 continue;
             }

@@ -64,6 +64,7 @@ pub(crate) struct LayoutSnapshot {
     pub(crate) buffer_names: HashMap<u64, String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct WindowLayout {
     tree: WindowNode,
     focused_window: u64,

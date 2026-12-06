@@ -37,6 +37,13 @@ pub(crate) struct StatusSnapshot {
     pub(crate) layout: LayoutSnapshot,
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RemoteControlReply {
+    pub(crate) protocol: u8,
+    pub(crate) output: Option<String>,
+    pub(crate) error: Option<String>,
+}
+
 pub(crate) enum Action {
     Status { json: bool },
     NewBuffer(NewBufferArgs),

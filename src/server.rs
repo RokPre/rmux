@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::num::NonZeroU16;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::ffi::OsStringExt;
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::layout::{Axis, Direction, WindowLayout};
+use crate::layout::{Axis, Direction, WindowLayout, WindowNode};
 
 use crate::runtime::{SessionPaths, process_start_time};
 use crate::{Request, Response};
@@ -430,6 +431,7 @@ struct Session {
     state: Mutex<SessionState>,
     next_client: AtomicU64,
     shutdown: std::sync::atomic::AtomicBool,
+    closing: AtomicBool,
     pending_input_changed: Condvar,
 }
 
@@ -444,7 +446,8 @@ pub(crate) fn run_server(args: &[std::ffi::OsString]) -> io::Result<()> {
     }
 
     let cwd = match cwd {
-        Some(cwd) => cwd,
+        Some(cwd) if cwd.is_absolute() => cwd,
+        Some(cwd) => std::env::current_dir()?.join(cwd),
         None => std::env::current_dir()?,
     };
     let (mut initial_buffer, reader) = spawn_buffer(command, &cwd, size)?;
@@ -480,6 +483,7 @@ pub(crate) fn run_server(args: &[std::ffi::OsString]) -> io::Result<()> {
         }),
         next_client: AtomicU64::new(1),
         shutdown: std::sync::atomic::AtomicBool::new(false),
+        closing: AtomicBool::new(false),
         pending_input_changed: Condvar::new(),
     });
     crate::debug_log(format_args!("server started session={name}"));
@@ -511,6 +515,7 @@ pub(crate) fn run_server(args: &[std::ffi::OsString]) -> io::Result<()> {
             Err(error) => return Err(error),
         }
     }
+
 
     {
         let mut state = lock_state(&session);
@@ -821,6 +826,36 @@ fn lock_state(session: &Session) -> std::sync::MutexGuard<'_, SessionState> {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
 }
+
+fn lock_control_state<'a>(
+    session: &'a Session,
+    peer: Option<&UnixStream>,
+) -> Result<MutexGuard<'a, SessionState>, String> {
+    let state = if peer.is_none() {
+        lock_state(session)
+    } else {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            match session.state.try_lock() {
+                Ok(state) => break state,
+                Err(std::sync::TryLockError::Poisoned(poison)) => break poison.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err("session layout is busy; request was not applied".into());
+                }
+            }
+        }
+    };
+    if session.closing.load(Ordering::Acquire) || session.shutdown.load(Ordering::Acquire) {
+        return Err("session is shutting down".into());
+    }
+    if peer.is_some_and(control_peer_closed) {
+        return Err("control client disconnected; request was not applied".into());
+    }
+    Ok(state)
+}
 fn wait_for_pending_input<'a>(
     session: &'a Session,
     client_id: u64,
@@ -877,7 +912,7 @@ impl Drop for LayoutCommandGuard<'_> {
 fn reserve_layout_command(session: &Session, client_id: u64) -> LayoutCommandGuard<'_> {
     let mut state = lock_state(session);
     loop {
-        if session.shutdown.load(Ordering::Acquire) {
+        if session.closing.load(Ordering::Acquire) || session.shutdown.load(Ordering::Acquire) {
             break;
         }
         let pending_from_other_client = state.buffers.values().any(|buffer| {
@@ -917,6 +952,20 @@ fn reserve_layout_command(session: &Session, client_id: u64) -> LayoutCommandGua
             .0;
     }
     LayoutCommandGuard { session, client_id }
+}
+
+fn reserve_control_layout_command<'a>(
+    session: &'a Session,
+    peer: &UnixStream,
+) -> Result<LayoutCommandGuard<'a>, String> {
+    let mut state = lock_control_state(session, Some(peer))?;
+    if state.layout_command_owner.is_some()
+        || state.buffers.values().any(|buffer| buffer.pending_input_owner.is_some())
+    {
+        return Err("session layout is busy; request was not applied".into());
+    }
+    state.layout_command_owner = Some(0);
+    Ok(LayoutCommandGuard { session, client_id: 0 })
 }
 
 fn is_layout_command(kind: u8) -> bool {
@@ -2435,130 +2484,48 @@ fn handle_client(stream: UnixStream, session: Arc<Session>) -> io::Result<()> {
                 .set_read_timeout(Some(Duration::from_secs(1)))?;
             let mut closing = [0];
             let _ = reader.read(&mut closing);
+            let _state = lock_state(&session);
             session.shutdown.store(true, Ordering::Release);
         }
         "ctl" => {
+            stream.set_write_timeout(Some(Duration::from_secs(2)))?;
             if request.name != session.name {
                 write_response(&stream, &error_response("session name does not match"))?;
                 return Ok(());
             }
-            match request.action.as_deref() {
-                Some("status") => {
-                    let status = {
-                        let state = lock_state(&session);
-                        crate::control::StatusSnapshot {
-                            session: session.name.clone(),
-                            attached_clients: state.clients.len(),
-                            layout: state.layout.snapshot_data(&state.order, &state.buffer_names),
-                        }
-                    };
-                    write_response(
-                        &stream,
-                        &crate::control::ControlResponse {
-                            ok: true,
-                            error: String::new(),
-                            status: Some(status),
-                            id: None,
-                        },
-                    )?;
-                }
-                Some("new-buffer") => {
-                    let _layout_command = reserve_layout_command(&session, 0);
-                    let result = parse_control_args(request.args, "new-buffer")
-                        .and_then(|args| create_control_buffer(&session, args))
-                        .map(Some);
-                    write_control_result(&stream, result)?;
-                }
-                Some("show-buffer") => {
-                    let _layout_command = reserve_layout_command(&session, 0);
-                    let result = parse_control_args(request.args, "show-buffer")
-                        .and_then(|args| show_control_buffer(&session, args))
-                        .map(|()| None);
-                    write_control_result(&stream, result)?;
-                }
-                Some("rename-buffer") => {
-                    let _layout_command = reserve_layout_command(&session, 0);
-                    let result: Result<crate::control::RenameBufferArgs, _> =
-                        parse_control_args(request.args, "rename-buffer");
-                    let result = result
-                        .and_then(|args| set_buffer_name(&session, args.buffer, &args.name))
-                        .map(|()| None);
-                    write_control_result(&stream, result)?;
-                }
-                Some("move-buffer") => {
-                    let _layout_command = reserve_layout_command(&session, 0);
-                    let result = parse_control_args(request.args, "move-buffer")
-                        .and_then(|args| move_control_buffer(&session, args))
-                        .map(|()| None);
-                    write_control_result(&stream, result)?;
-                }
-                Some(action @ ("split-vertical" | "split-horizontal")) => {
-                    let _layout_command = reserve_layout_command(&session, 0);
-                    let axis = if action == "split-vertical" { Axis::Vertical } else { Axis::Horizontal };
-                    let result = parse_control_args(request.args, action)
-                        .and_then(|args| split_control_window(&session, args, axis))
-                        .map(Some);
-                    write_control_result(&stream, result)?;
-                }
-                Some("focus-window") => {
-                    let _layout_command = reserve_layout_command(&session, 0);
-                    let result: Result<crate::control::FocusWindowArgs, _> =
-                        parse_control_args(request.args, "focus-window");
-                    let result = result
-                        .and_then(|args| focus_control_window(&session, args.window))
-                        .map(|()| None);
-                    write_control_result(&stream, result)?;
-                }
-                Some("move-window") => {
-                    let _layout_command = reserve_layout_command(&session, 0);
-                    let result = parse_control_args(request.args, "move-window")
-                        .and_then(|args| move_control_window(&session, args))
-                        .map(|()| None);
-                    write_control_result(&stream, result)?;
-                }
-                Some("resize-window") => {
-                    let _layout_command = reserve_layout_command(&session, 0);
-                    let result = parse_control_args(request.args, "resize-window")
-                        .and_then(|args| resize_control_window(&session, args))
-                        .map(|()| None);
-                    write_control_result(&stream, result)?;
-                }
-                Some("equalize-windows") => {
-                    let _layout_command = reserve_layout_command(&session, 0);
-                    let result = if request.args.is_some() {
-                        Err("equalize-windows accepts no arguments".into())
-                    } else {
-                        equalize_windows(&session);
-                        Ok(None)
-                    };
-                    write_control_result(&stream, result)?;
-                }
-                Some("close-window") => {
-                    let _layout_command = reserve_layout_command(&session, 0);
-                    let result = parse_control_args(request.args, "close-window")
-                        .and_then(|args| close_control_windows(&session, args))
-                        .map(|()| None);
-                    write_control_result(&stream, result)?;
-                }
-                Some("close-buffer") => {
-                    let _layout_command = reserve_layout_command(&session, 0);
-                    match parse_control_args(request.args, "close-buffer") {
-                        Err(error) => write_control_result(&stream, Err(error))?,
-                        Ok(args) => {
-                            // Reaping must not shut down the server before the last-buffer reply.
-                            let mut state = lock_state(&session);
-                            let result = close_control_buffers(&mut state, args);
-                            let shutdown = result.as_ref().is_ok_and(|last| *last);
-                            let reply = write_control_result(&stream, result.map(|_| None));
-                            if shutdown {
-                                close_clients(&mut state);
-                                session.shutdown.store(true, Ordering::Release);
-                            }
-                            reply?;
-                        }
+            let action = request.action.as_deref().unwrap_or("");
+            if action == "status" {
+                let status = lock_control_state(&session, None).map(|state| {
+                    crate::control::StatusSnapshot {
+                        session: session.name.clone(),
+                        attached_clients: state.clients.len(),
+                        layout: state.layout.snapshot_data(&state.order, &state.buffer_names),
                     }
+                });
+                match status {
+                    Ok(status) => write_response(&stream, &crate::control::ControlResponse {
+                        ok: true, error: String::new(), status: Some(status), id: None,
+                    })?,
+                    Err(error) => write_control_result(&stream, Err(error))?,
                 }
-                _ => write_response(&stream, &error_response("unknown control action"))?,
+            } else {
+                let result = match reserve_control_layout_command(&session, &stream) {
+                    Ok(reservation) => {
+                        let result = handle_control_mutation(&session, action, request.args, &stream);
+                        drop(reservation);
+                        result
+                    }
+                    Err(error) => Err(error),
+                };
+                let shutdown = result.as_ref().is_ok_and(|(_, last)| *last);
+                let reply = write_control_result(&stream, result.map(|(id, _)| id));
+                if shutdown {
+                    let mut state = lock_state(&session);
+                    close_clients(&mut state);
+                    session.shutdown.store(true, Ordering::Release);
+                    session.pending_input_changed.notify_all();
+                }
+                reply?;
             }
         }
         "attach" => {
@@ -2572,6 +2539,70 @@ fn handle_client(stream: UnixStream, session: Arc<Session>) -> io::Result<()> {
         _ => write_response(&stream, &error_response("unknown request"))?,
     }
     Ok(())
+}
+
+fn control_peer_closed(stream: &UnixStream) -> bool {
+    let mut fd = libc::pollfd { fd: stream.as_raw_fd(), events: 0, revents: 0 };
+    (unsafe { libc::poll(&mut fd, 1, 0) > 0 })
+        && fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+}
+
+fn handle_control_mutation(
+    session: &Arc<Session>,
+    action: &str,
+    args: Option<serde_json::Value>,
+    peer: &UnixStream,
+) -> Result<(Option<u64>, bool), String> {
+    if action == "close-buffer" {
+        let args = parse_control_args(args, action)?;
+        let mut state = lock_control_state(session, Some(peer))?;
+        let last = close_control_buffers(&mut state, args)?;
+        if last {
+            session.closing.store(true, Ordering::Release);
+        }
+        return Ok((None, last));
+    }
+    let result = match action {
+        "new-buffer" => parse_control_args(args, action)
+            .and_then(|args| create_control_buffer(session, args, Some(peer))).map(Some),
+        "show-buffer" => parse_control_args(args, action)
+            .and_then(|args| show_control_buffer(session, args, Some(peer))).map(|()| None),
+        "rename-buffer" => {
+            let args: crate::control::RenameBufferArgs = parse_control_args(args, action)?;
+            set_buffer_name(session, args.buffer, &args.name, Some(peer)).map(|()| None)
+        }
+        "move-buffer" => parse_control_args(args, action)
+            .and_then(|args| move_control_buffer(session, args, Some(peer))).map(|()| None),
+        "split-vertical" | "split-horizontal" => {
+            let axis = if action == "split-vertical" { Axis::Vertical } else { Axis::Horizontal };
+            parse_control_args(args, action)
+                .and_then(|args| split_control_window(session, args, axis, Some(peer))).map(Some)
+        }
+        "focus-window" => {
+            let args: crate::control::FocusWindowArgs = parse_control_args(args, action)?;
+            focus_control_window(session, args.window, Some(peer)).map(|()| None)
+        }
+        "move-window" => parse_control_args(args, action)
+            .and_then(|args| move_control_window(session, args, Some(peer))).map(|()| None),
+        "resize-window" => parse_control_args(args, action)
+            .and_then(|args| resize_control_window(session, args, Some(peer))).map(|()| None),
+        "equalize-windows" => {
+            if args.is_some() {
+                return Err("equalize-windows accepts no arguments".into());
+            }
+            let mut state = lock_control_state(session, Some(peer))?;
+            if state.layout.equalize() {
+                resize_visible_buffers(&mut state);
+                send_layout(&mut state);
+                send_visible_buffer_snapshots(&mut state);
+            }
+            Ok(None)
+        }
+        "close-window" => parse_control_args(args, action)
+            .and_then(|args| close_control_windows(session, args, Some(peer))).map(|()| None),
+        _ => Err("unknown control action".into()),
+    };
+    result.map(|id| (id, false))
 }
 
 fn decode_sequenced_input(kind: u8, payload: Vec<u8>) -> io::Result<(u8, Vec<u8>, Option<u64>)> {
@@ -2642,10 +2673,16 @@ fn attach_client(
         negotiated_continuation_version(request.continuation_version, response.state_revision_version);
     response.resize_ack_version = request.resize_ack_version.filter(|version| *version == 1);
     response.history_rows_version = negotiated_history_rows_version(request.history_rows_version);
+    if session.closing.load(Ordering::Acquire) || session.shutdown.load(Ordering::Acquire) {
+        return write_response(&stream, &error_response("session is shutting down"));
+    }
     write_response(&stream, &response)?;
 
     {
         let mut state = lock_state(&session);
+        if session.closing.load(Ordering::Acquire) || session.shutdown.load(Ordering::Acquire) {
+            return Ok(());
+        }
         state.clients.insert(
             id,
             Client {
@@ -2702,6 +2739,14 @@ fn attach_client(
             Err(_) => break,
         };
         let _layout_command = is_layout_command(kind).then(|| reserve_layout_command(&session, id));
+        if session.closing.load(Ordering::Acquire) {
+            let mut state = lock_state(&session);
+            while !session.shutdown.load(Ordering::Acquire) {
+                state = session.pending_input_changed.wait(state)
+                    .unwrap_or_else(|poison| poison.into_inner());
+            }
+            break;
+        }
         if session.shutdown.load(Ordering::Acquire) {
             break;
         }
@@ -3021,11 +3066,58 @@ fn close_control_buffers(
     Ok(last)
 }
 
+fn layout_fits_clients(
+    layout: &WindowLayout,
+    order: &[u64],
+    names: &HashMap<u64, String>,
+) -> bool {
+    let snapshot = layout.snapshot_data(order, names);
+    let mut windows = 0_usize;
+    let mut nodes = vec![&snapshot.tree];
+    while let Some(node) = nodes.pop() {
+        match node {
+            WindowNode::Window { .. } => windows += 1,
+            WindowNode::Split { first, second, .. } => {
+                nodes.push(first);
+                nodes.push(second);
+            }
+        }
+    }
+    let Ok(bytes) = serde_json::to_vec(&snapshot) else {
+        return false;
+    };
+    // Reserve room for IDs and ratios to grow during mutations that do not add
+    // windows, buffers, or names (for example showing a buffer in many windows).
+    let numeric_headroom = (3 * windows + 2 * order.len() + 2) * 20;
+    bytes.len().saturating_add(numeric_headroom) <= crate::client::CLIENT_MAX_FRAME_SIZE
+        && crate::client::decode_layout(&bytes).is_ok()
+}
+
+fn layout_fits_new_buffer(
+    state: &SessionState,
+    id: u64,
+    name: &str,
+    window: Option<u64>,
+) -> bool {
+    let mut layout = state.layout.clone();
+    if let Some(window) = window {
+        if !layout.set_window_buffer(window, id) {
+            return false;
+        }
+    }
+    let mut order = state.order.clone();
+    order.push(id);
+    let mut names = state.buffer_names.clone();
+    names.insert(id, name.to_owned());
+    layout_fits_clients(&layout, &order, &names)
+}
+
 fn close_control_windows(
     session: &Session,
     args: crate::control::CloseWindowArgs,
+    peer: Option<&UnixStream>,
 ) -> Result<(), String> {
-    let mut state = lock_state(session);
+    let mut state = lock_control_state(session, peer)?;
     state.layout.close_windows(&args.windows)?;
     resize_visible_buffers(&mut state);
     send_layout(&mut state);
@@ -3036,11 +3128,12 @@ fn close_control_windows(
 fn resize_control_window(
     session: &Session,
     args: crate::control::ResizeWindowArgs,
+    peer: Option<&UnixStream>,
 ) -> Result<(), String> {
     if !(1..=50).contains(&args.step) {
         return Err("resize-window step must be between 1 and 50".into());
     }
-    let mut state = lock_state(session);
+    let mut state = lock_control_state(session, peer)?;
     let window = args.window.unwrap_or_else(|| state.layout.focused_window());
     if state.layout.window_buffer(window).is_none() {
         return Err(format!("window does not exist: {window}"));
@@ -3057,8 +3150,9 @@ fn resize_control_window(
 fn move_control_window(
     session: &Session,
     args: crate::control::MoveWindowArgs,
+    peer: Option<&UnixStream>,
 ) -> Result<(), String> {
-    let mut state = lock_state(session);
+    let mut state = lock_control_state(session, peer)?;
     let window = args.window.unwrap_or_else(|| state.layout.focused_window());
     if state.layout.window_buffer(window).is_none() {
         return Err(format!("window does not exist: {window}"));
@@ -3072,8 +3166,8 @@ fn move_control_window(
     Ok(())
 }
 
-fn focus_control_window(session: &Session, window: u64) -> Result<(), String> {
-    let mut state = lock_state(session);
+fn focus_control_window(session: &Session, window: u64, peer: Option<&UnixStream>) -> Result<(), String> {
+    let mut state = lock_control_state(session, peer)?;
     let changed = state.layout.focused_window() != window;
     if !state.layout.set_focused_window(window) {
         return Err(format!("window does not exist: {window}"));
@@ -3089,8 +3183,9 @@ fn split_control_window(
     session: &Session,
     args: crate::control::SplitWindowArgs,
     axis: Axis,
+    peer: Option<&UnixStream>,
 ) -> Result<u64, String> {
-    let mut state = lock_state(session);
+    let mut state = lock_control_state(session, peer)?;
     let window = args.window.unwrap_or_else(|| state.layout.focused_window());
     let current = state.layout.window_buffer(window)
         .ok_or_else(|| format!("window does not exist: {window}"))?;
@@ -3098,8 +3193,13 @@ fn split_control_window(
     if !state.buffers.contains_key(&buffer) {
         return Err(format!("buffer does not exist: {buffer}"));
     }
-    let id = state.layout.split_window(window, buffer, axis)
+    let mut layout = state.layout.clone();
+    let id = layout.split_window(window, buffer, axis)
         .ok_or_else(|| "could not allocate a new window ID".to_owned())?;
+    if !layout_fits_clients(&layout, &state.order, &state.buffer_names) {
+        return Err("layout would exceed client limits".into());
+    }
+    state.layout = layout;
     resize_visible_buffers(&mut state);
     send_layout(&mut state);
     send_visible_buffer_snapshots(&mut state);
@@ -3109,8 +3209,9 @@ fn split_control_window(
 fn move_control_buffer(
     session: &Session,
     args: crate::control::MoveBufferArgs,
+    peer: Option<&UnixStream>,
 ) -> Result<(), String> {
-    let mut state = lock_state(session);
+    let mut state = lock_control_state(session, peer)?;
     let index = state.order.iter().position(|id| *id == args.buffer)
         .ok_or_else(|| format!("buffer does not exist: {}", args.buffer))?;
     let last = state.order.len() - 1;
@@ -3138,8 +3239,9 @@ fn move_control_buffer(
 fn show_control_buffer(
     session: &Session,
     args: crate::control::ShowBufferArgs,
+    peer: Option<&UnixStream>,
 ) -> Result<(), String> {
-    let mut state = lock_state(session);
+    let mut state = lock_control_state(session, peer)?;
     if !state.buffers.contains_key(&args.buffer) {
         return Err(format!("buffer does not exist: {}", args.buffer));
     }
@@ -3158,6 +3260,7 @@ fn show_control_buffer(
 fn create_control_buffer(
     session: &Arc<Session>,
     args: crate::control::NewBufferArgs,
+    peer: Option<&UnixStream>,
 ) -> Result<u64, String> {
     if args.hidden && args.window.is_some() {
         return Err("--window and --hidden cannot be combined".into());
@@ -3181,35 +3284,50 @@ fn create_control_buffer(
         args.command.into_iter().map(OsString::from_vec).collect()
     };
     let (window, size) = {
-        let state = lock_state(session);
-        if session.shutdown.load(Ordering::Acquire) {
-            return Err("session is shutting down".into());
-        }
+        let state = lock_control_state(session, peer)?;
         let window = args.window.unwrap_or_else(|| state.layout.focused_window());
         let buffer = state.layout.window_buffer(window)
             .ok_or_else(|| format!("window does not exist: {window}"))?;
+        let window = (!args.hidden).then_some(window);
+        let id = state.next_buffer;
+        let name = args.name.as_deref().filter(|name| !name.is_empty())
+            .map(str::to_owned).unwrap_or_else(|| id.to_string());
+        if !layout_fits_new_buffer(&state, id, &name, window) {
+            return Err("layout would exceed client limits".into());
+        }
         let size = state.buffers.get(&buffer)
             .and_then(|buffer| buffer.master.get_size().ok())
             .unwrap_or(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 });
-        ((!args.hidden).then_some(window), size)
+        (window, size)
     };
     let (mut buffer, reader) = spawn_buffer(command, &cwd, size)
         .map_err(|error| format!("could not start buffer: {error}"))?;
     let id = {
-        let mut state = lock_state(session);
-        if session.shutdown.load(Ordering::Acquire)
-            || window.is_some_and(|id| state.layout.window_buffer(id).is_none())
+        let mut state = match lock_control_state(session, peer) {
+            Ok(state) => state,
+            Err(error) => {
+                terminate_child(buffer.child.as_mut(), buffer.session_id);
+                return Err(error);
+            }
+        };
+        if window.is_some_and(|id| state.layout.window_buffer(id).is_none())
         {
             drop(state);
             terminate_child(buffer.child.as_mut(), buffer.session_id);
             return Err("session or target window disappeared while starting buffer".into());
         }
         let id = state.next_buffer;
+        let name = args.name.as_deref().filter(|name| !name.is_empty())
+            .map(str::to_owned).unwrap_or_else(|| id.to_string());
+        if !layout_fits_new_buffer(&state, id, &name, window) {
+            drop(state);
+            terminate_child(buffer.child.as_mut(), buffer.session_id);
+            return Err("layout would exceed client limits".into());
+        }
         state.next_buffer = id.wrapping_add(1).max(1);
         state.order.push(id);
         state.buffers.insert(id, buffer);
-        state.buffer_names.insert(id, args.name.filter(|name| !name.is_empty())
-            .unwrap_or_else(|| id.to_string()));
+        state.buffer_names.insert(id, name);
         if let Some(window) = window {
             state.layout.set_window_buffer(window, id);
             resize_visible_buffers(&mut state);
@@ -3230,6 +3348,9 @@ fn create_buffer(session: &Arc<Session>) {
     let (id, size) = {
         let mut state = lock_state(session);
         let id = state.next_buffer;
+        if !layout_fits_new_buffer(&state, id, &id.to_string(), Some(state.layout.focused_window())) {
+            return;
+        }
         state.next_buffer = id.wrapping_add(1).max(1);
         let size = active_buffer(&state)
             .and_then(|active| state.buffers.get(&active))
@@ -3250,7 +3371,9 @@ fn create_buffer(session: &Arc<Session>) {
         };
     {
         let mut state = lock_state(session);
-        if session.shutdown.load(Ordering::Acquire) {
+        if session.shutdown.load(Ordering::Acquire)
+            || !layout_fits_new_buffer(&state, id, &id.to_string(), Some(state.layout.focused_window()))
+        {
             terminate_child(buffer.child.as_mut(), buffer.session_id);
             return;
         }
@@ -3340,7 +3463,9 @@ fn reorder_buffer(session: &Session, right: bool) {
 
 fn split_focused(session: &Session, axis: Axis) {
     let mut state = lock_state(session);
-    if state.layout.split_focused(axis) {
+    let mut layout = state.layout.clone();
+    if layout.split_focused(axis) && layout_fits_clients(&layout, &state.order, &state.buffer_names) {
+        state.layout = layout;
         resize_visible_buffers(&mut state);
         send_layout(&mut state);
         send_visible_buffer_snapshots(&mut state);
@@ -3425,14 +3550,14 @@ fn rename_buffer(session: &Session, payload: &[u8]) {
     let Ok(name) = std::str::from_utf8(&payload[8..]) else {
         return;
     };
-    let _ = set_buffer_name(session, target, name);
+    let _ = set_buffer_name(session, target, name, None);
 }
 
-fn set_buffer_name(session: &Session, target: u64, name: &str) -> Result<(), String> {
+fn set_buffer_name(session: &Session, target: u64, name: &str, peer: Option<&UnixStream>) -> Result<(), String> {
     if name.chars().any(char::is_control) {
         return Err("buffer name cannot contain control characters".into());
     }
-    let mut state = lock_state(session);
+    let mut state = lock_control_state(session, peer)?;
     if !state.buffers.contains_key(&target) {
         return Err(format!("buffer does not exist: {target}"));
     }
@@ -3441,7 +3566,15 @@ fn set_buffer_name(session: &Session, target: u64, name: &str) -> Result<(), Str
     } else {
         name.to_owned()
     };
-    state.buffer_names.insert(target, name);
+    let previous = state.buffer_names.insert(target, name);
+    if !layout_fits_clients(&state.layout, &state.order, &state.buffer_names) {
+        if let Some(previous) = previous {
+            state.buffer_names.insert(target, previous);
+        } else {
+            state.buffer_names.remove(&target);
+        }
+        return Err("layout would exceed client limits".into());
+    }
     send_layout(&mut state);
     finish_state_event(&mut state);
     Ok(())
@@ -4812,7 +4945,7 @@ fn process_groups_in_session(session_id: libc::pid_t) -> io::Result<Vec<libc::pi
 fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    if line.is_empty() {
+    if !line.ends_with('\n') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid request",
@@ -4887,6 +5020,316 @@ pub(crate) fn read_frame(reader: &mut impl Read) -> io::Result<Option<(u8, Vec<u
     let mut payload = vec![0; length];
     reader.read_exact(&mut payload)?;
     Ok(Some((header[0], payload)))
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+    use std::net::Shutdown;
+
+    fn test_session() -> Arc<Session> {
+        let (buffer, _reader) = spawn_buffer(
+            vec!["/bin/sleep".into(), "30".into()],
+            Path::new("/tmp"),
+            PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 },
+        ).unwrap();
+        Arc::new(Session {
+            name: "test".into(),
+            cwd: PathBuf::from("/tmp"),
+            state: Mutex::new(SessionState {
+                clients: HashMap::new(),
+                buffers: HashMap::from([(1, buffer)]),
+                buffer_names: HashMap::from([(1, "1".into())]),
+                order: vec![1],
+                layout: WindowLayout::new(1),
+                history_offsets: HashMap::new(),
+                next_buffer: 2,
+                layout_command_owner: None,
+                state_revision: 0,
+                state_event_pending: false,
+            }),
+            next_client: AtomicU64::new(1),
+            shutdown: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            pending_input_changed: Condvar::new(),
+        })
+    }
+
+    fn cleanup(session: &Session) {
+        let mut state = lock_state(session);
+        for buffer in state.buffers.values_mut() {
+            terminate_child(buffer.child.as_mut(), buffer.session_id);
+        }
+    }
+
+    fn control_request(session: &Arc<Session>, request: serde_json::Value) -> serde_json::Value {
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let session = Arc::clone(session);
+        let handler = thread::spawn(move || handle_client(server, session));
+        writeln!(peer, "{request}").unwrap();
+        let mut line = String::new();
+        BufReader::new(peer).read_line(&mut line).unwrap();
+        handler.join().unwrap().unwrap();
+        assert!(line.ends_with('\n'));
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[test]
+    fn control_request_requires_newline_but_accepts_write_half_close() {
+        let session = test_session();
+        lock_state(&session).layout.split_focused(Axis::Vertical);
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        let worker_session = Arc::clone(&session);
+        let handler = thread::spawn(move || handle_client(server, worker_session));
+        write!(peer, r#"{{"op":"ctl","name":"test","action":"focus-window","args":{{"window":1}}}}"#).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        assert!(handler.join().unwrap().is_err());
+        assert_eq!(lock_state(&session).layout.focused_window(), 2);
+
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        let worker_session = Arc::clone(&session);
+        let handler = thread::spawn(move || handle_client(server, worker_session));
+        writeln!(peer, r#"{{"op":"ctl","name":"test","action":"focus-window","args":{{"window":1}}}}"#).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        let mut line = String::new();
+        BufReader::new(peer).read_line(&mut line).unwrap();
+        handler.join().unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"], true);
+        assert_eq!(lock_state(&session).layout.focused_window(), 1);
+        cleanup(&session);
+    }
+
+    #[test]
+    fn control_busy_request_is_not_applied_after_pending_input_clears() {
+        let session = test_session();
+        {
+            let mut state = lock_state(&session);
+            state.layout.split_focused(Axis::Vertical);
+            state.buffers.get_mut(&1).unwrap().pending_input_owner = Some(7);
+        }
+        let request = serde_json::json!({
+            "op":"ctl", "name":"test", "action":"resize-window",
+            "args":{"window":2,"direction":"left","step":5}
+        });
+        let before = lock_state(&session).layout.snapshot(&[1], &HashMap::from([(1, "1".into())]));
+        let reply = control_request(&session, request.clone());
+        assert_eq!(reply["ok"], false);
+        assert!(reply["error"].as_str().unwrap().contains("busy"));
+        lock_state(&session).buffers.get_mut(&1).unwrap().pending_input_owner = None;
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(lock_state(&session).layout.snapshot(&[1], &HashMap::from([(1, "1".into())])), before);
+        assert_eq!(control_request(&session, request)["ok"], true);
+        cleanup(&session);
+    }
+
+    #[test]
+    fn control_disconnected_while_waiting_does_not_mutate() {
+        let session = test_session();
+        let mut state = lock_state(&session);
+        state.layout.split_focused(Axis::Vertical);
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        let worker_session = Arc::clone(&session);
+        let handler = thread::spawn(move || handle_client(server, worker_session));
+        writeln!(peer, r#"{{"op":"ctl","name":"test","action":"focus-window","args":{{"window":1}}}}"#).unwrap();
+        drop(peer);
+        thread::sleep(Duration::from_millis(30));
+        drop(state);
+        let _ = handler.join().unwrap();
+        assert_eq!(lock_state(&session).layout.focused_window(), 2);
+        cleanup(&session);
+    }
+
+    #[test]
+    fn control_disconnected_after_reservation_does_not_mutate() {
+        let session = test_session();
+        lock_state(&session).layout.split_focused(Axis::Vertical);
+        let (server, peer) = UnixStream::pair().unwrap();
+        let reservation = reserve_control_layout_command(&session, &server).unwrap();
+        let state = lock_state(&session);
+        let worker_session = Arc::clone(&session);
+        let worker = thread::spawn(move || focus_control_window(&worker_session, 1, Some(&server)));
+        drop(peer);
+        thread::sleep(Duration::from_millis(30));
+        drop(state);
+        assert!(worker.join().unwrap().unwrap_err().contains("disconnected"));
+        drop(reservation);
+        assert_eq!(lock_state(&session).layout.focused_window(), 2);
+        cleanup(&session);
+    }
+
+    #[test]
+    fn control_rejects_unattachable_layouts_without_mutating_them() {
+        let session = test_session();
+        let mut splits = 0;
+        loop {
+            let before = {
+                let state = lock_state(&session);
+                state.layout.snapshot(&state.order, &state.buffer_names)
+            };
+            let result = split_control_window(&session, crate::control::SplitWindowArgs {
+                window: None, buffer: None,
+            }, Axis::Vertical, None);
+            if let Err(error) = result {
+                assert!(error.contains("client limits"), "{error}");
+                let state = lock_state(&session);
+                assert_eq!(state.layout.snapshot(&state.order, &state.buffer_names), before);
+                assert!(crate::client::decode_layout(&before).is_ok());
+                break;
+            }
+            splits += 1;
+            assert!(splits < 250);
+        }
+        assert!(splits >= 140);
+        let before = lock_state(&session).buffer_names.clone();
+        let huge_name = "\"".repeat(600_000);
+        assert!(set_buffer_name(&session, 1, &huge_name, None).unwrap_err().contains("client limits"));
+        assert_eq!(lock_state(&session).buffer_names, before);
+        let result = create_control_buffer(&session, crate::control::NewBufferArgs {
+            name: Some(huge_name), cwd: None, window: None, hidden: true,
+            command: vec![b"/bin/sleep".to_vec(), b"30".to_vec()],
+        }, None);
+        assert!(result.unwrap_err().contains("client limits"));
+        let state = lock_state(&session);
+        assert_eq!(state.order, vec![1]);
+        assert_eq!(state.next_buffer, 2);
+        drop(state);
+        cleanup(&session);
+    }
+
+    #[test]
+    fn blocked_error_reply_does_not_reserve_layout_or_queue_another_close() {
+        let session = test_session();
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        let send_buffer: libc::c_int = 4096;
+        assert_eq!(unsafe {
+            libc::setsockopt(server.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF,
+                &send_buffer as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&send_buffer) as libc::socklen_t)
+        }, 0);
+        let worker_session = Arc::clone(&session);
+        let handler = thread::spawn(move || handle_client(server, worker_session));
+        writeln!(peer, "{}", serde_json::json!({
+            "op":"ctl", "name":"test", "action":"close-buffer",
+            "args":{"buffers":[], "names":["x".repeat(300_000)]}
+        })).unwrap();
+        let mut fd = libc::pollfd { fd: peer.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        assert!(unsafe { libc::poll(&mut fd, 1, 1000) } > 0);
+        let focused = control_request(&session, serde_json::json!({
+            "op":"ctl", "name":"test", "action":"focus-window", "args":{"window":1}
+        }));
+        assert_eq!(focused["ok"], true);
+        let closed = control_request(&session, serde_json::json!({
+            "op":"ctl", "name":"test", "action":"close-buffer",
+            "args":{"buffers":[1],"names":[]}
+        }));
+        assert_eq!(closed["ok"], true);
+        drop(peer);
+        let _ = handler.join().unwrap();
+    }
+
+    #[test]
+    fn control_rejects_shutdown_after_waiting_for_state_lock() {
+        let session = test_session();
+        let state = lock_state(&session);
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let worker_session = Arc::clone(&session);
+        let handler = thread::spawn(move || handle_client(server, worker_session));
+        writeln!(peer, r#"{{"op":"ctl","name":"test","action":"status"}}"#).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        session.shutdown.store(true, Ordering::Release);
+        drop(state);
+        let mut line = String::new();
+        BufReader::new(peer).read_line(&mut line).unwrap();
+        handler.join().unwrap().unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["ok"], false);
+        assert!(reply["error"].as_str().unwrap().contains("shutting down"));
+        for (action, args) in [
+            ("focus-window", serde_json::json!({"window":1})),
+            ("resize-window", serde_json::json!({"window":1,"direction":"left","step":5})),
+        ] {
+            let reply = control_request(&session, serde_json::json!({
+                "op":"ctl", "name":"test", "action":action, "args":args
+            }));
+            assert_eq!(reply["ok"], false);
+            assert!(reply["error"].as_str().unwrap().contains("shutting down"));
+        }
+        cleanup(&session);
+    }
+
+    fn add_attached_client(session: &Session) -> UnixStream {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let (sender, _receiver) = mpsc::sync_channel(4);
+        lock_state(session).clients.insert(1, Client {
+            sender, stream, rows: 24, cols: 80, resize_step: 5,
+            initial_attach_version: None, continuation_version: None,
+            row_attach: false, history_rows: false, state_sync: false,
+            state_revision_version: 0, pending_checkpoint_id: None, resize_ack: false,
+            vim_baselines: HashSet::new(), continuation_baselines: HashSet::new(),
+            snapshot_only: Arc::new(AtomicBool::new(false)),
+            refresh_pending: Arc::new(AtomicBool::new(false)),
+            last_input_seq: None, resize_sequence: 0, pending_yanks: Vec::new(),
+        });
+        peer
+    }
+
+    #[test]
+    fn control_last_close_replies_before_attached_disconnect_even_if_reply_is_blocked() {
+        for disconnect_requester in [false, true] {
+            let session = test_session();
+            let mut attached = add_attached_client(&session);
+            attached.set_read_timeout(Some(Duration::from_millis(40))).unwrap();
+            let (mut server, mut peer) = UnixStream::pair().unwrap();
+            server.set_nonblocking(true).unwrap();
+            let filler = [b'x'; 4096];
+            loop {
+                match server.write(&filler) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("could not fill socket: {error}"),
+                }
+            }
+            server.set_nonblocking(false).unwrap();
+            let worker_session = Arc::clone(&session);
+            let handler = thread::spawn(move || handle_client(server, worker_session));
+            writeln!(peer, r#"{{"op":"ctl","name":"test","action":"close-buffer","args":{{"buffers":[1],"names":[]}}}}"#).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !session.closing.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(session.closing.load(Ordering::Acquire));
+            assert!(!session.shutdown.load(Ordering::Acquire));
+            let mut byte = [0];
+            assert!(matches!(attached.read(&mut byte), Err(error) if
+                matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)));
+            let status = control_request(&session, serde_json::json!({
+                "op":"ctl", "name":"test", "action":"status"
+            }));
+            assert_eq!(status["ok"], false);
+
+            if disconnect_requester {
+                drop(peer);
+            } else {
+                peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut reply = Vec::new();
+                loop {
+                    let mut chunk = [0; 8192];
+                    let count = peer.read(&mut chunk).unwrap();
+                    assert_ne!(count, 0);
+                    reply.extend_from_slice(&chunk[..count]);
+                    if reply.ends_with(b"\n") { break; }
+                }
+                let start = reply.iter().position(|byte| *byte == b'{').unwrap();
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&reply[start..]).unwrap()["ok"], true);
+            }
+            let _ = handler.join().unwrap();
+            assert!(session.shutdown.load(Ordering::Acquire));
+            attached.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            assert_eq!(attached.read(&mut byte).unwrap(), 0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6913,6 +7356,7 @@ mod history_tests {
             }),
             next_client: AtomicU64::new(8),
             shutdown: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
             pending_input_changed: Condvar::new(),
         };
         let refresh_pending = AtomicBool::new(false);
