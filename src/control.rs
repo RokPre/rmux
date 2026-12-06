@@ -45,6 +45,7 @@ pub(crate) enum Action {
     MoveBuffer(MoveBufferArgs),
     SplitVertical(SplitWindowArgs),
     SplitHorizontal(SplitWindowArgs),
+    FocusWindow(FocusWindowArgs),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -79,6 +80,11 @@ pub(crate) struct MoveBufferArgs {
 pub(crate) struct SplitWindowArgs {
     pub(crate) window: Option<u64>,
     pub(crate) buffer: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct FocusWindowArgs {
+    pub(crate) window: u64,
 }
 
 pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
@@ -233,6 +239,17 @@ pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
                 Ok(Action::SplitHorizontal(parsed))
             }
         }
+        Some("focus-window") => {
+            if args.len() != 3 || args[1] != "--window" {
+                return Err("focus-window requires --window ID".into());
+            }
+            let window = args[2]
+                .to_str()
+                .and_then(|arg| arg.parse::<u64>().ok())
+                .filter(|id| *id != 0)
+                .ok_or("focus-window requires a positive window ID")?;
+            Ok(Action::FocusWindow(FocusWindowArgs { window }))
+        }
         _ => Err("ctl requires a supported action; see --help".into()),
     }
 }
@@ -355,6 +372,14 @@ pub(crate) fn split_window(
         .ok_or_else(|| format!(
             "{action} request to session {name:?}: outcome unknown (reply contained no window ID); request was not retried"
         ))
+}
+
+pub(crate) fn focus_window(
+    paths: &SessionPaths,
+    name: &str,
+    args: &FocusWindowArgs,
+) -> Result<(), String> {
+    exchange(paths, name, "focus-window", Some(args)).map(|_| ())
 }
 
 impl StatusSnapshot {

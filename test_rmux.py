@@ -1168,6 +1168,51 @@ class Sessions(unittest.TestCase):
             after = json.loads(self.run_rmux('ctl', 'split-h', 'status', '--json').stdout)['layout']
             self.assertEqual(after, layout)
 
+    def test_ctl_focus_window_is_shared_with_present_and_later_clients(self):
+        self.start('new', 'focus-ctl', '--', 'sh', '-i')
+        self.wait_for(lambda: self.run_rmux('ls').stdout == 'focus-ctl\n')
+        first = self.attach_control('focus-ctl')
+        second = self.attach_control('focus-ctl')
+        third = None
+        try:
+            self.read_layout(first)
+            self.read_layout(second)
+            split = self.run_rmux('ctl', 'focus-ctl', 'split-vertical')
+            self.assertEqual((split.returncode, split.stdout), (0, '2\n'), split.stderr)
+            initial = self.read_layout(first)
+            self.assertEqual(self.read_layout(second), initial)
+            focused = self.run_rmux('ctl', 'focus-ctl', 'focus-window', '--window', '1')
+            self.assertEqual((focused.returncode, focused.stdout), (0, ''), focused.stderr)
+            layout = self.read_layout(first)
+            self.assertEqual(self.read_layout(second), layout)
+            self.assertEqual(layout['focused_window'], 1)
+            self.assertEqual(layout['tree'], initial['tree'])
+            third = self.attach_control('focus-ctl')
+            self.assertEqual(self.read_layout(third), layout)
+
+            repeated = self.run_rmux('ctl', 'focus-ctl', 'focus-window', '--window', '1')
+            self.assertEqual((repeated.returncode, repeated.stdout), (0, ''), repeated.stderr)
+            for args in (('--window', '999'), ('--window', '0'), ('--window',), ()):
+                failed = self.run_rmux('ctl', 'focus-ctl', 'focus-window', *args)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertEqual(failed.stdout, '')
+                self.assertTrue(failed.stderr)
+                after = json.loads(self.run_rmux(
+                    'ctl', 'focus-ctl', 'status', '--json').stdout)['layout']
+                self.assertEqual(after, layout)
+
+            changed = self.run_rmux('ctl', 'focus-ctl', 'focus-window', '--window', '2')
+            self.assertEqual((changed.returncode, changed.stdout), (0, ''), changed.stderr)
+            latest = self.read_layout(first)
+            self.assertEqual(latest['focused_window'], 2)
+            self.assertEqual(self.read_layout(second), latest)
+            self.assertEqual(self.read_layout(third), latest)
+        finally:
+            first.close()
+            second.close()
+            if third is not None:
+                third.close()
+
     def test_ctl_status_accepts_large_snapshots(self):
         self.start('new', 'large-status', '--', 'sh', '-i')
         self.wait_for(lambda: self.run_rmux('ls').stdout == 'large-status\n')
@@ -1441,6 +1486,10 @@ class Sessions(unittest.TestCase):
             remote_layout = json.loads(remote_run('ctl', name, 'status', '--json').stdout)['layout']
             self.assertEqual(remote_layout['tree']['first']['axis'], 'horizontal')
             self.assertEqual(remote_layout['focused_window'], 3)
+            focused = self.run_rmux('ctl', destination, 'focus-window', '--window', '2')
+            self.assertEqual((focused.returncode, focused.stdout), (0, ''), focused.stderr)
+            remote_layout = json.loads(remote_run('ctl', name, 'status', '--json').stdout)['layout']
+            self.assertEqual(remote_layout['focused_window'], 2)
 
             missing = self.run_rmux('ctl', 'example:only-local', 'status', '--json')
             self.assertEqual(missing.returncode, 1)
@@ -1484,6 +1533,7 @@ class Sessions(unittest.TestCase):
                 ['rmux', 'ctl', name, 'move-buffer', '--buffer', '2', 'left', '0'],
                 ['rmux', 'ctl', name, 'split-vertical', '--buffer', '1'],
                 ['rmux', 'ctl', name, 'split-horizontal', '--window', '1', '--buffer', '2'],
+                ['rmux', 'ctl', name, 'focus-window', '--window', '2'],
                 ['rmux', 'ctl', 'only-local', 'status', '--json'],
                 ['rmux', 'ctl', 'only-local', 'new-buffer', '--hidden'],
                 ['rmux', 'ctl', name, 'status', '--json'],

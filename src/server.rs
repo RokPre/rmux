@@ -2500,6 +2500,15 @@ fn handle_client(stream: UnixStream, session: Arc<Session>) -> io::Result<()> {
                         .map(Some);
                     write_control_result(&stream, result)?;
                 }
+                Some("focus-window") => {
+                    let _layout_command = reserve_layout_command(&session, 0);
+                    let result: Result<crate::control::FocusWindowArgs, _> =
+                        parse_control_args(request.args, "focus-window");
+                    let result = result
+                        .and_then(|args| focus_control_window(&session, args.window))
+                        .map(|()| None);
+                    write_control_result(&stream, result)?;
+                }
                 _ => write_response(&stream, &error_response("unknown control action"))?,
             }
         }
@@ -2902,6 +2911,19 @@ fn write_control_result(stream: &UnixStream, result: Result<Option<u64>, String>
         }),
         Err(error) => write_response(stream, &error_response(&error)),
     }
+}
+
+fn focus_control_window(session: &Session, window: u64) -> Result<(), String> {
+    let mut state = lock_state(session);
+    let changed = state.layout.focused_window() != window;
+    if !state.layout.set_focused_window(window) {
+        return Err(format!("window does not exist: {window}"));
+    }
+    if changed {
+        send_layout(&mut state);
+        finish_state_event(&mut state);
+    }
+    Ok(())
 }
 
 fn split_control_window(
