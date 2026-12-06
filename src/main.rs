@@ -52,6 +52,7 @@ const USAGE: &str = "usage:
   rmux ctl SESSION|HOST:SESSION status [--json]
   rmux ctl SESSION|HOST:SESSION new-buffer [--name NAME] [--cwd DIR] [--window ID | --hidden] [-- PROGRAM ARG...]
   rmux ctl SESSION|HOST:SESSION show-buffer --buffer ID [--window ID]
+  rmux ctl SESSION|HOST:SESSION rename-buffer --buffer ID NAME
   rmux ls [HOST|local|localhost]
   rmux --version
   rmux -v
@@ -242,6 +243,7 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
                 println!("{}", control::new_buffer(&paths, &name, &args)?);
             }
             control::Action::ShowBuffer(args) => control::show_buffer(&paths, &name, &args)?,
+            control::Action::RenameBuffer(args) => control::rename_buffer(&paths, &name, &args)?,
         }
         return Ok(ExitCode::SUCCESS);
     }

@@ -1019,6 +1019,50 @@ class Sessions(unittest.TestCase):
         finally:
             control.close()
 
+    def test_ctl_rename_buffer_preserves_ids_and_resets_empty_names(self):
+        self.start('new', 'labels', '--', 'sh', '-i')
+        self.wait_for(lambda: self.run_rmux('ls').stdout == 'labels\n')
+        control = self.attach_control('labels')
+        try:
+            self.read_layout(control)
+            created = self.run_rmux('ctl', 'labels', 'new-buffer', '--hidden', '--',
+                                    'sh', '-c', 'sleep 30')
+            self.assertEqual(created.returncode, 0, created.stderr)
+            initial = self.read_layout(control)
+            for buffer, name in ((1, "same 雪 '"), (2, "same 雪 '")):
+                renamed = self.run_rmux('ctl', 'labels', 'rename-buffer', '--buffer',
+                                        str(buffer), name)
+                self.assertEqual((renamed.returncode, renamed.stdout), (0, ''), renamed.stderr)
+                layout = self.read_layout(control)
+                self.assertEqual(layout['buffer_names'][str(buffer)], name)
+                self.assertEqual(layout['buffers'], initial['buffers'])
+                self.assertEqual(layout['tree'], initial['tree'])
+                self.assertEqual(layout['focused_window'], initial['focused_window'])
+
+            other = self.attach_control('labels')
+            try:
+                self.assertEqual(self.read_layout(other), layout)
+            finally:
+                other.close()
+            reset = self.run_rmux('ctl', 'labels', 'rename-buffer', '--buffer', '1', '')
+            self.assertEqual((reset.returncode, reset.stdout), (0, ''), reset.stderr)
+            before = self.read_layout(control)
+            self.assertEqual(before['buffer_names'], {'1': '1', '2': "same 雪 '"})
+            for args in (
+                ('--buffer', '999', 'missing'),
+                ('--buffer', '1', 'bad\nname'),
+                ('--buffer', '0', 'invalid'),
+                ('--buffer', '1'),
+            ):
+                failed = self.run_rmux('ctl', 'labels', 'rename-buffer', *args)
+                self.assertNotEqual(failed.returncode, 0, args)
+                self.assertEqual(failed.stdout, '', args)
+                self.assertTrue(failed.stderr, args)
+                after = json.loads(self.run_rmux('ctl', 'labels', 'status', '--json').stdout)['layout']
+                self.assertEqual(after, before, args)
+        finally:
+            control.close()
+
     def test_ctl_status_accepts_large_snapshots(self):
         self.start('new', 'large-status', '--', 'sh', '-i')
         self.wait_for(lambda: self.run_rmux('ls').stdout == 'large-status\n')
@@ -1270,6 +1314,12 @@ class Sessions(unittest.TestCase):
             self.assertEqual(remote_layout['tree']['buffer'], 2)
             self.assertEqual(json.loads(self.run_rmux(
                 'ctl', name, 'status', '--json').stdout)['layout']['tree']['buffer'], 1)
+            remote_label = "renamed ' 雪"
+            renamed = self.run_rmux('ctl', destination, 'rename-buffer', '--buffer', '2',
+                                    remote_label)
+            self.assertEqual((renamed.returncode, renamed.stdout), (0, ''), renamed.stderr)
+            remote_layout = json.loads(remote_run('ctl', name, 'status', '--json').stdout)['layout']
+            self.assertEqual(remote_layout['buffer_names']['2'], remote_label)
 
             missing = self.run_rmux('ctl', 'example:only-local', 'status', '--json')
             self.assertEqual(missing.returncode, 1)
@@ -1309,6 +1359,7 @@ class Sessions(unittest.TestCase):
                 ['rmux', 'ctl', name, 'new-buffer', '--hidden', '--name', remote_name,
                  '--', 'sh', '-c', 'sleep 30'],
                 ['rmux', 'ctl', name, 'show-buffer', '--buffer', '2'],
+                ['rmux', 'ctl', name, 'rename-buffer', '--buffer', '2', remote_label],
                 ['rmux', 'ctl', 'only-local', 'status', '--json'],
                 ['rmux', 'ctl', 'only-local', 'new-buffer', '--hidden'],
                 ['rmux', 'ctl', name, 'status', '--json'],

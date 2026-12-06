@@ -41,6 +41,7 @@ pub(crate) enum Action {
     Status { json: bool },
     NewBuffer(NewBufferArgs),
     ShowBuffer(ShowBufferArgs),
+    RenameBuffer(RenameBufferArgs),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -56,6 +57,12 @@ pub(crate) struct NewBufferArgs {
 pub(crate) struct ShowBufferArgs {
     pub(crate) buffer: u64,
     pub(crate) window: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RenameBufferArgs {
+    pub(crate) buffer: u64,
+    pub(crate) name: String,
 }
 
 pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
@@ -138,7 +145,25 @@ pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
                 window,
             }))
         }
-        _ => Err("ctl requires a supported action: status, new-buffer or show-buffer".into()),
+        Some("rename-buffer") => {
+            if args.len() != 4 || args[1] != "--buffer" {
+                return Err("rename-buffer requires --buffer ID NAME".into());
+            }
+            let buffer = args[2]
+                .to_str()
+                .and_then(|arg| arg.parse::<u64>().ok())
+                .filter(|id| *id != 0)
+                .ok_or("rename-buffer requires a positive buffer ID")?;
+            let name = args[3].to_str().ok_or("buffer name must be valid UTF-8")?;
+            if name.chars().any(char::is_control) {
+                return Err("buffer name cannot contain control characters".into());
+            }
+            Ok(Action::RenameBuffer(RenameBufferArgs {
+                buffer,
+                name: name.to_owned(),
+            }))
+        }
+        _ => Err("ctl requires a supported action; see --help".into()),
     }
 }
 
@@ -231,6 +256,14 @@ pub(crate) fn show_buffer(
     args: &ShowBufferArgs,
 ) -> Result<(), String> {
     exchange(paths, name, "show-buffer", Some(args)).map(|_| ())
+}
+
+pub(crate) fn rename_buffer(
+    paths: &SessionPaths,
+    name: &str,
+    args: &RenameBufferArgs,
+) -> Result<(), String> {
+    exchange(paths, name, "rename-buffer", Some(args)).map(|_| ())
 }
 
 impl StatusSnapshot {

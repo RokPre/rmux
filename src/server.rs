@@ -2476,6 +2476,15 @@ fn handle_client(stream: UnixStream, session: Arc<Session>) -> io::Result<()> {
                         .map(|()| None);
                     write_control_result(&stream, result)?;
                 }
+                Some("rename-buffer") => {
+                    let _layout_command = reserve_layout_command(&session, 0);
+                    let result: Result<crate::control::RenameBufferArgs, _> =
+                        parse_control_args(request.args, "rename-buffer");
+                    let result = result
+                        .and_then(|args| set_buffer_name(&session, args.buffer, &args.name))
+                        .map(|()| None);
+                    write_control_result(&stream, result)?;
+                }
                 _ => write_response(&stream, &error_response("unknown control action"))?,
             }
         }
@@ -3170,13 +3179,16 @@ fn rename_buffer(session: &Session, payload: &[u8]) {
     let Ok(name) = std::str::from_utf8(&payload[8..]) else {
         return;
     };
-    if name.chars().any(char::is_control) {
-        return;
-    }
+    let _ = set_buffer_name(session, target, name);
+}
 
+fn set_buffer_name(session: &Session, target: u64, name: &str) -> Result<(), String> {
+    if name.chars().any(char::is_control) {
+        return Err("buffer name cannot contain control characters".into());
+    }
     let mut state = lock_state(session);
     if !state.buffers.contains_key(&target) {
-        return;
+        return Err(format!("buffer does not exist: {target}"));
     }
     let name = if name.is_empty() {
         target.to_string()
@@ -3186,6 +3198,7 @@ fn rename_buffer(session: &Session, payload: &[u8]) {
     state.buffer_names.insert(target, name);
     send_layout(&mut state);
     finish_state_event(&mut state);
+    Ok(())
 }
 fn extract_row_records(
     screen: &vt100::Screen,
