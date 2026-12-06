@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Record rmux demos in dedicated i3 workspaces.
-
-Usage: python3 scripts/demo-rmux.py [--demo full|sessions] [output.gif]
+Usage: python3 scripts/demo-rmux.py [--demo full|sessions|vim] [output.gif]
 
 Requires i3, st, ffmpeg, xclip, and python-xlib with XTEST support. The
-sessions demo records actual CLI session creation, listing, and attachment,
-then shows buffer and layout controls. Output files are never overwritten.
-The script leaves its unique session and workspace open; it never kills the
-session.
+sessions and Vim demos record real terminal output and controls without
+narration. Output files are never overwritten. The script leaves its unique
+session and workspace open; it never kills the session.
 """
 
 from __future__ import annotations
@@ -203,6 +201,58 @@ def execute_visible(keyboard: Keyboard, command: str) -> None:
     time.sleep(1.0)
 
 
+def record_vim_demo(keyboard: Keyboard) -> None:
+    """Show Vim navigation, scrolling, selection, and search on real shell output."""
+    keyboard.chord(("Alt_L",), "Escape")
+    time.sleep(0.8)
+
+    for key in ("k", "k", "k", "l", "l", "l", "h", "h", "h"):
+        keyboard.tap(key)
+        time.sleep(0.35)
+
+    for _ in range(3):
+        keyboard.chord(("Alt_L",), "d")
+        time.sleep(0.65)
+    for _ in range(3):
+        keyboard.chord(("Alt_L",), "f")
+        time.sleep(0.65)
+
+    for _ in range(5):
+        keyboard.tap("k")
+        time.sleep(0.35)
+
+    keyboard.tap("v")
+    for key in ("l", "l", "j", "l", "j"):
+        keyboard.tap(key)
+        time.sleep(0.35)
+    time.sleep(0.8)
+    keyboard.chord(("Shift_L",), "v")
+    time.sleep(1.2)
+    for key in ("k", "k", "j"):
+        keyboard.tap(key)
+        time.sleep(0.5)
+    time.sleep(1.2)
+    keyboard.chord(("Control_L",), "v")
+    for key in ("l", "l", "k", "k", "j"):
+        keyboard.tap(key)
+        time.sleep(0.5)
+    time.sleep(1.2)
+    keyboard.tap("Escape")
+    time.sleep(0.5)
+
+    keyboard.chord(("Control_L",), "f")
+    keyboard.type_demo_text("needle")
+    time.sleep(0.8)
+    keyboard.tap("Return")
+    time.sleep(1.0)
+    for key in ("comma", "semicolon"):
+        keyboard.tap(key)
+        time.sleep(0.9)
+
+    keyboard.tap("Escape")
+    time.sleep(0.7)
+
+
 def record_sessions_demo(keyboard: Keyboard, st: str, rmux: str) -> None:
     execute_visible(keyboard, "ls")
     rename_buffer(keyboard, "home")
@@ -261,12 +311,12 @@ def write_demo_shell(path: Path) -> None:
         "i=1\n"
         "while [ \"$i\" -le 140 ]; do\n"
         "  case \"$i\" in\n"
-        "    60|70|80|90) printf 'conversation %03d: searchable needle in retained output\\n' \"$i\" ;;\n"
-        "    *) printf 'conversation %03d: example terminal output\\n' \"$i\" ;;\n"
+        "    60|70|80|90) printf 'build %03d: request needle accepted\\n' \"$i\" ;;\n"
+        "    *) printf 'build %03d: compiling module and checking tests\\n' \"$i\" ;;\n"
         "  esac\n"
         "  i=$((i + 1))\n"
         "done\n"
-        "printf '\\nrmux demo history ready\\n'\n"
+        "printf '\\nBuild complete: 140 jobs, 4 matching requests\\n'\n"
         "unset ENV\n"
         "PS1='demo$ '\n"
         "export PS1\n"
@@ -465,7 +515,7 @@ def stop_recording(process: subprocess.Popen | None) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Record an rmux terminal demo")
-    parser.add_argument("--demo", choices=("full", "sessions"), default="full")
+    parser.add_argument("--demo", choices=("full", "sessions", "vim"), default="full")
     parser.add_argument("output", nargs="?", help="GIF output path")
     args = parser.parse_args()
     if not os.environ.get("DISPLAY"):
@@ -521,6 +571,17 @@ def main() -> int:
         time.sleep(1.0)
         if args.demo == "sessions":
             record_sessions_demo(keyboard, st, rmux)
+            stop_recording(recorder)
+            recorder = None
+            export_gif(capture, output)
+            print(f"GIF: {output}")
+            print(f"Demo session: {SESSION}")
+            print(f"Demo workspace: {WORKSPACE}")
+            print(f"Reattach with: {rmux} attach {SESSION}")
+            print("The demo client and session are left open for inspection.")
+            return 0
+        if args.demo == "vim":
+            record_vim_demo(keyboard)
             stop_recording(recorder)
             recorder = None
             export_gif(capture, output)
