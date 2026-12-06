@@ -2485,7 +2485,9 @@ fn handle_client(stream: UnixStream, session: Arc<Session>) -> io::Result<()> {
             let mut closing = [0];
             let _ = reader.read(&mut closing);
             let _state = lock_state(&session);
-            session.shutdown.store(true, Ordering::Release);
+            if !session.closing.load(Ordering::Acquire) {
+                session.shutdown.store(true, Ordering::Release);
+            }
         }
         "ctl" => {
             stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -3300,46 +3302,54 @@ fn create_control_buffer(
             .unwrap_or(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 });
         (window, size)
     };
-    let (mut buffer, reader) = spawn_buffer(command, &cwd, size)
+    let (buffer, reader) = spawn_buffer(command, &cwd, size)
         .map_err(|error| format!("could not start buffer: {error}"))?;
-    let id = {
-        let mut state = match lock_control_state(session, peer) {
-            Ok(state) => state,
-            Err(error) => {
-                terminate_child(buffer.child.as_mut(), buffer.session_id);
-                return Err(error);
-            }
-        };
-        if window.is_some_and(|id| state.layout.window_buffer(id).is_none())
-        {
-            drop(state);
-            terminate_child(buffer.child.as_mut(), buffer.session_id);
-            return Err("session or target window disappeared while starting buffer".into());
+    install_control_buffer(session, window, args.name.as_deref(), peer, buffer, reader)
+}
+
+fn install_control_buffer(
+    session: &Arc<Session>,
+    window: Option<u64>,
+    name: Option<&str>,
+    peer: Option<&UnixStream>,
+    mut buffer: Buffer,
+    reader: Box<dyn Read + Send>,
+) -> Result<u64, String> {
+    let admission = lock_control_state(session, peer).and_then(|state| {
+        if window.is_some_and(|id| state.layout.window_buffer(id).is_none()) {
+            return Err("target window disappeared".to_owned());
         }
         let id = state.next_buffer;
-        let name = args.name.as_deref().filter(|name| !name.is_empty())
+        let name = name.filter(|name| !name.is_empty())
             .map(str::to_owned).unwrap_or_else(|| id.to_string());
         if !layout_fits_new_buffer(&state, id, &name, window) {
-            drop(state);
+            return Err("layout would exceed client limits".to_owned());
+        }
+        Ok((state, id, name))
+    });
+    let (mut state, id, name) = match admission {
+        Ok(admission) => admission,
+        Err(error) => {
             terminate_child(buffer.child.as_mut(), buffer.session_id);
-            return Err("layout would exceed client limits".into());
+            let reason = error.strip_suffix("; request was not applied").unwrap_or(&error);
+            return Err(format!("buffer program started but the buffer could not be installed: {reason}"));
         }
-        state.next_buffer = id.wrapping_add(1).max(1);
-        state.order.push(id);
-        state.buffers.insert(id, buffer);
-        state.buffer_names.insert(id, name);
-        if let Some(window) = window {
-            state.layout.set_window_buffer(window, id);
-            resize_visible_buffers(&mut state);
-        }
-        send_layout(&mut state);
-        if window.is_some() {
-            send_visible_buffer_snapshots(&mut state);
-        } else {
-            finish_state_event(&mut state);
-        }
-        id
     };
+    state.next_buffer = id.wrapping_add(1).max(1);
+    state.order.push(id);
+    state.buffers.insert(id, buffer);
+    state.buffer_names.insert(id, name);
+    if let Some(window) = window {
+        state.layout.set_window_buffer(window, id);
+        resize_visible_buffers(&mut state);
+    }
+    send_layout(&mut state);
+    if window.is_some() {
+        send_visible_buffer_snapshots(&mut state);
+    } else {
+        finish_state_event(&mut state);
+    }
+    drop(state);
     spawn_output_reader(reader, Arc::clone(session), id);
     Ok(id)
 }
@@ -4543,6 +4553,15 @@ fn write_recovery_snapshot(
     loop {
         let snapshots = {
             let mut state = lock_state(session);
+            while session.closing.load(Ordering::Acquire)
+                && !session.shutdown.load(Ordering::Acquire)
+            {
+                state = session.pending_input_changed.wait(state)
+                    .unwrap_or_else(|poison| poison.into_inner());
+            }
+            if session.closing.load(Ordering::Acquire) {
+                return Ok(());
+            }
             let mut queued_yanks = Vec::new();
             let mut closed = false;
             loop {
@@ -5158,6 +5177,97 @@ mod control_tests {
         cleanup(&session);
     }
 
+    fn marker_path() -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        std::env::temp_dir().join(format!("rmux-buffer-test-{}-{nonce}", std::process::id()))
+    }
+
+    fn marker_command(marker: &Path) -> Vec<OsString> {
+        vec![
+            "/bin/sh".into(), "-c".into(),
+            "printf started > \"$1\"; exec /bin/sleep 30".into(), "sh".into(),
+            marker.as_os_str().to_owned(),
+        ]
+    }
+
+    #[test]
+    fn new_buffer_busy_before_start_does_not_run_program() {
+        let session = test_session();
+        let marker = marker_path();
+        let command = marker_command(&marker).into_iter()
+            .map(|arg| arg.into_vec()).collect();
+        let (server, _peer) = UnixStream::pair().unwrap();
+        let state = lock_state(&session);
+        let worker_session = Arc::clone(&session);
+        let worker = thread::spawn(move || create_control_buffer(
+            &worker_session,
+            crate::control::NewBufferArgs {
+                name: None, cwd: None, window: None, hidden: true, command,
+            },
+            Some(&server),
+        ));
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(error.contains("request was not applied"), "{error}");
+        assert!(!marker.exists());
+        assert_eq!(state.order, vec![1]);
+        drop(state);
+        cleanup(&session);
+    }
+
+    #[test]
+    fn new_buffer_reports_side_effects_when_installation_fails_after_start() {
+        for (scenario, reason) in [
+            ("busy", "busy"), ("disconnected", "disconnected"),
+            ("missing window", "target window"), ("shutdown", "shutting down"),
+        ] {
+            let session = test_session();
+            let marker = marker_path();
+            let (buffer, reader) = spawn_buffer(
+                marker_command(&marker), Path::new("/tmp"),
+                PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 },
+            ).unwrap();
+            let pid = buffer.child.process_id().unwrap() as libc::pid_t;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while fs::read(&marker).ok().as_deref() != Some(b"started")
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(fs::read(&marker).unwrap(), b"started", "{scenario}");
+            let (server, peer) = UnixStream::pair().unwrap();
+            let _peer = if scenario == "disconnected" {
+                drop(peer);
+                None
+            } else {
+                Some(peer)
+            };
+            if scenario == "shutdown" {
+                session.shutdown.store(true, Ordering::Release);
+            }
+            let state = (scenario == "busy").then(|| lock_state(&session));
+            let window = if scenario == "missing window" { Some(99) } else { Some(1) };
+            let worker_session = Arc::clone(&session);
+            let worker = thread::spawn(move || install_control_buffer(
+                &worker_session, window, None, Some(&server), buffer, reader,
+            ));
+            let error = worker.join().unwrap().unwrap_err();
+            drop(state);
+            assert!(error.contains("program started"), "{scenario}: {error}");
+            assert!(error.contains("could not be installed"), "{scenario}: {error}");
+            assert!(!error.contains("request was not applied"), "{scenario}: {error}");
+            assert!(error.contains(reason), "{scenario}: {error}");
+            assert_eq!(fs::read(&marker).unwrap(), b"started");
+            fs::remove_file(marker).unwrap();
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "{scenario}: program survived");
+            let state = lock_state(&session);
+            assert_eq!(state.order, vec![1]);
+            assert_eq!(state.next_buffer, 2);
+            drop(state);
+            cleanup(&session);
+        }
+    }
+
     #[test]
     fn control_rejects_unattachable_layouts_without_mutating_them() {
         let session = test_session();
@@ -5259,9 +5369,9 @@ mod control_tests {
         cleanup(&session);
     }
 
-    fn add_attached_client(session: &Session) -> UnixStream {
+    fn add_attached_client(session: &Session) -> (UnixStream, mpsc::Receiver<Outgoing>) {
         let (stream, peer) = UnixStream::pair().unwrap();
-        let (sender, _receiver) = mpsc::sync_channel(4);
+        let (sender, receiver) = mpsc::sync_channel(4);
         lock_state(session).clients.insert(1, Client {
             sender, stream, rows: 24, cols: 80, resize_step: 5,
             initial_attach_version: None, continuation_version: None,
@@ -5272,35 +5382,56 @@ mod control_tests {
             refresh_pending: Arc::new(AtomicBool::new(false)),
             last_input_seq: None, resize_sequence: 0, pending_yanks: Vec::new(),
         });
-        peer
+        (peer, receiver)
+    }
+
+    fn start_blocked_final_close(
+        session: &Arc<Session>,
+    ) -> (UnixStream, thread::JoinHandle<io::Result<()>>) {
+        let (mut server, mut peer) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let filler = [b'x'; 4096];
+        loop {
+            match server.write(&filler) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("could not fill socket: {error}"),
+            }
+        }
+        server.set_nonblocking(false).unwrap();
+        let worker_session = Arc::clone(session);
+        let handler = thread::spawn(move || handle_client(server, worker_session));
+        writeln!(peer, r#"{{"op":"ctl","name":"test","action":"close-buffer","args":{{"buffers":[1],"names":[]}}}}"#).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !session.closing.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(session.closing.load(Ordering::Acquire));
+        assert!(!session.shutdown.load(Ordering::Acquire));
+        (peer, handler)
+    }
+
+    fn receive_blocked_close_reply(mut peer: UnixStream) {
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reply = Vec::new();
+        loop {
+            let mut chunk = [0; 8192];
+            let count = peer.read(&mut chunk).unwrap();
+            assert_ne!(count, 0);
+            reply.extend_from_slice(&chunk[..count]);
+            if reply.ends_with(b"\n") { break; }
+        }
+        let start = reply.iter().position(|byte| *byte == b'{').unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&reply[start..]).unwrap()["ok"], true);
     }
 
     #[test]
     fn control_last_close_replies_before_attached_disconnect_even_if_reply_is_blocked() {
         for disconnect_requester in [false, true] {
             let session = test_session();
-            let mut attached = add_attached_client(&session);
+            let (mut attached, _receiver) = add_attached_client(&session);
             attached.set_read_timeout(Some(Duration::from_millis(40))).unwrap();
-            let (mut server, mut peer) = UnixStream::pair().unwrap();
-            server.set_nonblocking(true).unwrap();
-            let filler = [b'x'; 4096];
-            loop {
-                match server.write(&filler) {
-                    Ok(_) => {}
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(error) => panic!("could not fill socket: {error}"),
-                }
-            }
-            server.set_nonblocking(false).unwrap();
-            let worker_session = Arc::clone(&session);
-            let handler = thread::spawn(move || handle_client(server, worker_session));
-            writeln!(peer, r#"{{"op":"ctl","name":"test","action":"close-buffer","args":{{"buffers":[1],"names":[]}}}}"#).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(1);
-            while !session.closing.load(Ordering::Acquire) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(2));
-            }
-            assert!(session.closing.load(Ordering::Acquire));
-            assert!(!session.shutdown.load(Ordering::Acquire));
+            let (peer, handler) = start_blocked_final_close(&session);
             let mut byte = [0];
             assert!(matches!(attached.read(&mut byte), Err(error) if
                 matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)));
@@ -5308,27 +5439,84 @@ mod control_tests {
                 "op":"ctl", "name":"test", "action":"status"
             }));
             assert_eq!(status["ok"], false);
+            let (server, mut kill_peer) = UnixStream::pair().unwrap();
+            kill_peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let worker_session = Arc::clone(&session);
+            let kill_handler = thread::spawn(move || handle_client(server, worker_session));
+            writeln!(kill_peer, r#"{{"op":"kill","name":"test"}}"#).unwrap();
+            kill_peer.shutdown(Shutdown::Write).unwrap();
+            let mut reply = String::new();
+            BufReader::new(kill_peer).read_line(&mut reply).unwrap();
+            kill_handler.join().unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&reply).unwrap()["ok"], true);
+            assert!(!session.shutdown.load(Ordering::Acquire));
+            assert!(matches!(attached.read(&mut byte), Err(error) if
+                matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)));
 
             if disconnect_requester {
                 drop(peer);
             } else {
-                peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                let mut reply = Vec::new();
-                loop {
-                    let mut chunk = [0; 8192];
-                    let count = peer.read(&mut chunk).unwrap();
-                    assert_ne!(count, 0);
-                    reply.extend_from_slice(&chunk[..count]);
-                    if reply.ends_with(b"\n") { break; }
-                }
-                let start = reply.iter().position(|byte| *byte == b'{').unwrap();
-                assert_eq!(serde_json::from_slice::<serde_json::Value>(&reply[start..]).unwrap()["ok"], true);
+                receive_blocked_close_reply(peer);
             }
             let _ = handler.join().unwrap();
             assert!(session.shutdown.load(Ordering::Acquire));
             attached.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
             assert_eq!(attached.read(&mut byte).unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn recovery_waits_for_last_close_reply_instead_of_emitting_empty_layout() {
+        for disconnect_requester in [false, true] {
+            let session = test_session();
+            let (mut attached, receiver) = add_attached_client(&session);
+            attached.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            let mut stream = lock_state(&session).clients[&1].stream.try_clone().unwrap();
+            let (peer, handler) = start_blocked_final_close(&session);
+            let worker_session = Arc::clone(&session);
+            let (started_tx, started_rx) = mpsc::sync_channel(0);
+            let (finished_tx, finished_rx) = mpsc::sync_channel(1);
+            let recovery = thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let result = write_recovery_snapshot(
+                    &mut stream, &receiver, &worker_session, 1, &AtomicBool::new(true), Vec::new(),
+                );
+                finished_tx.send(result).unwrap();
+            });
+            started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let mut byte = [0];
+            assert!(matches!(attached.read(&mut byte), Err(error) if
+                matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)));
+            assert!(matches!(finished_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            assert!(!session.shutdown.load(Ordering::Acquire));
+
+            if disconnect_requester {
+                drop(peer);
+            } else {
+                receive_blocked_close_reply(peer);
+            }
+            let _ = handler.join().unwrap();
+            finished_rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
+            recovery.join().unwrap();
+            attached.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            assert_eq!(attached.read(&mut byte).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn kill_without_final_close_still_shuts_down() {
+        let session = test_session();
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        let worker_session = Arc::clone(&session);
+        let handler = thread::spawn(move || handle_client(server, worker_session));
+        writeln!(peer, r#"{{"op":"kill","name":"test"}}"#).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        let mut reply = String::new();
+        BufReader::new(peer).read_line(&mut reply).unwrap();
+        handler.join().unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&reply).unwrap()["ok"], true);
+        assert!(session.shutdown.load(Ordering::Acquire));
+        cleanup(&session);
     }
 }
 

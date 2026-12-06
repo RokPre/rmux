@@ -202,18 +202,13 @@ fn run_control_command(
     timeout: Duration,
 ) -> Result<String, ControlError> {
     use std::io::Read;
+    use std::os::fd::AsRawFd;
 
     cancellation.check().map_err(|error|
         ControlError::new(format!("could not send remote control request: {error}"), 1))?;
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()
         .map_err(|error| ControlError::new(format!("could not send remote control request: {error}"), 1))?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = stdout.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes).map(|_| bytes);
-        let _ = sender.send(result);
-    });
+    let mut stdout = child.stdout.take().expect("piped stdout");
     let deadline = Instant::now() + timeout;
     let unknown = |reason: &str, exit_code: u8| {
         ControlError::new(
@@ -221,42 +216,79 @@ fn run_control_command(
             exit_code,
         )
     };
-    let status = loop {
-        if cancellation.is_interrupted() {
-            terminate_child(&mut child);
-            return Err(unknown("interrupted", 1));
-        }
+    let mut status = None;
+    let mut bytes = Vec::new();
+    let mut eof = false;
+    let result = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            Ok(None) => {
-                terminate_child(&mut child);
-                return Err(unknown("ssh transport timed out", 1));
+            Ok(Some(exit)) => status = Some(exit),
+            Ok(None) => {}
+            Err(error) => break Err(unknown(&format!("could not wait for ssh: {error}"), 1)),
+        }
+        let exit_code = status.and_then(|exit: ExitStatus| exit.code())
+            .filter(|code| (1..=255).contains(code)).unwrap_or(1) as u8;
+        if eof && status.is_some() {
+            break Err(unknown("remote reply was lost or incomplete", exit_code));
+        }
+        if cancellation.is_interrupted() {
+            break Err(unknown("interrupted", exit_code));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break Err(unknown("ssh transport timed out", exit_code));
+        }
+        if eof {
+            thread::sleep(remaining.min(Duration::from_millis(20)));
+            continue;
+        }
+        let mut fd = libc::pollfd { fd: stdout.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let wait_ms = remaining.as_millis().clamp(1, 20) as libc::c_int;
+        let ready = unsafe { libc::poll(&mut fd, 1, wait_ms) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
             }
-            Err(error) => {
-                terminate_child(&mut child);
-                return Err(unknown(&format!("could not wait for ssh: {error}"), 1));
+            break Err(unknown(&format!("could not read remote reply: {error}"), exit_code));
+        }
+        if ready == 0 {
+            continue;
+        }
+        let mut chunk = [0; 8192];
+        match stdout.read(&mut chunk) {
+            Ok(0) => eof = true,
+            Ok(count) => {
+                let newline = chunk[..count].iter().position(|byte| *byte == b'\n');
+                let end = newline.map_or(count, |index| index + 1);
+                if bytes.len() + end > 8 * 1024 * 1024 {
+                    break Err(unknown("remote reply was too large", exit_code));
+                }
+                bytes.extend_from_slice(&chunk[..end]);
+                if newline.is_none() {
+                    if bytes.len() == 8 * 1024 * 1024 {
+                        break Err(unknown("remote reply was too large", exit_code));
+                    }
+                    continue;
+                }
+                let reply: crate::control::RemoteControlReply = match serde_json::from_slice(&bytes) {
+                    Ok(reply) => reply,
+                    Err(error) => break Err(unknown(&format!("invalid remote reply: {error}"), exit_code)),
+                };
+                if reply.protocol != 1 {
+                    break Err(unknown("unsupported remote reply protocol", exit_code));
+                }
+                break match (reply.output, reply.error) {
+                    (Some(output), None) => Ok(output),
+                    (None, Some(error)) => Err(ControlError::new(error, 1)),
+                    _ => Err(unknown("invalid remote reply", exit_code)),
+                };
             }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => break Err(unknown(&format!("could not read remote reply: {error}"), exit_code)),
         }
     };
-    let exit_code = status.code().filter(|code| (1..=255).contains(code)).unwrap_or(1) as u8;
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let bytes = receiver.recv_timeout(remaining)
-        .map_err(|_| unknown("remote reply was lost or incomplete", exit_code))?
-        .map_err(|error| unknown(&format!("could not read remote reply: {error}"), exit_code))?;
-    if bytes.len() > 8 * 1024 * 1024 || !bytes.ends_with(b"\n") {
-        return Err(unknown("remote reply was lost, incomplete, or too large", exit_code));
-    }
-    let reply: crate::control::RemoteControlReply = serde_json::from_slice(&bytes)
-        .map_err(|error| unknown(&format!("invalid remote reply ({status}): {error}"), exit_code))?;
-    if reply.protocol != 1 {
-        return Err(unknown("unsupported remote reply protocol", exit_code));
-    }
-    match (reply.output, reply.error) {
-        (Some(output), None) => Ok(output),
-        (None, Some(error)) => Err(ControlError::new(error, 1)),
-        _ => Err(unknown("invalid remote reply", exit_code)),
-    }
+    terminate_child(&mut child);
+    result
 }
 
 /// One authenticated OpenSSH control connection, private to this invocation.
@@ -665,6 +697,80 @@ mod tests {
         let error = super::run_control_command(&mut too_large, &cancellation, timeout).unwrap_err().message;
         assert!(error.contains("could not send remote control request"), "{error}");
         assert!(!error.contains("outcome unknown"), "{error}");
+    }
+
+    #[test]
+    fn control_transport_accepts_complete_reply_before_ssh_exits() {
+        let cancellation = Cancellation { interrupted: Arc::new(AtomicBool::new(false)) };
+        let start = Instant::now();
+        let mut success = Command::new("/bin/sh");
+        success.arg("-c").arg(
+            r#"printf '{"protocol":1,"output":"%s' "$$"; sleep 0.05; printf '","error":null}\n'; exec /bin/sleep 30"#,
+        );
+        let pid: libc::pid_t = super::run_control_command(
+            &mut success, &cancellation, Duration::from_secs(5),
+        ).unwrap().parse().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "ssh process was not reaped");
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+
+        let start = Instant::now();
+        let mut rejected = Command::new("/bin/sh");
+        rejected.arg("-c").arg(
+            r#"printf '{"protocol":1,"output":null,"error":"rejected"}\n'; exec /bin/sleep 30"#,
+        );
+        let error = super::run_control_command(
+            &mut rejected, &cancellation, Duration::from_secs(5),
+        ).unwrap_err();
+        assert_eq!(error.message, "rejected");
+        assert!(start.elapsed() < Duration::from_secs(3));
+
+        let mut exited = Command::new("/bin/sh");
+        exited.arg("-c").arg(r#"printf '{"protocol":1,"output":"ok","error":null}\n'; exit 255"#);
+        assert_eq!(super::run_control_command(
+            &mut exited, &cancellation, Duration::from_secs(2),
+        ).unwrap(), "ok");
+        let mut failed = Command::new("/bin/sh");
+        failed.arg("-c").arg("exit 255");
+        let error = super::run_control_command(
+            &mut failed, &cancellation, Duration::from_secs(2),
+        ).unwrap_err();
+        assert!(error.message.contains("outcome unknown"));
+        assert_eq!(error.exit_code, 255);
+    }
+
+    #[test]
+    fn control_transport_enforces_reply_limit_before_ssh_exits() {
+        let cancellation = Cancellation { interrupted: Arc::new(AtomicBool::new(false)) };
+        let script = r#"
+import sys, time
+prefix = b'{"protocol":1,"output":"'
+suffix = b'","error":null}\n'
+size = int(sys.argv[1])
+sys.stdout.buffer.write(prefix + b'x' * (size - len(prefix) - len(suffix)) + suffix)
+sys.stdout.buffer.flush()
+time.sleep(30)
+"#;
+        for size in [8 * 1024 * 1024, 8 * 1024 * 1024 + 1] {
+            let mut command = Command::new("python3");
+            command.arg("-c").arg(script).arg(size.to_string());
+            let result = super::run_control_command(&mut command, &cancellation, Duration::from_secs(8));
+            if size == 8 * 1024 * 1024 {
+                let output = result.unwrap();
+                assert_eq!(output.len(), size - b"{\"protocol\":1,\"output\":\"".len() - b"\",\"error\":null}\n".len());
+                assert!(output.bytes().all(|byte| byte == b'x'));
+            } else {
+                let error = result.unwrap_err().message;
+                assert!(error.contains("too large") && error.contains("outcome unknown"), "{error}");
+            }
+        }
+
+        let mut incomplete = Command::new("/bin/sh");
+        incomplete.arg("-c").arg(r#"printf '{"protocol":1,"output":"ok","error":null}'; exec /bin/sleep 30"#);
+        let error = super::run_control_command(
+            &mut incomplete, &cancellation, Duration::from_millis(100),
+        ).unwrap_err().message;
+        assert!(error.contains("timed out") && error.contains("outcome unknown"), "{error}");
     }
 
     #[test]

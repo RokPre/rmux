@@ -812,7 +812,7 @@ class Sessions(unittest.TestCase):
         ssh = fake_bin / 'ssh'
         ssh.write_text(
             '#!/usr/bin/env python3\n'
-            'import os, pathlib, sys, time\n'
+            'import os, pathlib, subprocess, sys, time\n'
             'args = sys.argv[1:]\n'
             'if "-M" in args:\n'
             '    pathlib.Path(args[args.index("-S") + 1]).touch()\n'
@@ -821,6 +821,11 @@ class Sessions(unittest.TestCase):
             'with open(os.environ["FAKE_SSH_LOG"], "ab") as log:\n'
             '    log.write(b"call:" + sys.stdin.buffer.read() + b"\\n")\n'
             'if os.environ["FAKE_SSH_MODE"] == "forced": sys.exit(0)\n'
+            'if os.environ["FAKE_SSH_MODE"] == "linger":\n'
+            '    result = subprocess.run(["/bin/sh", "-c", args[-1]], stdout=subprocess.PIPE)\n'
+            '    sys.stdout.buffer.write(result.stdout)\n'
+            '    sys.stdout.buffer.flush()\n'
+            '    time.sleep(30)\n'
             'os.execv("/bin/sh", ["sh", "-c", args[-1]])\n'
         )
         ssh.chmod(0o755)
@@ -859,13 +864,26 @@ class Sessions(unittest.TestCase):
         self.assertEqual(remaining, b'next-session\n')
         self.assertEqual(log.read_bytes(), b'call:\ncall:\n')
 
+        marker = Path(self.tmp.name, 'remote-control-linger-started')
+        start = time.monotonic()
+        lingered, remaining = remote_ctl(
+            'linger', 'new-buffer', '--hidden', '--',
+            '/bin/sh', '-c', 'echo started > "$1"; exec sleep 30', 'sh', str(marker))
+        self.assertEqual((lingered.returncode, lingered.stdout), (0, '3\n'), lingered.stderr)
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(remaining, b'next-session\n')
+        self.wait_for(lambda: marker.exists() and marker.read_text() == 'started\n')
+        layout = json.loads(self.run_rmux('ctl', 'remote-control', 'status', '--json').stdout)['layout']
+        self.assertEqual(layout['buffers'], [1, 2, 3])
+        self.assertEqual(log.read_bytes(), b'call:\ncall:\ncall:\n')
+
         failed, remaining = remote_ctl('run', 'new-buffer', '--hidden', '--',
                                        '/bin/true', 'x' * 80_000, 'y' * 80_000)
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn('could not send remote control request', failed.stderr)
         self.assertNotIn('outcome unknown', failed.stderr)
         self.assertEqual(remaining, b'next-session\n')
-        self.assertEqual(log.read_bytes(), b'call:\ncall:\n')
+        self.assertEqual(log.read_bytes(), b'call:\ncall:\ncall:\n')
 
     def test_ctl_status_reports_shared_layout_and_attachments(self):
         self.env['SHELL'] = '/bin/sh'
