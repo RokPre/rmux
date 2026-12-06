@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Record rmux demos in dedicated i3 workspaces.
-Usage: python3 scripts/demo-rmux.py [--demo full|sessions|vim] [output.gif]
+Usage: python3 scripts/demo-rmux.py [--demo full|sessions|vim|remote] [output.gif]
 
-Requires i3, st, ffmpeg, xclip, and python-xlib with XTEST support. The
-sessions and Vim demos record real terminal output and controls without
-narration. Output files are never overwritten. The script leaves its unique
-session and workspace open; it never kills the session.
+Requires i3, st, ffmpeg, xclip, dunstctl, and python-xlib with XTEST support.
+The sessions, Vim, and remote demos use real terminal output without narration.
+The remote demo connects to pcdc through an SSH-only latency proxy. Output
+files are never overwritten. The script leaves its session and workspace open.
 """
 
 from __future__ import annotations
@@ -19,7 +19,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import time
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -29,6 +31,8 @@ try:
 except ImportError as exc:
     print("demo needs python-xlib with XTEST support", file=sys.stderr)
     raise SystemExit(1) from exc
+
+XK.load_keysym_group("xkb")
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -168,9 +172,9 @@ def launch_client(st: str, rmux: str, args: list[str]) -> int:
     return window
 
 
-def launch_prompt(st: str, rmux: str) -> int:
+def launch_prompt(st: str, rmux: str, ssh_dir: Path | None = None) -> int:
     previous = window_ids()
-    search_path = [str(Path(rmux).parent), os.environ["PATH"]]
+    search_path = ([str(ssh_dir)] if ssh_dir else []) + [str(Path(rmux).parent), os.environ["PATH"]]
     command = shlex.join(
         [
             st,
@@ -179,11 +183,9 @@ def launch_prompt(st: str, rmux: str) -> int:
             "demo-terminal",
             "-e",
             "env",
-            "SHELL=/bin/sh",
-            "ENV=/dev/null",
-            "PS1=demo$ ",
+            *([] if ssh_dir else ["SHELL=/bin/sh", "ENV=/dev/null", "PS1=demo$ "]),
             f"PATH={os.pathsep.join(search_path)}",
-            "/bin/sh",
+            os.environ.get("SHELL", "/bin/sh") if ssh_dir else "/bin/sh",
             "-i",
         ]
     )
@@ -304,6 +306,167 @@ def record_sessions_demo(keyboard: Keyboard, st: str, rmux: str) -> None:
         time.sleep(1.2)
 
 
+def write_delayed_ssh(directory: Path) -> None:
+    ssh = executable("ssh")
+    proxy = shlex.join(
+        [sys.executable, str(ROOT / "scripts/demo-ssh-delay.py"), "%h", "%p",
+         "--delay-ms", "150", "--control", str(directory / "latency-enabled")]
+    )
+    wrapper = directory / "ssh"
+    wrapper.write_text(
+        "#!/bin/sh\nexec " + shlex.quote(ssh) + " -o "
+        + shlex.quote("ProxyCommand=" + proxy) + ' "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o700)
+
+
+def enable_remote_delay(directory: Path) -> None:
+    # Publish the disclosure only after the proxy's control file exists.
+    (directory / "latency-enabled").touch()
+    disclosure = directory / "disclosure-next.txt"
+    disclosure.write_text(
+        "Left: server-confirmed state          Right: local prediction\n"
+        "Delay increased: 150 ms each direction",
+        encoding="utf-8",
+    )
+    disclosure.replace(directory / "disclosure.txt")
+
+
+@contextmanager
+def remote_demo_file():
+    """Create and remove only this demo's remote file."""
+    ssh = executable("ssh")
+    result = subprocess.run(
+        [ssh, "-o", "BatchMode=yes", "pcdc", "mktemp /tmp/rmux-demo-XXXXXXXX"],
+        check=True, capture_output=True, text=True,
+    )
+    path = result.stdout.strip()
+    if not path.startswith("/tmp/rmux-demo-") or "/" in path[len("/tmp/rmux-demo-"):]:
+        raise RuntimeError(f"unexpected remote temporary file path: {path!r}")
+    try:
+        lines = [
+            f"Station {i:03d}  sensor reading normal  "
+            + ("pressure alert requires inspection" if i % 10 == 0 else "telemetry received")
+            for i in range(1, 81)
+        ]
+        subprocess.run(
+            [ssh, "-o", "BatchMode=yes", "pcdc", "cat > " + shlex.quote(path)],
+            input="\n".join(lines) + "\n", text=True, check=True,
+        )
+        yield path
+    finally:
+        subprocess.run(
+            [ssh, "-o", "BatchMode=yes", "pcdc", "rm -f -- " + shlex.quote(path)],
+            check=True,
+        )
+
+def window_processes(window: int) -> list[tuple[int, str]]:
+    """Return processes below an i3 terminal window."""
+    connection = display.Display()
+    try:
+        terminal = connection.create_resource_object("window", window)
+        pid_property = terminal.get_full_property(
+            connection.intern_atom("_NET_WM_PID"), X.AnyPropertyType
+        )
+        if pid_property is None or not len(pid_property.value):
+            raise RuntimeError(f"terminal window {window} has no process ID")
+        root = int(pid_property.value[0])
+    finally:
+        connection.close()
+    result = subprocess.run(
+        ["ps", "-eo", "pid=,ppid=,comm="], check=True, capture_output=True, text=True
+    )
+    processes = []
+    for line in result.stdout.splitlines():
+        pid, parent, command = line.split(None, 2)
+        processes.append((int(pid), int(parent), command))
+    descendants = {root}
+    while True:
+        children = {pid for pid, parent, _ in processes if parent in descendants}
+        if children <= descendants:
+            break
+        descendants.update(children)
+    return [(pid, command) for pid, _, command in processes if pid in descendants]
+
+
+def wait_for_remote_client(window: int) -> None:
+    """Wait for rmux to connect and put its terminal into raw mode."""
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        for pid, command in window_processes(window):
+            if command != "rmux":
+                continue
+            try:
+                fd = os.open(f"/proc/{pid}/fd/0", os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+                try:
+                    flags = termios.tcgetattr(fd)[3]
+                finally:
+                    os.close(fd)
+                if not flags & (termios.ICANON | termios.ECHO):
+                    return
+            except (OSError, termios.error):
+                pass
+        time.sleep(0.1)
+    raise RuntimeError("timed out waiting for the remote rmux client to attach")
+
+
+def wait_for_remote_listing(window: int) -> None:
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if not any(command == "rmux" for _, command in window_processes(window)):
+            return
+        time.sleep(0.1)
+    raise RuntimeError("timed out waiting for rmux ls pcdc")
+
+
+
+def record_remote_demo(
+    keyboard: Keyboard, st: str, rmux: str, ssh_dir: Path, remote_file: str
+) -> None:
+    # Both SSH streams start without delay; enable it only after the second attaches.
+    run_i3("split h")
+    second = launch_prompt(st, rmux, ssh_dir)
+    zoom_st(keyboard)
+    execute_visible(keyboard, "rmux ls pcdc")
+    wait_for_remote_listing(second)
+    execute_visible(keyboard, f"rmux attach pcdc:{SESSION}")
+    wait_for_remote_client(second)
+    time.sleep(1.0)
+    enable_remote_delay(ssh_dir)
+    time.sleep(0.8)
+    execute_visible(keyboard, f"cat {remote_file}")
+    time.sleep(1.5)
+    rename_buffer(keyboard, "telemetry")
+    keyboard.chord(("Control_L",), "t")
+    time.sleep(0.8)
+    execute_visible(keyboard, f"cat {remote_file}")
+    rename_buffer(keyboard, "stations")
+    time.sleep(1.0)
+    keyboard.chord(("Alt_L",), "Escape")
+    time.sleep(1.0)
+    for _ in range(3):
+        keyboard.chord(("Alt_L",), "d")
+        time.sleep(0.8)
+    for _ in range(2):
+        keyboard.chord(("Alt_L",), "f")
+        time.sleep(0.8)
+    for key in ("k", "k", "k", "l", "l", "l"):
+        keyboard.tap(key)
+        time.sleep(0.35)
+    keyboard.tap("v")
+    for key in ("l", "l", "l", "j", "j", "l"):
+        keyboard.tap(key)
+        time.sleep(0.35)
+    time.sleep(1.2)
+    keyboard.tap("Escape")
+    keyboard.chord(("Control_L",), "f")
+    keyboard.type_demo_text("pressure")
+    keyboard.tap("Return")
+    time.sleep(1.5)
+    keyboard.tap("Escape")
+
+
 
 def write_demo_shell(path: Path) -> None:
     path.write_text(
@@ -351,8 +514,19 @@ def export_gif(capture: Path, output: Path) -> None:
     )
 
 def start_recording(
-    rect: dict[str, int], width: int, height: int, capture: Path
+    rect: dict[str, int], width: int, height: int, capture: Path,
+    disclosure: Path | None = None,
 ) -> subprocess.Popen:
+    filters = []
+    if disclosure is not None:
+        # Reload at capture time, so the annotation follows the actual switch
+        # and is accelerated together with the video during GIF export.
+        filters = [
+            "-vf",
+            "drawtext=textfile=disclosure.txt:reload=1:expansion=none:"
+            "fontcolor=white:borderw=3:bordercolor=black:fontsize=w/65:"
+            "x=(w-text_w)/2:y=8:line_spacing=4",
+        ]
     return subprocess.Popen(
         [
             "ffmpeg",
@@ -369,6 +543,7 @@ def start_recording(
             f"{width}x{height}",
             "-i",
             f"{os.environ['DISPLAY']}+{rect['x']},{rect['y']}",
+            *filters,
             "-c:v",
             "libx264",
             "-preset",
@@ -379,6 +554,7 @@ def start_recording(
             "yuv420p",
             str(capture),
         ],
+        cwd=disclosure.parent if disclosure is not None else None,
         stdin=subprocess.DEVNULL,
     )
 
@@ -441,18 +617,22 @@ class Keyboard:
 
     def type_demo_text(self, text: str) -> None:
         key_names = {
-            "/": "slash",
+            " ": "space",
+            "'": "apostrophe",
+            "$": "dollar",
+            "-": "minus",
             ".": "period",
+            "/": "slash",
+            ":": "colon",
+            "|": "bar",
+            "=": "equal",
         }
         for character in text:
             if character in key_names:
                 name = key_names[character]
-            elif character == " ":
-                name = "space"
-            elif character == "-":
-                name = "minus"
             elif character.isascii() and (
-                "a" <= character <= "z" or "0" <= character <= "9"
+                "a" <= character <= "z" or "A" <= character <= "Z"
+                or "0" <= character <= "9"
             ):
                 name = character
             else:
@@ -467,7 +647,13 @@ class Keyboard:
                 raise RuntimeError(
                     f"no keysym mapping for {name!r} at keycode {code}"
                 ) from exc
-            modifiers = ("Shift_L",) if level % 2 else ()
+            # X11 core mapping exposes group 1 levels 3/4 at indices 4/5.
+            if level not in (0, 1, 4, 5):
+                raise RuntimeError(f"unsupported keyboard group for {name!r}")
+            modifiers = (
+                (("ISO_Level3_Shift",) if level >= 4 else ())
+                + (("Shift_L",) if level % 2 else ())
+            )
             self.tap(name, delay=0.06, modifiers=modifiers)
 
     def close(self) -> None:
@@ -512,10 +698,37 @@ def stop_recording(process: subprocess.Popen | None) -> None:
     if status not in (0, 255):
         raise RuntimeError(f"ffmpeg recording failed with exit status {status}")
 
+@contextmanager
+def suppress_notifications():
+    dunstctl = executable("dunstctl")
+    result = subprocess.run(
+        [dunstctl, "is-paused"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    if result not in ("true", "false"):
+        raise RuntimeError(f"unexpected dunst pause state: {result!r}")
+    was_paused = result == "true"
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def interrupt(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        if not was_paused:
+            subprocess.run([dunstctl, "set-paused", "true"], check=True)
+        yield
+    finally:
+        try:
+            if not was_paused:
+                subprocess.run([dunstctl, "set-paused", "false"], check=True)
+        finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Record an rmux terminal demo")
-    parser.add_argument("--demo", choices=("full", "sessions", "vim"), default="full")
+    parser.add_argument("--demo", choices=("full", "sessions", "vim", "remote"), default="full")
     parser.add_argument("output", nargs="?", help="GIF output path")
     args = parser.parse_args()
     if not os.environ.get("DISPLAY"):
@@ -548,19 +761,35 @@ def main() -> int:
 
     recorder: subprocess.Popen | None = None
     output_focused = False
+    notifications = suppress_notifications()
+    notifications_entered = False
+    resources = ExitStack()
     try:
+        remote_file = resources.enter_context(remote_demo_file()) if args.demo == "remote" else ""
+        notifications.__enter__()
+        notifications_entered = True
         run_i3(f"focus output {demo_output_name}")
         output_focused = True
         run_i3(f"workspace {WORKSPACE}")
         time.sleep(0.7)
         rect = capture_rect(demo_output["rect"], screen.width_in_pixels, screen.height_in_pixels)
         width, height = rect["width"], rect["height"]
-        if args.demo == "sessions":
-            recorder = start_recording(rect, width, height, capture)
+        if args.demo in ("sessions", "remote"):
+            disclosure = None
+            if args.demo == "remote":
+                directory = Path(temporary.name)
+                write_delayed_ssh(directory)
+                disclosure = directory / "disclosure.txt"
+                disclosure.write_text("", encoding="utf-8")
+            recorder = start_recording(rect, width, height, capture, disclosure)
             time.sleep(0.7)
-            first = launch_prompt(st, rmux)
+            first = launch_prompt(st, rmux, Path(temporary.name) if args.demo == "remote" else None)
             zoom_st(keyboard)
-            execute_visible(keyboard, f"rmux new {SESSION}")
+            target = f"pcdc:{SESSION}" if args.demo == "remote" else SESSION
+            command = f"rmux new {target}"
+            execute_visible(keyboard, command)
+            if args.demo == "remote":
+                wait_for_remote_client(first)
         else:
             write_demo_shell(shell_script)
             first = launch_client(
@@ -569,6 +798,17 @@ def main() -> int:
             zoom_st(keyboard)
             recorder = start_recording(rect, width, height, capture)
         time.sleep(1.0)
+        if args.demo == "remote":
+            record_remote_demo(keyboard, st, rmux, Path(temporary.name), remote_file)
+            stop_recording(recorder)
+            recorder = None
+            export_gif(capture, output)
+            print(f"GIF: {output}")
+            print(f"Remote session: pcdc:{SESSION}")
+            print(f"Demo workspace: {WORKSPACE}")
+            print(f"Reattach with: {rmux} attach pcdc:{SESSION}")
+            print("The demo clients and remote session are left open for inspection.")
+            return 0
         if args.demo == "sessions":
             record_sessions_demo(keyboard, st, rmux)
             stop_recording(recorder)
@@ -751,8 +991,15 @@ def main() -> int:
                         run_i3(f"workspace {previous_output_workspace}")
                     run_i3(f"workspace {old_workspace}")
             finally:
-                keyboard.close()
-                temporary.cleanup()
+                try:
+                    resources.close()
+                finally:
+                    try:
+                        keyboard.close()
+                        temporary.cleanup()
+                    finally:
+                        if notifications_entered:
+                            notifications.__exit__(None, None, None)
 
     print(f"GIF: {output}")
     print(f"Demo session: {SESSION}")

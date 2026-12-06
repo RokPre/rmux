@@ -1,7 +1,16 @@
 # rmux
 
+**Sessions and layout:** Create a session, manage buffers and split windows, and attach a second terminal to the same session.
+
 ![rmux sessions and layout demo: create and attach a session, manage buffers, and split windows](docs/rmux-sessions.gif)
+
+**Vim mode:** Navigate and scroll through terminal output, select text, and search for matches.
+
 ![rmux Vim mode demo: move through terminal history, scroll, select text, and navigate search matches](docs/rmux-vim.gif)
+
+**Remote sessions:** Create and attach a session over SSH. After both clients attach, the demo adds latency to show local Vim-mode prediction ahead of server-confirmed updates.
+
+![rmux remote demo: create, list, and attach an SSH session, with Vim-mode prediction under artificial latency](docs/rmux-remote.gif)
 
 rmux keeps named terminal sessions running independently of the terminal windows attached to them. Each session has one shared split layout and one or more independently running buffers.
 

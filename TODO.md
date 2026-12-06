@@ -3,21 +3,6 @@
 - [ ] TODO: Revisit headless session input when a concrete need arises [headless_session_input](#headless_session_input)
 - [ ] TODO: Add configurable per-window borders and gaps [window_borders](#window_borders)
 - [ ] TODO: Polish the rmux demo as features evolve [demo_polish](#demo_polish)
-- [ ] TODO: Deliver three focused README demos [demo_three_gifs](#demo_three_gifs)
-  - [x] TODO: Deliver sessions and layout GIF [demo_sessions_composite](#demo_sessions_composite)
-    - [x] TODO: Implement sessions and layout demo [demo_sessions_molecule](#demo_sessions_molecule)
-      - [x] TODO: Adapt recording script for separate GIFs [demo_recorder](#demo_recorder)
-      - [x] TODO: Record sessions and layout demo [demo_local](#demo_local)
-      - [x] TODO: Integrate and verify sessions GIF [demo_sessions_readme](#demo_sessions_readme)
-  - [x] TODO: Deliver Vim mode GIF [demo_vim_composite](#demo_vim_composite)
-    - [x] TODO: Implement Vim mode demo [demo_vim_molecule](#demo_vim_molecule)
-      - [x] TODO: Record Vim mode demo [demo_vim](#demo_vim)
-      - [x] TODO: Integrate and verify Vim GIF [demo_vim_readme](#demo_vim_readme)
-  - [ ] TODO: Deliver remote sessions GIF [demo_remote_composite](#demo_remote_composite)
-    - [ ] TODO: Implement remote sessions and prediction demo [demo_remote_molecule](#demo_remote_molecule)
-      - [ ] TODO: Verify remote latency setup [demo_remote_latency](#demo_remote_latency)
-      - [ ] TODO: Record remote session and prediction demo [demo_remote](#demo_remote)
-      - [ ] TODO: Integrate and verify remote GIF [demo_remote_readme](#demo_remote_readme)
 
 ## headless_session_input
 
@@ -37,131 +22,6 @@ Add optional individual borders around rmux windows, with configurable character
 - Scope: local
 
 Revisit the embedded rmux GIF or video as the project grows. Improve pacing and narration, choose a clear feature order, make the presentation more colorful and engaging, remove redundant actions, and include useful new features as they arrive.
-
-## demo_three_gifs
-
-- Role: material
-- Scope: coordinated
-- Difficulty: 4 kyu
-- Uncertainty: high
-- Children: demo_sessions_composite & demo_vim_composite & demo_remote_composite
-
-Develop the three independently reviewable GIFs in a worktree and merge them together. Preserve existing sessions and avoid system-wide network changes.
-
-## demo_sessions_composite
-
-- Role: composite
-- Scope: coordinated
-- Difficulty: 5 kyu
-- Uncertainty: low
-- Children: demo_sessions_molecule
-
-One coherent commit adapting the shared recorder and adding the sessions and layout GIF to the README. Establishes the recording workflow for the other GIFs.
-
-## demo_sessions_molecule
-
-- Role: molecule
-- Scope: coordinated
-- Difficulty: 5 kyu
-- Uncertainty: low
-- Children: demo_recorder & demo_local & demo_sessions_readme
-
-Adapt the recorder, capture the local sessions and layout sequence, integrate it in the README, and verify it visually. This is the first recording unit and establishes reusable recording behavior.
-
-## demo_recorder
-
-- Role: atomic
-
-Refactor the existing recorder to capture and export independently selectable demos using its existing X11 and i3 workflow; retain safe output and workspace handling.
-
-## demo_local
-
-- Role: atomic
-- Dependency: demo_recorder
-
-Show session creation, buffer creation and renaming, window splits, session listing and attachment, and scrolling in a clear sequence.
-
-## demo_sessions_readme
-
-- Role: atomic
-- Dependency: demo_local
-
-Add the sessions GIF to the README and inspect the recording for legibility, requested behavior, and a working asset link.
-
-## demo_vim_composite
-
-- Role: composite
-- Scope: coordinated
-- Difficulty: 5 kyu
-- Uncertainty: low
-- Dependency: demo_sessions_composite
-- Children: demo_vim_molecule
-
-One coherent commit adding the Vim mode recording and README integration; depends on the shared recording workflow.
-
-## demo_vim_molecule
-
-- Role: molecule
-- Scope: coordinated
-- Difficulty: 5 kyu
-- Uncertainty: low
-- Children: demo_vim & demo_vim_readme
-
-Record and integrate a focused Vim mode demonstration using the established recorder; inspect the result and README link.
-
-## demo_vim
-
-- Role: atomic
-
-Show hjkl motion, scrolling, visual selection, and search with readable content and pacing.
-
-## demo_vim_readme
-
-- Role: atomic
-- Dependency: demo_vim
-
-Add the Vim GIF to the README and inspect the recording for legibility, requested behavior, and a working asset link.
-
-## demo_remote_composite
-
-- Role: composite
-- Scope: coordinated
-- Difficulty: 4 kyu
-- Uncertainty: high
-- Dependency: demo_sessions_composite
-- Children: demo_remote_molecule
-
-One coherent commit adding the remote SSH and prediction recording and README integration. Depends on the established recorder and access to pcdc.
-
-## demo_remote_molecule
-
-- Role: molecule
-- Scope: coordinated
-- Difficulty: 4 kyu
-- Uncertainty: high
-- Children: demo_remote_latency & demo_remote & demo_remote_readme
-
-Verify the actual SSH and latency setup, record the remote session lifecycle and prediction, and integrate and inspect the GIF. Avoid changes to system-wide networking.
-
-## demo_remote_latency
-
-- Role: atomic
-
-Identify and test an isolated delay mechanism on the real SSH path to pcdc, with compatible rmux binaries and a fresh uniquely named session. Confirm cleanup does not affect existing sessions or network settings.
-
-## demo_remote
-
-- Role: atomic
-- Dependency: demo_remote_latency
-
-Show creation and listing of a real session on pcdc, attach two clients to it, and demonstrate supported Vim-mode prediction under an artificial delay.
-
-## demo_remote_readme
-
-- Role: atomic
-- Dependency: demo_remote
-
-Add the remote GIF to the README and inspect the recording for legibility, actual SSH behavior, visible prediction under delay, and a working asset link.
 
 # DONEs
 
@@ -549,6 +409,21 @@ Add the remote GIF to the README and inspect the recording for legibility, actua
       - [x] DONE: Verify remote prediction and PTY input [remote_pty_verification](#remote_pty_verification)
       - [x] DONE: Run final prediction acceptance checks [final_prediction_check](#final_prediction_check)
     - [x] DONE: Compose reviewed prediction changes [feedback_compose](#feedback_compose)
+- [x] DONE: Deliver three focused README demos [demo_three_gifs](#demo_three_gifs)
+  - [x] DONE: Deliver sessions and layout GIF [demo_sessions_composite](#demo_sessions_composite)
+    - [x] DONE: Implement sessions and layout demo [demo_sessions_molecule](#demo_sessions_molecule)
+      - [x] DONE: Adapt recording script for separate GIFs [demo_recorder](#demo_recorder)
+      - [x] DONE: Record sessions and layout demo [demo_local](#demo_local)
+      - [x] DONE: Integrate and verify sessions GIF [demo_sessions_readme](#demo_sessions_readme)
+  - [x] DONE: Deliver Vim mode GIF [demo_vim_composite](#demo_vim_composite)
+    - [x] DONE: Implement Vim mode demo [demo_vim_molecule](#demo_vim_molecule)
+      - [x] DONE: Record Vim mode demo [demo_vim](#demo_vim)
+      - [x] DONE: Integrate and verify Vim GIF [demo_vim_readme](#demo_vim_readme)
+  - [x] DONE: Deliver remote sessions GIF [demo_remote_composite](#demo_remote_composite)
+    - [x] DONE: Implement remote sessions and prediction demo [demo_remote_molecule](#demo_remote_molecule)
+      - [x] DONE: Verify remote latency setup [demo_remote_latency](#demo_remote_latency)
+      - [x] DONE: Record remote session and prediction demo [demo_remote](#demo_remote)
+      - [x] DONE: Integrate and verify remote GIF [demo_remote_readme](#demo_remote_readme)
 ## rmux
 
 - Role: material
@@ -3250,4 +3125,129 @@ Added a gated OSC-title history regression and an opt-in st -V test with an inte
 - Dependency: history_prediction_recovery
 
 An isolated real st -V interactive Bash test passed with gated ACKs for historical hjkl/gh/gl, Alt-F/Alt-D and search, checking exact movement and exactly-once input. Repeat after remaining changes as part of final acceptance.
+
+## demo_three_gifs
+
+- Role: material
+- Scope: coordinated
+- Difficulty: 4 kyu
+- Uncertainty: high
+- Children: demo_sessions_composite & demo_vim_composite & demo_remote_composite
+
+Develop the three independently reviewable GIFs in a worktree and merge them together. Preserve existing sessions and avoid system-wide network changes.
+
+## demo_sessions_composite
+
+- Role: composite
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Uncertainty: low
+- Children: demo_sessions_molecule
+
+One coherent commit adapting the shared recorder and adding the sessions and layout GIF to the README. Establishes the recording workflow for the other GIFs.
+
+## demo_sessions_molecule
+
+- Role: molecule
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Uncertainty: low
+- Children: demo_recorder & demo_local & demo_sessions_readme
+
+Adapt the recorder, capture the local sessions and layout sequence, integrate it in the README, and verify it visually. This is the first recording unit and establishes reusable recording behavior.
+
+## demo_recorder
+
+- Role: atomic
+
+Refactor the existing recorder to capture and export independently selectable demos using its existing X11 and i3 workflow; retain safe output and workspace handling.
+
+## demo_local
+
+- Role: atomic
+- Dependency: demo_recorder
+
+Show session creation, buffer creation and renaming, window splits, session listing and attachment, and scrolling in a clear sequence.
+
+## demo_sessions_readme
+
+- Role: atomic
+- Dependency: demo_local
+
+Add the sessions GIF to the README and inspect the recording for legibility, requested behavior, and a working asset link.
+
+## demo_vim_composite
+
+- Role: composite
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Uncertainty: low
+- Dependency: demo_sessions_composite
+- Children: demo_vim_molecule
+
+One coherent commit adding the Vim mode recording and README integration; depends on the shared recording workflow.
+
+## demo_vim_molecule
+
+- Role: molecule
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Uncertainty: low
+- Children: demo_vim & demo_vim_readme
+
+Record and integrate a focused Vim mode demonstration using the established recorder; inspect the result and README link.
+
+## demo_vim
+
+- Role: atomic
+
+Show hjkl motion, scrolling, visual selection, and search with readable content and pacing.
+
+## demo_vim_readme
+
+- Role: atomic
+- Dependency: demo_vim
+
+Add the Vim GIF to the README and inspect the recording for legibility, requested behavior, and a working asset link.
+
+## demo_remote_composite
+
+- Role: composite
+- Scope: coordinated
+- Difficulty: 4 kyu
+- Uncertainty: high
+- Dependency: demo_sessions_composite
+- Children: demo_remote_molecule
+
+One coherent commit adding the remote SSH and prediction recording and README integration. Depends on the established recorder and access to pcdc.
+
+## demo_remote_molecule
+
+- Role: molecule
+- Scope: coordinated
+- Difficulty: 4 kyu
+- Uncertainty: high
+- Children: demo_remote_latency & demo_remote & demo_remote_readme
+
+Verify the actual SSH and latency setup, record the remote session lifecycle and prediction, and integrate and inspect the GIF. Avoid changes to system-wide networking.
+
+## demo_remote_latency
+
+- Role: atomic
+
+Identify and test an isolated delay mechanism on the real SSH path to pcdc, with compatible rmux binaries and a fresh uniquely named session. Confirm cleanup does not affect existing sessions or network settings.
+
+## demo_remote
+
+- Role: atomic
+- Dependency: demo_remote_latency
+
+Show creation and listing of a real session on pcdc, attach two clients to it, and demonstrate supported Vim-mode prediction under an artificial delay.
+
+## demo_remote_readme
+
+- Role: atomic
+- Dependency: demo_remote
+
+Add the remote GIF to the README and inspect the recording for legibility, actual SSH behavior, visible prediction under delay, and a working asset link.
 
