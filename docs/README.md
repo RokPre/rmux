@@ -7,6 +7,7 @@ rmux keeps named terminal sessions running independently of the terminal windows
 - [Terms](#terms)
 - [Install and start](#install-and-start)
 - [Remote sessions](#remote-sessions)
+- [Controlling sessions](#controlling-sessions)
 - [Keyboard controls](#keyboard-controls)
 - [Vim navigation and selection](#vim-navigation-and-selection)
 - [Lifetimes](#lifetimes)
@@ -58,7 +59,7 @@ Without a host prefix, session commands operate locally. `ls` without an argumen
 
 ## Remote sessions
 
-Remote sessions use the system `ssh` command and your OpenSSH configuration, identities/agent, authentication, port, and proxy or jump-host settings. Install a compatible `rmux` executable on both the local and remote hosts; the remote executable must be available as `rmux` in the SSH command's `PATH`. The SSH server must allow Unix-domain socket (StreamLocal) forwarding.
+Remote sessions use the system `ssh` command and your OpenSSH configuration, identities/agent, authentication, port, and proxy or jump-host settings. Install a compatible `rmux` executable on both the local and remote hosts; the remote executable must be available as `rmux` in the SSH command's `PATH`. Commands that attach require the SSH server to allow Unix-domain socket (StreamLocal) forwarding; remote `ctl` does not.
 
 The remote `rmux` server and its buffers run on the remote host. The local rmux client renders the terminal UI and handles local clipboard yanks (which require local `xclip` as described above). `--cwd` is a remote directory, and the command following `--` runs remotely with its arguments.
 
@@ -74,6 +75,57 @@ bash scripts/test-remote-ssh.sh
 ```
 
 The script uses `target/debug/rmux` by default and starts its SSH fixture inside isolated user, mount, network, and PID namespaces; it does not connect to a configured remote host. It requires the namespace and SSH test tools listed by the script. Use `RMUX_BIN` to select a different local test binary, or set `RMUX_REMOTE_PATH` to the directory containing the `rmux` executable visible inside the fixture, for example `RMUX_REMOTE_PATH=/path/to/bin bash scripts/test-remote-ssh.sh`.
+
+## Controlling sessions
+
+`rmux ctl SESSION ACTION [ARGS...]` controls an existing local session without attaching. Use `HOST:SESSION` to control a session on an SSH host; the session must already exist there. A failed remote request never falls back to a local session. Remote `ctl` runs a helper without a TTY, and the helper opens the session socket on the remote host. The remote executable must be available as `rmux` in the SSH command's `PATH`. Arguments, including spaces and shell metacharacters, are encoded using POSIX-style shell quoting, which the remote command shell must honor. Programs and working directories specified for a remote session are on the remote host.
+
+Control requests work with attached or detached sessions and do not count as attachments. IDs are positive integers local to the session. An omitted optional `--window` targets the server's currently focused rmux window, not a particular terminal client. Use `status` to discover IDs.
+
+```text
+rmux ctl SESSION|HOST:SESSION status [--json]
+rmux ctl SESSION|HOST:SESSION new-buffer [--name NAME] [--cwd DIR] [--window ID | --hidden] [-- PROGRAM ARG...]
+rmux ctl SESSION|HOST:SESSION show-buffer --buffer ID [--window ID]
+rmux ctl SESSION|HOST:SESSION rename-buffer --buffer ID NAME
+rmux ctl SESSION|HOST:SESSION move-buffer --buffer ID left|right [COUNT]
+rmux ctl SESSION|HOST:SESSION split-vertical [--window ID] [--buffer ID]
+rmux ctl SESSION|HOST:SESSION split-horizontal [--window ID] [--buffer ID]
+rmux ctl SESSION|HOST:SESSION focus-window --window ID
+rmux ctl SESSION|HOST:SESSION move-window [--window ID] left|right|up|down
+rmux ctl SESSION|HOST:SESSION resize-window [--window ID] left|right|up|down [--step N]
+rmux ctl SESSION|HOST:SESSION equalize-windows
+rmux ctl SESSION|HOST:SESSION close-window --window ID [ID ...] [--window ID [ID ...] ...]
+rmux ctl SESSION|HOST:SESSION close-buffer SELECTOR [SELECTOR ...]
+```
+
+For `close-buffer`, each `SELECTOR` is `--buffer ID [ID ...]`, `--name NAME [NAME ...]`, or `--name=NAME`. Selector groups may be repeated and interleaved. Use `--name=NAME` for a literal label equal to `--buffer` or `--name`, or beginning with `--name=`; shell quoting alone does not prevent these from being parsed as options. For example, `--name=--buffer` selects the label `--buffer`, and `--name=--name=literal` selects `--name=literal`.
+
+`status` prints the session name, attached-client count, ordered buffer IDs and display names (including hidden buffers), split tree and ratios, window-to-buffer assignments, focused window, and active buffer. `status --json` prints the same snapshot as one JSON object: `session`, `attached_clients`, and `layout`, with `tree`, `focused_window`, `active_buffer`, ordered `buffers`, and `buffer_names` keyed by ID. Tree nodes have `kind` `window` with `id` and `buffer`, or `kind` `split` with `axis`, `ratio`, `first`, and `second`. A split ratio is the first child's percentage. The active buffer may be null.
+
+- `new-buffer` starts an interactive shell by default, in the session's starting directory unless `--cwd` is given. A relative `--cwd` is resolved against the session's starting directory, not the caller's working directory. An omitted or empty `--name` uses the numeric ID as the label. `-- PROGRAM ARG...` starts that program instead. It displays the new buffer in the focused window by default; `--window` selects another window and `--hidden` leaves it undisplayed. Neither changes focus, and the previous buffer keeps running. Success confirms startup, not program completion.
+- `show-buffer` changes only the selected window's displayed buffer; it starts and stops no processes. `rename-buffer` changes the label without changing the ID; pass `''` to restore the numeric label. Names must be UTF-8 and cannot contain control characters.
+- `move-buffer` reorders the buffer line without changing window assignments. `COUNT` defaults to 1; a positive count stops at the edge but fails if already there. `0` moves all the way to the edge and succeeds even if already there.
+- `split-vertical` creates a right-hand window; `split-horizontal` creates a lower window. Both split the target in half, focus the new window, and show the original buffer unless `--buffer` selects another existing buffer. `focus-window` changes the shared focus for all clients and the next attachment.
+- `move-window` swaps with the neighbor in the given direction using the keyboard neighbor rule, preserving window IDs and buffer assignments; it fails if there is no neighbor. `resize-window` moves the nearest matching divider in the requested direction by up to `N` percentage points (default 5, range 1–50), stopping at a ratio of 1% or 99%. It fails if there is no matching divider or that divider is already at the bound; it does not try an outer divider. `equalize-windows` rebalances areas while preserving window order, assignments, and focus.
+- `close-window` validates all IDs before changing the layout, deduplicates them, and refuses to close every window. Buffers keep running. If focus is closed, focus moves to the next surviving window in layout order, or the previous one if there is no next one.
+- `close-buffer` resolves all IDs and names before changing anything, rejects missing or ambiguous names, reports matching IDs for an ambiguous name, and deduplicates resolved IDs. It forcefully stops the selected programs, sending `SIGKILL` to their process groups where possible; unsaved work can be lost. Affected windows show the next surviving buffer, wrapping in buffer-line order. When closing all buffers, the server attempts to send the success reply before disconnecting clients and shutting down; shutdown proceeds even if the reply cannot be sent.
+
+`new-buffer` prints the new buffer ID alone, and either split command prints the new window ID alone. Other changes print nothing on success. A successful request exits 0 only after the server confirms it; errors go to stderr with a nonzero exit status. A busy-layout rejection means the mutation was not applied. If a usable reply is lost after sending a request, the outcome is unknown: the mutation may have applied, and rmux does not retry. Inspect `status` before deciding what to do next, although it may fail after an uncertain final-buffer close because the session is shutting down or gone. For remote requests, a valid acknowledgement takes precedence over SSH's exit status; an SSH exit status of 0 alone does not confirm success. `new-buffer`, `rename-buffer`, and the split commands also reject changes that would exceed client layout limits. `ctl` does not send input to a program already running in a buffer.
+
+For example:
+
+```sh
+rmux ctl work status --json
+rmux ctl work new-buffer --name logs --hidden --cwd /var/log -- tail -f 'app log'
+rmux ctl work split-vertical --window 1 --buffer 2
+rmux ctl work close-window --window 2 3
+rmux ctl work close-buffer --name logs
+rmux ctl work close-buffer --buffer 2 --name logs --buffer 3 --name=--buffer
+rmux ctl user@host:work new-buffer --name 'remote logs' --hidden -- tail -f '/tmp/app log'
+rmux ctl user@host:work status
+```
+
+These examples are independent, not a sequence to run as written. Obtain the actual IDs and labels from the target session's status or from the creation commands. Closing a window only removes a view; closing a buffer stops its program.
 
 ## Keyboard controls
 

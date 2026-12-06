@@ -465,6 +465,116 @@ class RemoteSessions(unittest.TestCase):
                       'remote detachment was not counted')
         self.assertEqual(remote_status()['layout'], attached['layout'])
 
+    def test_remote_ctl_actions_preserve_arguments_and_apply_batches_atomically(self):
+        name = self.session_name('ctl-actions')
+        self.assertNotIn(name, self.remote_ls())
+        remote = f'{TARGET}:{name}'
+        process, terminal = self.start_pty('new', remote, '--', 'sh', '-c', 'exec sleep 180')
+        self.drain_pty(terminal)
+        self.remote_names.add(name)
+        self.wait_for(lambda: name in self.remote_ls(), 'remote control session did not start')
+
+        def layout():
+            return json.loads(self.run_rmux('ctl', remote, 'status', '--json').stdout)['layout']
+
+        cwd = self.root / 'cwd ; literal'
+        cwd.mkdir()
+        marker = self.root / 'control argv.json'
+        sentinel = self.root / 'control injection'
+        arguments = ['space value', 'semi;colon', f'$(touch {sentinel})', 'quote\'"', '雪']
+        label = "remote 雪 ' ; literal"
+        script = ('import json,os,sys,time; '
+                  'open(sys.argv[1],"w").write(json.dumps([os.getcwd(),*sys.argv[2:]])); '
+                  'time.sleep(180)')
+        created = self.run_rmux('ctl', remote, 'new-buffer', '--hidden', '--name', label,
+                                '--cwd', cwd, '--', 'python3', '-c', script, marker, *arguments)
+        self.assertEqual(created.stdout, '2\n')
+        self.wait_for(lambda: marker.is_file() and marker.stat().st_size > 0,
+                      'remote control command did not write its arguments')
+        self.assertEqual(json.loads(marker.read_text()), [str(cwd), *arguments])
+        self.assertFalse(sentinel.exists())
+        self.assertEqual(layout()['tree'], {'kind': 'window', 'id': 1, 'buffer': 1})
+
+        self.run_rmux('ctl', remote, 'move-buffer', '--buffer', '2', 'left', '0')
+        self.assertEqual(layout()['buffers'], [2, 1])
+        renamed = "renamed ' 雪"
+        self.run_rmux('ctl', remote, 'rename-buffer', '--buffer', '2', renamed)
+        self.run_rmux('ctl', remote, 'show-buffer', '--buffer', '2')
+        self.assertEqual(self.run_rmux('ctl', remote, 'split-vertical', '--buffer', '1').stdout,
+                         '2\n')
+        self.assertEqual(self.run_rmux('ctl', remote, 'split-horizontal', '--window', '2',
+                                       '--buffer', '2').stdout, '3\n')
+        self.run_rmux('ctl', remote, 'focus-window', '--window', '1')
+        self.run_rmux('ctl', remote, 'resize-window', '--window', '1', 'right', '--step', '20')
+        self.assertEqual(layout()['tree']['ratio'], 70)
+        self.run_rmux('ctl', remote, 'equalize-windows')
+        balanced = layout()
+        self.assertEqual((balanced['tree']['ratio'], balanced['tree']['second']['ratio']), (33, 50))
+        self.run_rmux('ctl', remote, 'move-window', '--window', '1', 'right')
+        moved = layout()
+        self.assertNotEqual(moved['tree'], balanced['tree'])
+        self.assertEqual(moved['buffer_names']['2'], renamed)
+
+        failed = self.run_rmux('ctl', remote, 'close-window', '--window', '2', '999', check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(failed.stdout, '')
+        self.assertTrue(failed.stderr)
+        self.assertNotIn('outcome unknown', failed.stderr)
+        self.assertEqual(layout(), moved)
+        self.run_rmux('ctl', remote, 'close-window', '--window', '2', '3', '--window', '2')
+        self.assertEqual(layout()['tree'], {'kind': 'window', 'id': 1, 'buffer': 2})
+        self.run_rmux('ctl', remote, 'close-buffer', '--name', renamed)
+        self.assertEqual(layout()['buffers'], [1])
+        closed = self.run_rmux('ctl', remote, 'close-buffer', '--buffer', '1')
+        self.assertEqual((closed.returncode, closed.stdout), (0, ''))
+        self.wait_for(lambda: name not in self.remote_ls(), 'last remote buffer did not close')
+        self.disconnect(process)
+
+    def test_remote_ctl_acknowledgement_is_authoritative_and_never_retried(self):
+        name = self.session_name('ctl-ack')
+        self.assertNotIn(name, self.remote_ls())
+        remote = f'{TARGET}:{name}'
+        process, terminal = self.start_pty('new', remote, '--', 'sh', '-c', 'exec sleep 180')
+        self.drain_pty(terminal)
+        self.remote_names.add(name)
+        self.wait_for(lambda: name in self.remote_ls(), 'remote control session did not start')
+        log = self.root / 'ssh-control-attempts'
+        body = '\n'.join((
+            'import json, os, subprocess, sys',
+            'args = sys.argv[1:]',
+            "if '-M' in args or '-O' in args:",
+            "    os.execv('/usr/bin/ssh', ['/usr/bin/ssh', *args])",
+            "result = subprocess.run(['/usr/bin/ssh', *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)",
+            f"with open({str(log)!r}, 'a') as log:",
+            "    log.write(json.dumps([result.returncode, len(result.stdout)]) + '\\n')",
+            "mode = os.environ['RMUX_TEST_ACK_MODE']",
+            "if mode == 'complete': sys.stdout.buffer.write(result.stdout)",
+            "elif mode == 'partial': sys.stdout.buffer.write(result.stdout[:-1])",
+            'sys.stderr.buffer.write(result.stderr)',
+            'raise SystemExit(255)',
+        ))
+        env = self.fake_ssh_env('acknowledgement', body)
+        for expected, mode in enumerate(('complete', 'partial', 'missing'), 2):
+            with self.subTest(mode=mode):
+                result = self.run_rmux('ctl', remote, 'new-buffer', '--hidden',
+                                       '--name', f'ack-{mode}', '--', 'sleep', '180',
+                                       check=False, env=dict(env, RMUX_TEST_ACK_MODE=mode))
+                if mode == 'complete':
+                    self.assertEqual((result.returncode, result.stdout), (0, f'{expected}\n'),
+                                     result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, '')
+                    self.assertIn('outcome unknown', result.stderr)
+                    self.assertIn('not retried', result.stderr)
+                status = json.loads(self.run_rmux('ctl', remote, 'status', '--json').stdout)
+                self.assertEqual(status['layout']['buffers'], list(range(1, expected + 1)))
+                self.assertEqual(status['layout']['buffer_names'][str(expected)], f'ack-{mode}')
+                attempts = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual(len(attempts), expected - 1)
+                self.assertTrue(all(status == 0 and size > 1 for status, size in attempts))
+        self.disconnect(process)
+
     def test_remote_cwd_and_argv_metacharacters_are_not_shell_interpreted(self):
         name = self.session_name('remote-argv')
         self.assertNotIn(name, self.remote_ls(), 'argv test name already exists remotely')
