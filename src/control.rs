@@ -1,5 +1,7 @@
+use std::ffi::OsString;
 use std::fmt::Write as FmtWrite;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -9,10 +11,12 @@ use crate::layout::{Axis, LayoutSnapshot, WindowNode};
 use crate::runtime::SessionPaths;
 
 #[derive(Serialize)]
-struct ControlRequest<'a> {
+struct ControlRequest<'a, T> {
     op: &'static str,
     name: &'a str,
     action: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    args: Option<&'a T>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -22,6 +26,8 @@ pub(crate) struct ControlResponse {
     pub(crate) error: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) status: Option<StatusSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) id: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -31,7 +37,86 @@ pub(crate) struct StatusSnapshot {
     pub(crate) layout: LayoutSnapshot,
 }
 
-pub(crate) fn status(paths: &SessionPaths, name: &str) -> Result<StatusSnapshot, String> {
+pub(crate) enum Action {
+    Status { json: bool },
+    NewBuffer(NewBufferArgs),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct NewBufferArgs {
+    pub(crate) name: Option<String>,
+    pub(crate) cwd: Option<Vec<u8>>,
+    pub(crate) window: Option<u64>,
+    pub(crate) hidden: bool,
+    pub(crate) command: Vec<Vec<u8>>,
+}
+
+pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
+    match args.first().and_then(|arg| arg.to_str()) {
+        Some("status") => match &args[1..] {
+            [] => Ok(Action::Status { json: false }),
+            [flag] if flag == "--json" => Ok(Action::Status { json: true }),
+            _ => Err("status accepts only --json".into()),
+        },
+        Some("new-buffer") => {
+            let mut parsed = NewBufferArgs {
+                name: None,
+                cwd: None,
+                window: None,
+                hidden: false,
+                command: Vec::new(),
+            };
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].to_str() {
+                    Some("--") if index + 1 < args.len() => {
+                        parsed.command = args[index + 1..]
+                            .iter().map(|arg| arg.as_os_str().as_bytes().to_vec()).collect();
+                        break;
+                    }
+                    Some("--name") if parsed.name.is_none() => {
+                        let name = args.get(index + 1).and_then(|arg| arg.to_str())
+                            .ok_or("new-buffer --name requires a UTF-8 name")?;
+                        if name.chars().any(char::is_control) {
+                            return Err("buffer name cannot contain control characters".into());
+                        }
+                        parsed.name = Some(name.to_owned());
+                        index += 2;
+                    }
+                    Some("--cwd") if parsed.cwd.is_none() => {
+                        let cwd = args.get(index + 1).ok_or("new-buffer --cwd requires a directory")?;
+                        parsed.cwd = Some(cwd.as_os_str().as_bytes().to_vec());
+                        index += 2;
+                    }
+                    Some("--window") if parsed.window.is_none() && !parsed.hidden => {
+                        let id = args.get(index + 1).and_then(|arg| arg.to_str())
+                            .and_then(|arg| arg.parse::<u64>().ok())
+                            .filter(|id| *id != 0)
+                            .ok_or("new-buffer --window requires a positive window ID")?;
+                        parsed.window = Some(id);
+                        index += 2;
+                    }
+                    Some("--hidden") if !parsed.hidden && parsed.window.is_none() => {
+                        parsed.hidden = true;
+                        index += 1;
+                    }
+                    _ => return Err(
+                        "new-buffer accepts [--name NAME] [--cwd DIR] [--window ID | --hidden] [-- PROGRAM ARG...]".into()
+                    ),
+                }
+            }
+            Ok(Action::NewBuffer(parsed))
+        }
+        _ => Err("ctl requires a supported action: status or new-buffer".into()),
+    }
+}
+
+fn exchange<T: Serialize>(
+    paths: &SessionPaths,
+    name: &str,
+    action: &'static str,
+    args: Option<&T>,
+) -> Result<ControlResponse, String> {
     let mut stream = UnixStream::connect(paths.socket_path(name))
         .map_err(|error| format!("cannot reach session {name:?}: {error}"))?;
     stream
@@ -40,13 +125,14 @@ pub(crate) fn status(paths: &SessionPaths, name: &str) -> Result<StatusSnapshot,
         .map_err(|error| format!("cannot configure session {name:?} connection: {error}"))?;
     let unknown = |reason: &str| {
         format!(
-            "status request to session {name:?}: outcome unknown ({reason}); request was not retried"
+            "{action} request to session {name:?}: outcome unknown ({reason}); request was not retried"
         )
     };
     let request = ControlRequest {
         op: "ctl",
         name,
-        action: "status",
+        action,
+        args,
     };
     serde_json::to_writer(&mut stream, &request)
         .and_then(|()| stream.write_all(b"\n").map_err(serde_json::Error::io))
@@ -74,9 +160,19 @@ pub(crate) fn status(paths: &SessionPaths, name: &str) -> Result<StatusSnapshot,
             reason => reason,
         };
         return Err(format!(
-            "status request to session {name:?} failed: {reason}"
+            "{action} request to session {name:?} failed: {reason}"
         ));
     }
+    Ok(response)
+}
+
+pub(crate) fn status(paths: &SessionPaths, name: &str) -> Result<StatusSnapshot, String> {
+    let response = exchange::<()>(paths, name, "status", None)?;
+    let unknown = |reason: &str| {
+        format!(
+            "status request to session {name:?}: outcome unknown ({reason}); request was not retried"
+        )
+    };
     let snapshot = response
         .status
         .ok_or_else(|| unknown("reply contained no status"))?;
@@ -84,6 +180,18 @@ pub(crate) fn status(paths: &SessionPaths, name: &str) -> Result<StatusSnapshot,
         return Err(unknown("reply has a different session name"));
     }
     Ok(snapshot)
+}
+
+pub(crate) fn new_buffer(
+    paths: &SessionPaths,
+    name: &str,
+    args: &NewBufferArgs,
+) -> Result<u64, String> {
+    exchange(paths, name, "new-buffer", Some(args))?
+        .id
+        .ok_or_else(|| format!(
+            "new-buffer request to session {name:?}: outcome unknown (reply contained no buffer ID); request was not retried"
+        ))
 }
 
 impl StatusSnapshot {

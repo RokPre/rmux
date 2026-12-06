@@ -124,6 +124,18 @@ impl WindowLayout {
         find_buffer(&self.tree, self.focused_window)
     }
 
+    pub(crate) fn focused_window(&self) -> u64 {
+        self.focused_window
+    }
+
+    pub(crate) fn window_buffer(&self, window: u64) -> Option<u64> {
+        find_buffer(&self.tree, window)
+    }
+
+    pub(crate) fn set_window_buffer(&mut self, window: u64, buffer: u64) -> bool {
+        set_buffer(&mut self.tree, window, buffer)
+    }
+
     pub(crate) fn set_focused_buffer(&mut self, buffer: u64) -> bool {
         set_buffer(&mut self.tree, self.focused_window, buffer)
     }

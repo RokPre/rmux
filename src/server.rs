@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::num::NonZeroU16;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2441,26 +2442,41 @@ fn handle_client(stream: UnixStream, session: Arc<Session>) -> io::Result<()> {
                 write_response(&stream, &error_response("session name does not match"))?;
                 return Ok(());
             }
-            if request.action.as_deref() != Some("status") {
-                write_response(&stream, &error_response("unknown control action"))?;
-                return Ok(());
-            }
-            let status = {
-                let state = lock_state(&session);
-                crate::control::StatusSnapshot {
-                    session: session.name.clone(),
-                    attached_clients: state.clients.len(),
-                    layout: state.layout.snapshot_data(&state.order, &state.buffer_names),
+            match request.action.as_deref() {
+                Some("status") => {
+                    let status = {
+                        let state = lock_state(&session);
+                        crate::control::StatusSnapshot {
+                            session: session.name.clone(),
+                            attached_clients: state.clients.len(),
+                            layout: state.layout.snapshot_data(&state.order, &state.buffer_names),
+                        }
+                    };
+                    write_response(
+                        &stream,
+                        &crate::control::ControlResponse {
+                            ok: true,
+                            error: String::new(),
+                            status: Some(status),
+                            id: None,
+                        },
+                    )?;
                 }
-            };
-            write_response(
-                &stream,
-                &crate::control::ControlResponse {
-                    ok: true,
-                    error: String::new(),
-                    status: Some(status),
-                },
-            )?;
+                Some("new-buffer") => {
+                    let result = request.args
+                        .ok_or_else(|| "missing new-buffer arguments".to_owned())
+                        .and_then(|args| serde_json::from_value(args)
+                            .map_err(|error| format!("invalid new-buffer arguments: {error}")))
+                        .and_then(|args| create_control_buffer(&session, args));
+                    match result {
+                        Ok(id) => write_response(&stream, &crate::control::ControlResponse {
+                            ok: true, error: String::new(), status: None, id: Some(id),
+                        })?,
+                        Err(error) => write_response(&stream, &error_response(&error))?,
+                    }
+                }
+                _ => write_response(&stream, &error_response("unknown control action"))?,
+            }
         }
         "attach" => {
             if request.name != session.name {
@@ -2843,6 +2859,77 @@ fn attach_client(
         }
     }
     Ok(())
+}
+
+fn create_control_buffer(
+    session: &Arc<Session>,
+    args: crate::control::NewBufferArgs,
+) -> Result<u64, String> {
+    if args.hidden && args.window.is_some() {
+        return Err("--window and --hidden cannot be combined".into());
+    }
+    if args.name.as_ref().is_some_and(|name| name.chars().any(char::is_control)) {
+        return Err("buffer name cannot contain control characters".into());
+    }
+    let cwd = args.cwd.map(|cwd| PathBuf::from(OsString::from_vec(cwd)))
+        .map_or_else(|| session.cwd.clone(), |cwd| session.cwd.join(cwd));
+    let metadata = fs::metadata(&cwd)
+        .map_err(|error| format!("invalid working directory {}: {error}", cwd.display()))?;
+    if !metadata.is_dir() {
+        return Err(format!("working directory is not a directory: {}", cwd.display()));
+    }
+    let command = if args.command.is_empty() {
+        vec![
+            std::env::var_os("SHELL").unwrap_or_else(|| OsString::from("/bin/sh")),
+            OsString::from("-i"),
+        ]
+    } else {
+        args.command.into_iter().map(OsString::from_vec).collect()
+    };
+    let (window, size) = {
+        let state = lock_state(session);
+        if session.shutdown.load(Ordering::Acquire) {
+            return Err("session is shutting down".into());
+        }
+        let window = args.window.unwrap_or_else(|| state.layout.focused_window());
+        let buffer = state.layout.window_buffer(window)
+            .ok_or_else(|| format!("window does not exist: {window}"))?;
+        let size = state.buffers.get(&buffer)
+            .and_then(|buffer| buffer.master.get_size().ok())
+            .unwrap_or(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 });
+        ((!args.hidden).then_some(window), size)
+    };
+    let (mut buffer, reader) = spawn_buffer(command, &cwd, size)
+        .map_err(|error| format!("could not start buffer: {error}"))?;
+    let id = {
+        let mut state = lock_state(session);
+        if session.shutdown.load(Ordering::Acquire)
+            || window.is_some_and(|id| state.layout.window_buffer(id).is_none())
+        {
+            drop(state);
+            terminate_child(buffer.child.as_mut(), buffer.session_id);
+            return Err("session or target window disappeared while starting buffer".into());
+        }
+        let id = state.next_buffer;
+        state.next_buffer = id.wrapping_add(1).max(1);
+        state.order.push(id);
+        state.buffers.insert(id, buffer);
+        state.buffer_names.insert(id, args.name.filter(|name| !name.is_empty())
+            .unwrap_or_else(|| id.to_string()));
+        if let Some(window) = window {
+            state.layout.set_window_buffer(window, id);
+            resize_visible_buffers(&mut state);
+        }
+        send_layout(&mut state);
+        if window.is_some() {
+            send_visible_buffer_snapshots(&mut state);
+        } else {
+            finish_state_event(&mut state);
+        }
+        id
+    };
+    spawn_output_reader(reader, Arc::clone(session), id);
+    Ok(id)
 }
 
 fn create_buffer(session: &Arc<Session>) {
@@ -4427,7 +4514,7 @@ fn process_groups_in_session(session_id: libc::pid_t) -> io::Result<Vec<libc::pi
 fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    if line.is_empty() || line.len() > 4096 {
+    if line.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid request",

@@ -50,6 +50,7 @@ const USAGE: &str = "usage:
   rmux new|up SESSION|HOST:SESSION [--cwd DIRECTORY] [-- COMMAND [ARG...]]
   rmux attach|kill SESSION|HOST:SESSION
   rmux ctl SESSION|HOST:SESSION status [--json]
+  rmux ctl SESSION|HOST:SESSION new-buffer [--name NAME] [--cwd DIR] [--window ID | --hidden] [-- PROGRAM ARG...]
   rmux ls [HOST|local|localhost]
   rmux --version
   rmux -v
@@ -63,6 +64,8 @@ pub(crate) struct Request {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<serde_json::Value>,
     #[serde(default)]
     pub rows: u16,
     #[serde(default)]
@@ -221,15 +224,22 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
 
     if mode == "ctl" {
         let name = name.expect("ctl requires a session name");
-        let status = control::status(&paths, &name)?;
-        if command.len() == 2 {
-            use std::io::Write;
-            let mut stdout = std::io::stdout().lock();
-            serde_json::to_writer(&mut stdout, &status)
-                .and_then(|()| stdout.write_all(b"\n").map_err(serde_json::Error::io))
-                .map_err(|error| format!("could not write status: {error}"))?;
-        } else {
-            print!("{}", status.text()?);
+        match control::parse_action(&command)? {
+            control::Action::Status { json } => {
+                let status = control::status(&paths, &name)?;
+                if json {
+                    use std::io::Write;
+                    let mut stdout = std::io::stdout().lock();
+                    serde_json::to_writer(&mut stdout, &status)
+                        .and_then(|()| stdout.write_all(b"\n").map_err(serde_json::Error::io))
+                        .map_err(|error| format!("could not write status: {error}"))?;
+                } else {
+                    print!("{}", status.text()?);
+                }
+            }
+            control::Action::NewBuffer(args) => {
+                println!("{}", control::new_buffer(&paths, &name, &args)?);
+            }
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -391,14 +401,7 @@ fn parse_args(
             }
         }
         "ctl" => {
-            if !args.get(index).is_some_and(|arg| arg == "status") {
-                return Err(format!("ctl requires the status action\n{USAGE}"));
-            }
-            if args.len() > index + 2
-                || (args.len() == index + 2 && args[index + 1] != "--json")
-            {
-                return Err(format!("status accepts only --json\n{USAGE}"));
-            }
+            control::parse_action(&args[index..]).map_err(|error| format!("{error}\n{USAGE}"))?;
             command.extend_from_slice(&args[index..]);
         }
         _ if index != args.len() => return Err(usage()),
