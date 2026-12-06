@@ -2463,17 +2463,18 @@ fn handle_client(stream: UnixStream, session: Arc<Session>) -> io::Result<()> {
                     )?;
                 }
                 Some("new-buffer") => {
-                    let result = request.args
-                        .ok_or_else(|| "missing new-buffer arguments".to_owned())
-                        .and_then(|args| serde_json::from_value(args)
-                            .map_err(|error| format!("invalid new-buffer arguments: {error}")))
-                        .and_then(|args| create_control_buffer(&session, args));
-                    match result {
-                        Ok(id) => write_response(&stream, &crate::control::ControlResponse {
-                            ok: true, error: String::new(), status: None, id: Some(id),
-                        })?,
-                        Err(error) => write_response(&stream, &error_response(&error))?,
-                    }
+                    let _layout_command = reserve_layout_command(&session, 0);
+                    let result = parse_control_args(request.args, "new-buffer")
+                        .and_then(|args| create_control_buffer(&session, args))
+                        .map(Some);
+                    write_control_result(&stream, result)?;
+                }
+                Some("show-buffer") => {
+                    let _layout_command = reserve_layout_command(&session, 0);
+                    let result = parse_control_args(request.args, "show-buffer")
+                        .and_then(|args| show_control_buffer(&session, args))
+                        .map(|()| None);
+                    write_control_result(&stream, result)?;
                 }
                 _ => write_response(&stream, &error_response("unknown control action"))?,
             }
@@ -2857,6 +2858,44 @@ fn attach_client(
         if !released_buffers.is_empty() {
             session.pending_input_changed.notify_all();
         }
+    }
+    Ok(())
+}
+
+fn parse_control_args<T: serde::de::DeserializeOwned>(
+    args: Option<serde_json::Value>,
+    action: &str,
+) -> Result<T, String> {
+    let args = args.ok_or_else(|| format!("missing {action} arguments"))?;
+    serde_json::from_value(args)
+        .map_err(|error| format!("invalid {action} arguments: {error}"))
+}
+
+fn write_control_result(stream: &UnixStream, result: Result<Option<u64>, String>) -> io::Result<()> {
+    match result {
+        Ok(id) => write_response(stream, &crate::control::ControlResponse {
+            ok: true, error: String::new(), status: None, id,
+        }),
+        Err(error) => write_response(stream, &error_response(&error)),
+    }
+}
+
+fn show_control_buffer(
+    session: &Session,
+    args: crate::control::ShowBufferArgs,
+) -> Result<(), String> {
+    let mut state = lock_state(session);
+    if !state.buffers.contains_key(&args.buffer) {
+        return Err(format!("buffer does not exist: {}", args.buffer));
+    }
+    let window = args.window.unwrap_or_else(|| state.layout.focused_window());
+    let current = state.layout.window_buffer(window)
+        .ok_or_else(|| format!("window does not exist: {window}"))?;
+    if current != args.buffer {
+        state.layout.set_window_buffer(window, args.buffer);
+        resize_visible_buffers(&mut state);
+        send_layout(&mut state);
+        send_visible_buffer_snapshots(&mut state);
     }
     Ok(())
 }

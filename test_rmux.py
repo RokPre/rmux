@@ -964,6 +964,61 @@ class Sessions(unittest.TestCase):
         self.assertEqual(success.returncode, 0, success.stderr)
         self.assertEqual(success.stdout, '2\n')
 
+    def test_ctl_show_buffer_changes_only_the_selected_window(self):
+        self.start('new', 'show', '--', 'sh', '-i')
+        self.wait_for(lambda: self.run_rmux('ls').stdout == 'show\n')
+        control = self.attach_control('show')
+        try:
+            self.read_layout(control)
+            marker = Path(self.tmp.name, 'show-pid')
+            script = ('import os,sys,time; '
+                      'open(sys.argv[1],\"a\").write(str(os.getpid())+\"\\n\"); time.sleep(30)')
+            created = self.run_rmux('ctl', 'show', 'new-buffer', '--hidden', '--',
+                                    'python3', '-c', script, str(marker))
+            self.assertEqual(created.returncode, 0, created.stderr)
+            self.assertEqual(created.stdout, '2\n')
+            self.read_layout(control)
+            self.wait_for(lambda: marker.exists() and marker.stat().st_size > 0)
+            pid = int(marker.read_text())
+            self.send_frame(control, SPLIT_VERTICAL)
+            layout = self.read_layout(control)
+            self.assertEqual(layout['focused_window'], 2)
+
+            explicit = self.run_rmux('ctl', 'show', 'show-buffer', '--window', '1',
+                                     '--buffer', '2')
+            self.assertEqual((explicit.returncode, explicit.stdout), (0, ''), explicit.stderr)
+            layout = self.read_layout(control)
+            self.assertEqual([node['buffer'] for node in self.window_leaves(layout['tree'])], [2, 1])
+            self.assertEqual(layout['focused_window'], 2)
+            self.assertEqual(layout['buffers'], [1, 2])
+
+            focused = self.run_rmux('ctl', 'show', 'show-buffer', '--buffer', '2')
+            self.assertEqual((focused.returncode, focused.stdout), (0, ''), focused.stderr)
+            layout = self.read_layout(control)
+            self.assertEqual([node['buffer'] for node in self.window_leaves(layout['tree'])], [2, 2])
+            self.assertEqual(layout['focused_window'], 2)
+            same = self.run_rmux('ctl', 'show', 'show-buffer', '--buffer', '2')
+            self.assertEqual((same.returncode, same.stdout), (0, ''), same.stderr)
+            os.kill(pid, 0)
+            self.assertEqual(marker.read_text().splitlines(), [str(pid)])
+
+            before = json.loads(self.run_rmux('ctl', 'show', 'status', '--json').stdout)['layout']
+            for args in (
+                ('--buffer', '999'),
+                ('--buffer', '1', '--window', '999'),
+                ('--window', '1'),
+                ('--buffer', '0'),
+                ('--buffer', '1', '--buffer', '2'),
+            ):
+                failed = self.run_rmux('ctl', 'show', 'show-buffer', *args)
+                self.assertNotEqual(failed.returncode, 0, args)
+                self.assertEqual(failed.stdout, '', args)
+                self.assertTrue(failed.stderr, args)
+                after = json.loads(self.run_rmux('ctl', 'show', 'status', '--json').stdout)['layout']
+                self.assertEqual(after, before, args)
+        finally:
+            control.close()
+
     def test_ctl_status_accepts_large_snapshots(self):
         self.start('new', 'large-status', '--', 'sh', '-i')
         self.wait_for(lambda: self.run_rmux('ls').stdout == 'large-status\n')
@@ -1209,6 +1264,12 @@ class Sessions(unittest.TestCase):
             self.assertEqual(remote_layout['buffers'], [1, 2])
             self.assertEqual(remote_layout['buffer_names']['2'], remote_name)
             self.assertEqual(local['layout']['buffers'], [1])
+            shown = self.run_rmux('ctl', destination, 'show-buffer', '--buffer', '2')
+            self.assertEqual((shown.returncode, shown.stdout), (0, ''), shown.stderr)
+            remote_layout = json.loads(remote_run('ctl', name, 'status', '--json').stdout)['layout']
+            self.assertEqual(remote_layout['tree']['buffer'], 2)
+            self.assertEqual(json.loads(self.run_rmux(
+                'ctl', name, 'status', '--json').stdout)['layout']['tree']['buffer'], 1)
 
             missing = self.run_rmux('ctl', 'example:only-local', 'status', '--json')
             self.assertEqual(missing.returncode, 1)
@@ -1247,6 +1308,7 @@ class Sessions(unittest.TestCase):
                 ['rmux', 'ctl', name, 'status'],
                 ['rmux', 'ctl', name, 'new-buffer', '--hidden', '--name', remote_name,
                  '--', 'sh', '-c', 'sleep 30'],
+                ['rmux', 'ctl', name, 'show-buffer', '--buffer', '2'],
                 ['rmux', 'ctl', 'only-local', 'status', '--json'],
                 ['rmux', 'ctl', 'only-local', 'new-buffer', '--hidden'],
                 ['rmux', 'ctl', name, 'status', '--json'],

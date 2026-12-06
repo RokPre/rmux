@@ -40,6 +40,7 @@ pub(crate) struct StatusSnapshot {
 pub(crate) enum Action {
     Status { json: bool },
     NewBuffer(NewBufferArgs),
+    ShowBuffer(ShowBufferArgs),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,6 +50,12 @@ pub(crate) struct NewBufferArgs {
     pub(crate) window: Option<u64>,
     pub(crate) hidden: bool,
     pub(crate) command: Vec<Vec<u8>>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ShowBufferArgs {
+    pub(crate) buffer: u64,
+    pub(crate) window: Option<u64>,
 }
 
 pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
@@ -107,7 +114,31 @@ pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
             }
             Ok(Action::NewBuffer(parsed))
         }
-        _ => Err("ctl requires a supported action: status or new-buffer".into()),
+        Some("show-buffer") => {
+            let mut buffer = None;
+            let mut window = None;
+            let mut index = 1;
+            while index < args.len() {
+                let target = match args[index].to_str() {
+                    Some("--buffer") if buffer.is_none() => &mut buffer,
+                    Some("--window") if window.is_none() => &mut window,
+                    _ => return Err("show-buffer requires --buffer ID [--window ID]".into()),
+                };
+                *target = Some(
+                    args.get(index + 1)
+                        .and_then(|arg| arg.to_str())
+                        .and_then(|arg| arg.parse::<u64>().ok())
+                        .filter(|id| *id != 0)
+                        .ok_or("show-buffer requires positive buffer and window IDs")?,
+                );
+                index += 2;
+            }
+            Ok(Action::ShowBuffer(ShowBufferArgs {
+                buffer: buffer.ok_or("show-buffer requires --buffer ID")?,
+                window,
+            }))
+        }
+        _ => Err("ctl requires a supported action: status, new-buffer or show-buffer".into()),
     }
 }
 
@@ -192,6 +223,14 @@ pub(crate) fn new_buffer(
         .ok_or_else(|| format!(
             "new-buffer request to session {name:?}: outcome unknown (reply contained no buffer ID); request was not retried"
         ))
+}
+
+pub(crate) fn show_buffer(
+    paths: &SessionPaths,
+    name: &str,
+    args: &ShowBufferArgs,
+) -> Result<(), String> {
+    exchange(paths, name, "show-buffer", Some(args)).map(|_| ())
 }
 
 impl StatusSnapshot {
