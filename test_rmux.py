@@ -1063,6 +1063,41 @@ class Sessions(unittest.TestCase):
         finally:
             control.close()
 
+    def test_ctl_move_buffer_counts_and_edges_preserve_views(self):
+        self.start('new', 'order', '--', 'sh', '-i')
+        self.wait_for(lambda: self.run_rmux('ls').stdout == 'order\n')
+        for expected in (2, 3, 4):
+            created = self.run_rmux('ctl', 'order', 'new-buffer', '--hidden', '--',
+                                    'sh', '-c', 'sleep 30')
+            self.assertEqual((created.returncode, created.stdout), (0, f'{expected}\n'),
+                             created.stderr)
+        initial = json.loads(self.run_rmux('ctl', 'order', 'status', '--json').stdout)['layout']
+        self.assertEqual(initial['buffers'], [1, 2, 3, 4])
+        for args, expected, succeeds in (
+            (('3', 'left'), [1, 3, 2, 4], True),
+            (('3', 'left', '99'), [3, 1, 2, 4], True),
+            (('3', 'left'), [3, 1, 2, 4], False),
+            (('3', 'left', '0'), [3, 1, 2, 4], True),
+            (('3', 'right', '2'), [1, 2, 3, 4], True),
+            (('3', 'right', '0'), [1, 2, 4, 3], True),
+            (('3', 'right'), [1, 2, 4, 3], False),
+            (('3', 'right', '0'), [1, 2, 4, 3], True),
+            (('3', 'left', '0'), [3, 1, 2, 4], True),
+            (('3', 'right', '18446744073709551615'), [1, 2, 4, 3], True),
+            (('99', 'left'), [1, 2, 4, 3], False),
+            (('3', 'left', '-1'), [1, 2, 4, 3], False),
+        ):
+            result = self.run_rmux('ctl', 'order', 'move-buffer', '--buffer', *args)
+            self.assertEqual(result.returncode == 0, succeeds, (args, result.stderr))
+            self.assertEqual(result.stdout, '')
+            if not succeeds:
+                self.assertTrue(result.stderr)
+            layout = json.loads(self.run_rmux('ctl', 'order', 'status', '--json').stdout)['layout']
+            self.assertEqual(layout['buffers'], expected)
+            self.assertEqual(layout['tree'], initial['tree'])
+            self.assertEqual(layout['focused_window'], initial['focused_window'])
+            self.assertEqual(layout['buffer_names'], initial['buffer_names'])
+
     def test_ctl_status_accepts_large_snapshots(self):
         self.start('new', 'large-status', '--', 'sh', '-i')
         self.wait_for(lambda: self.run_rmux('ls').stdout == 'large-status\n')
@@ -1320,6 +1355,10 @@ class Sessions(unittest.TestCase):
             self.assertEqual((renamed.returncode, renamed.stdout), (0, ''), renamed.stderr)
             remote_layout = json.loads(remote_run('ctl', name, 'status', '--json').stdout)['layout']
             self.assertEqual(remote_layout['buffer_names']['2'], remote_label)
+            moved = self.run_rmux('ctl', destination, 'move-buffer', '--buffer', '2', 'left', '0')
+            self.assertEqual((moved.returncode, moved.stdout), (0, ''), moved.stderr)
+            remote_layout = json.loads(remote_run('ctl', name, 'status', '--json').stdout)['layout']
+            self.assertEqual(remote_layout['buffers'], [2, 1])
 
             missing = self.run_rmux('ctl', 'example:only-local', 'status', '--json')
             self.assertEqual(missing.returncode, 1)
@@ -1360,6 +1399,7 @@ class Sessions(unittest.TestCase):
                  '--', 'sh', '-c', 'sleep 30'],
                 ['rmux', 'ctl', name, 'show-buffer', '--buffer', '2'],
                 ['rmux', 'ctl', name, 'rename-buffer', '--buffer', '2', remote_label],
+                ['rmux', 'ctl', name, 'move-buffer', '--buffer', '2', 'left', '0'],
                 ['rmux', 'ctl', 'only-local', 'status', '--json'],
                 ['rmux', 'ctl', 'only-local', 'new-buffer', '--hidden'],
                 ['rmux', 'ctl', name, 'status', '--json'],

@@ -2485,6 +2485,13 @@ fn handle_client(stream: UnixStream, session: Arc<Session>) -> io::Result<()> {
                         .map(|()| None);
                     write_control_result(&stream, result)?;
                 }
+                Some("move-buffer") => {
+                    let _layout_command = reserve_layout_command(&session, 0);
+                    let result = parse_control_args(request.args, "move-buffer")
+                        .and_then(|args| move_control_buffer(&session, args))
+                        .map(|()| None);
+                    write_control_result(&stream, result)?;
+                }
                 _ => write_response(&stream, &error_response("unknown control action"))?,
             }
         }
@@ -2887,6 +2894,35 @@ fn write_control_result(stream: &UnixStream, result: Result<Option<u64>, String>
         }),
         Err(error) => write_response(stream, &error_response(&error)),
     }
+}
+
+fn move_control_buffer(
+    session: &Session,
+    args: crate::control::MoveBufferArgs,
+) -> Result<(), String> {
+    let mut state = lock_state(session);
+    let index = state.order.iter().position(|id| *id == args.buffer)
+        .ok_or_else(|| format!("buffer does not exist: {}", args.buffer))?;
+    let last = state.order.len() - 1;
+    let distance = usize::try_from(args.count).unwrap_or(usize::MAX);
+    let destination = if args.count == 0 {
+        if args.right { last } else { 0 }
+    } else if args.right {
+        index.saturating_add(distance).min(last)
+    } else {
+        index.saturating_sub(distance)
+    };
+    if index == destination {
+        if args.count == 0 {
+            return Ok(());
+        }
+        return Err(format!("buffer {} is already at that edge", args.buffer));
+    }
+    let buffer = state.order.remove(index);
+    state.order.insert(destination, buffer);
+    send_layout(&mut state);
+    finish_state_event(&mut state);
+    Ok(())
 }
 
 fn show_control_buffer(

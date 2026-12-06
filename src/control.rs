@@ -42,6 +42,7 @@ pub(crate) enum Action {
     NewBuffer(NewBufferArgs),
     ShowBuffer(ShowBufferArgs),
     RenameBuffer(RenameBufferArgs),
+    MoveBuffer(MoveBufferArgs),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,6 +64,13 @@ pub(crate) struct ShowBufferArgs {
 pub(crate) struct RenameBufferArgs {
     pub(crate) buffer: u64,
     pub(crate) name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct MoveBufferArgs {
+    pub(crate) buffer: u64,
+    pub(crate) right: bool,
+    pub(crate) count: u64,
 }
 
 pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
@@ -161,6 +169,33 @@ pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
             Ok(Action::RenameBuffer(RenameBufferArgs {
                 buffer,
                 name: name.to_owned(),
+            }))
+        }
+        Some("move-buffer") => {
+            if !(4..=5).contains(&args.len()) || args[1] != "--buffer" {
+                return Err("move-buffer requires --buffer ID left|right [COUNT]".into());
+            }
+            let buffer = args[2]
+                .to_str()
+                .and_then(|arg| arg.parse::<u64>().ok())
+                .filter(|id| *id != 0)
+                .ok_or("move-buffer requires a positive buffer ID")?;
+            let right = match args[3].to_str() {
+                Some("left") => false,
+                Some("right") => true,
+                _ => return Err("move-buffer direction must be left or right".into()),
+            };
+            let count = match args.get(4) {
+                None => 1,
+                Some(value) => value
+                    .to_str()
+                    .and_then(|arg| arg.parse::<u64>().ok())
+                    .ok_or("move-buffer count must be a nonnegative integer")?,
+            };
+            Ok(Action::MoveBuffer(MoveBufferArgs {
+                buffer,
+                right,
+                count,
             }))
         }
         _ => Err("ctl requires a supported action; see --help".into()),
@@ -264,6 +299,14 @@ pub(crate) fn rename_buffer(
     args: &RenameBufferArgs,
 ) -> Result<(), String> {
     exchange(paths, name, "rename-buffer", Some(args)).map(|_| ())
+}
+
+pub(crate) fn move_buffer(
+    paths: &SessionPaths,
+    name: &str,
+    args: &MoveBufferArgs,
+) -> Result<(), String> {
+    exchange(paths, name, "move-buffer", Some(args)).map(|_| ())
 }
 
 impl StatusSnapshot {
