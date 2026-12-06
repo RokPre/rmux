@@ -43,6 +43,7 @@ pub(crate) enum Action {
     ShowBuffer(ShowBufferArgs),
     RenameBuffer(RenameBufferArgs),
     MoveBuffer(MoveBufferArgs),
+    SplitVertical(SplitWindowArgs),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,6 +72,12 @@ pub(crate) struct MoveBufferArgs {
     pub(crate) buffer: u64,
     pub(crate) right: bool,
     pub(crate) count: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SplitWindowArgs {
+    pub(crate) window: Option<u64>,
+    pub(crate) buffer: Option<u64>,
 }
 
 pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
@@ -198,6 +205,29 @@ pub(crate) fn parse_action(args: &[OsString]) -> Result<Action, String> {
                 count,
             }))
         }
+        Some("split-vertical") => {
+            let mut parsed = SplitWindowArgs {
+                window: None,
+                buffer: None,
+            };
+            let mut index = 1;
+            while index < args.len() {
+                let target = match args[index].to_str() {
+                    Some("--window") if parsed.window.is_none() => &mut parsed.window,
+                    Some("--buffer") if parsed.buffer.is_none() => &mut parsed.buffer,
+                    _ => return Err("split-vertical accepts [--window ID] [--buffer ID]".into()),
+                };
+                *target = Some(
+                    args.get(index + 1)
+                        .and_then(|arg| arg.to_str())
+                        .and_then(|arg| arg.parse::<u64>().ok())
+                        .filter(|id| *id != 0)
+                        .ok_or("split-vertical requires positive IDs")?,
+                );
+                index += 2;
+            }
+            Ok(Action::SplitVertical(parsed))
+        }
         _ => Err("ctl requires a supported action; see --help".into()),
     }
 }
@@ -307,6 +337,19 @@ pub(crate) fn move_buffer(
     args: &MoveBufferArgs,
 ) -> Result<(), String> {
     exchange(paths, name, "move-buffer", Some(args)).map(|_| ())
+}
+
+pub(crate) fn split_window(
+    paths: &SessionPaths,
+    name: &str,
+    action: &'static str,
+    args: &SplitWindowArgs,
+) -> Result<u64, String> {
+    exchange(paths, name, action, Some(args))?
+        .id
+        .ok_or_else(|| format!(
+            "{action} request to session {name:?}: outcome unknown (reply contained no window ID); request was not retried"
+        ))
 }
 
 impl StatusSnapshot {

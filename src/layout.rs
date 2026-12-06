@@ -141,19 +141,21 @@ impl WindowLayout {
     }
 
     pub(crate) fn split_focused(&mut self, axis: Axis) -> bool {
-        let id = self.next_window;
-        let Some(next) = id.checked_add(1) else {
-            return false;
-        };
         let Some(buffer) = self.focused_buffer() else {
             return false;
         };
-        if !split(&mut self.tree, self.focused_window, id, buffer, axis) {
-            return false;
+        self.split_window(self.focused_window, buffer, axis).is_some()
+    }
+
+    pub(crate) fn split_window(&mut self, window: u64, buffer: u64, axis: Axis) -> Option<u64> {
+        let id = self.next_window;
+        let next = id.checked_add(1)?;
+        if !split(&mut self.tree, window, id, buffer, axis) {
+            return None;
         }
         self.focused_window = id;
         self.next_window = next;
-        true
+        Some(id)
     }
 
     pub(crate) fn close_focused_window(&mut self) -> bool {

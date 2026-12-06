@@ -2492,6 +2492,13 @@ fn handle_client(stream: UnixStream, session: Arc<Session>) -> io::Result<()> {
                         .map(|()| None);
                     write_control_result(&stream, result)?;
                 }
+                Some("split-vertical") => {
+                    let _layout_command = reserve_layout_command(&session, 0);
+                    let result = parse_control_args(request.args, "split-vertical")
+                        .and_then(|args| split_control_window(&session, args, Axis::Vertical))
+                        .map(Some);
+                    write_control_result(&stream, result)?;
+                }
                 _ => write_response(&stream, &error_response("unknown control action"))?,
             }
         }
@@ -2894,6 +2901,27 @@ fn write_control_result(stream: &UnixStream, result: Result<Option<u64>, String>
         }),
         Err(error) => write_response(stream, &error_response(&error)),
     }
+}
+
+fn split_control_window(
+    session: &Session,
+    args: crate::control::SplitWindowArgs,
+    axis: Axis,
+) -> Result<u64, String> {
+    let mut state = lock_state(session);
+    let window = args.window.unwrap_or_else(|| state.layout.focused_window());
+    let current = state.layout.window_buffer(window)
+        .ok_or_else(|| format!("window does not exist: {window}"))?;
+    let buffer = args.buffer.unwrap_or(current);
+    if !state.buffers.contains_key(&buffer) {
+        return Err(format!("buffer does not exist: {buffer}"));
+    }
+    let id = state.layout.split_window(window, buffer, axis)
+        .ok_or_else(|| "could not allocate a new window ID".to_owned())?;
+    resize_visible_buffers(&mut state);
+    send_layout(&mut state);
+    send_visible_buffer_snapshots(&mut state);
+    Ok(id)
 }
 
 fn move_control_buffer(
