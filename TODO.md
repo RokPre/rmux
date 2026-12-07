@@ -3,6 +3,24 @@
 - [ ] TODO: Revisit headless session input when a concrete need arises [headless_session_input](#headless_session_input)
 - [ ] TODO: Add configurable per-window borders and gaps [window_borders](#window_borders)
 - [ ] TODO: Polish the rmux demo as features evolve [demo_polish](#demo_polish)
+- [ ] TODO: Support detached session creation [detached_sessions](#detached_sessions)
+  - [ ] TODO: Implement detached session creation [detached_feature](#detached_feature)
+    - [ ] TODO: Create and attach detached local sessions [detached_local_molecule](#detached_local_molecule)
+      - [ ] TODO: Parse the detached flag for new sessions [detached_cli](#detached_cli)
+      - [ ] TODO: Create local detached sessions without attaching [detached_local](#detached_local)
+      - [ ] TODO: Test detached flag parsing and invalid combinations [detached_cli_tests](#detached_cli_tests)
+      - [ ] TODO: Test detached local creation and duplicate names [detached_local_tests](#detached_local_tests)
+      - [ ] TODO: Test attached terminal resizing after detached creation [detached_resize_tests](#detached_resize_tests)
+    - [ ] TODO: Create detached remote sessions [detached_remote_molecule](#detached_remote_molecule)
+      - [ ] TODO: Create remote detached sessions without forwarding or attaching [detached_remote](#detached_remote)
+      - [ ] TODO: Test remote detached creation and failure behavior [detached_remote_tests](#detached_remote_tests)
+    - [ ] TODO: Make session creation failures explicit [creation_safety_molecule](#creation_safety_molecule)
+      - [ ] TODO: Check terminal availability before interactive creation [interactive_terminal](#interactive_terminal)
+      - [ ] TODO: Report uncertain session creation after post-creation failures [creation_uncertainty](#creation_uncertainty)
+      - [ ] TODO: Test terminal preflight and uncertain creation errors [interactive_failure_tests](#interactive_failure_tests)
+    - [ ] TODO: Document detached creation [detached_docs_molecule](#detached_docs_molecule)
+      - [ ] TODO: Document detached creation in the OMP tool [detached_tool](#detached_tool)
+      - [ ] TODO: Document detached session creation and failure semantics [detached_docs](#detached_docs)
 
 ## headless_session_input
 
@@ -22,6 +40,127 @@ Add optional individual borders around rmux windows, with configurable character
 - Scope: local
 
 Revisit the embedded rmux GIF or video as the project grows. Improve pacing and narration, choose a clear feature order, make the presentation more colorful and engaging, remove redundant actions, and include useful new features as they arrive.
+
+## detached_sessions
+
+- Scope: coordinated
+- Role: material
+- Children: detached_feature
+
+Develop the detached session feature in a dedicated worktree and merge it into master after the composite is reviewed. Add --detached to new for local and SSH sessions without attaching; preserve interactive behavior and expose uncertain creation outcomes. The material is ready when the composite and its tests are reviewed and complete.
+
+## detached_feature
+
+- Role: composite
+- Scope: coordinated
+- Difficulty: 4 kyu
+- Uncertainty: high
+- Children: detached_local_molecule & detached_remote_molecule & creation_safety_molecule & detached_docs_molecule
+
+One coherent feature commit covering detached creation, honest failure reporting, tests, and documentation. Develop in the detached_sessions material worktree; compose after all molecules are reviewed.
+
+## detached_local_molecule
+
+- Role: molecule
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Uncertainty: low
+- Children: detached_cli & detached_local & detached_cli_tests & detached_local_tests & detached_resize_tests
+
+Implement local detached creation and its CLI, with focused parsing, lifecycle, duplicate-name, and attach-resize tests.
+
+## detached_cli
+
+- Role: atomic
+
+
+## detached_local
+
+- Role: atomic
+
+
+## detached_cli_tests
+
+- Role: atomic
+
+
+## detached_local_tests
+
+- Role: atomic
+
+
+## detached_resize_tests
+
+- Role: atomic
+
+
+## detached_remote_molecule
+
+- Role: molecule
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Uncertainty: high
+- Dependency: detached_local_molecule
+- Children: detached_remote & detached_remote_tests
+
+Reuse remote session preparation without forwarding or attaching; verify remote creation and errors using the isolated SSH fixture.
+
+## detached_remote
+
+- Role: atomic
+
+
+## detached_remote_tests
+
+- Role: atomic
+
+
+## creation_safety_molecule
+
+- Role: molecule
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Uncertainty: high
+- Dependency: detached_remote_molecule
+- Children: interactive_terminal & creation_uncertainty & interactive_failure_tests
+
+Check terminal availability before interactive creation and report when subsequent local or remote failures leave the creation outcome uncertain; verify both cases.
+
+## interactive_terminal
+
+- Role: atomic
+
+
+## creation_uncertainty
+
+- Role: atomic
+
+
+## interactive_failure_tests
+
+- Role: atomic
+
+
+## detached_docs_molecule
+
+- Role: molecule
+- Scope: coordinated
+- Difficulty: 7 kyu
+- Uncertainty: low
+- Dependency: creation_safety_molecule
+- Children: detached_tool & detached_docs
+
+Update the rmux guide, skill, and OMP tool guidance to match verified local and remote behavior and failure semantics.
+
+## detached_tool
+
+- Role: atomic
+
+
+## detached_docs
+
+- Role: atomic
+
 
 # DONEs
 
@@ -503,6 +642,7 @@ Revisit the embedded rmux GIF or video as the project grows. Improve pacing and 
     - [x] DONE: Call the shared targeted split operation with the horizontal divider [ctl_horizontal_apply](#ctl_horizontal_apply)
     - [x] DONE: Verify that horizontal split creates and focuses the returned window below the original [ctl_horizontal_check](#ctl_horizontal_check)
 
+- [x] DONE: Remove the up session command [remove_up](#remove_up)
 ## rmux
 
 - Role: material
@@ -3814,3 +3954,10 @@ split-horizontal [--window ID] [--buffer ID] uses the same rules as split-vertic
 
 - Role: atomic
 - Dependency: ctl_acceptance
+
+## remove_up
+
+- Scope: coordinated
+
+Remove `rmux up` and retain `rmux new` for session creation. Update the CLI, local and remote behavior, callers, tests, help, and documentation for a clean cutover without an `up` alias.
+
