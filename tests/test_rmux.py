@@ -2351,32 +2351,161 @@ class Sessions(unittest.TestCase):
             for name in names:
                 remote_run('kill', name)
 
-    def test_detached_interrupted_before_spawn_is_definite(self):
+    def test_interrupted_before_spawn_is_definite(self):
         self.run_rmux('ls')
-        lock_path = Path(self.tmp.name, 'rmux-v2', 'locks', 'interrupted')
-        with lock_path.open('w') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            process = subprocess.Popen(
-                [str(RMUX), 'new', 'interrupted', '--detached', '--', '/bin/sleep', '30'],
-                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        script = ('import pathlib,sys,time; '
+                  'pathlib.Path(sys.argv[1]).touch(); time.sleep(30)')
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            for detached in (True, False):
+                with self.subTest(signal=sig.name, detached=detached):
+                    name = f'interrupted-{sig.name.lower()}-{detached}'
+                    lock_path = Path(self.tmp.name, 'rmux-v2', 'locks', name)
+                    socket_path = Path(self.tmp.name, 'rmux-v2', 'sessions', f'{name}.sock')
+                    pid_path = Path(self.tmp.name, 'rmux-v2', 'pids', name)
+                    marker = Path(self.tmp.name, f'{name}-started')
+                    with lock_path.open('w') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                        master = slave = None
+                        process = None
+                        try:
+                            if detached:
+                                stdin, stdout = subprocess.DEVNULL, subprocess.PIPE
+                            else:
+                                master, slave = pty.openpty()
+                                stdin = stdout = slave
+                            options = ['--detached'] if detached else []
+                            process = subprocess.Popen(
+                                [str(RMUX), 'new', name, *options, '--',
+                                 sys.executable, '-c', script, str(marker)],
+                                env=self.env, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
+                            if slave is not None:
+                                os.close(slave)
+                                slave = None
+
+                            def waiting_with_handler():
+                                try:
+                                    status = Path(f'/proc/{process.pid}/status').read_text()
+                                    caught = next(line for line in status.splitlines()
+                                                  if line.startswith('SigCgt:'))
+                                    return (int(caught.split()[1], 16) & (1 << (sig - 1))
+                                            and any(os.path.realpath(f'/proc/{process.pid}/fd/{fd}')
+                                                    == str(lock_path)
+                                                    for fd in os.listdir(f'/proc/{process.pid}/fd')))
+                                except (FileNotFoundError, ProcessLookupError):
+                                    return False
+
+                            self.wait_for(waiting_with_handler)
+                            process.send_signal(sig)
+                            _, stderr = process.communicate(timeout=2)
+                            self.assertNotEqual(process.returncode, 0)
+                            self.assertIn('interrupted', stderr)
+                            self.assertNotIn('may exist', stderr)
+                            self.assertFalse(socket_path.exists())
+                            self.assertFalse(pid_path.exists())
+                            self.assertFalse(marker.exists())
+                            self.assertEqual(self.run_rmux('ls').stdout, '')
+                        finally:
+                            if process is not None and process.poll() is None:
+                                process.kill()
+                                process.communicate()
+                            if slave is not None:
+                                os.close(slave)
+                            if master is not None:
+                                os.close(master)
+                            fcntl.flock(lock, fcntl.LOCK_UN)
+
+                    self.assertFalse(marker.exists())
+                    self.assertEqual(self.run_rmux('ls').stdout, '')
+                    with lock_path.open('r') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                    replacement = self.run_headless(
+                        'new', name, '--detached', '--', '/bin/sleep', '30')
+                    self.assertEqual(replacement.returncode, 0, replacement.stderr)
+                    self.assertEqual(self.run_rmux('kill', name).returncode, 0)
+
+    def test_interrupted_just_after_lock_acquisition_releases_lock(self):
+        source = Path(self.tmp.name, 'interrupt-flock.c')
+        library = Path(self.tmp.name, 'interrupt-flock.so')
+        source.write_text(r'''
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <signal.h>
+#include <sys/file.h>
+int flock(int fd, int operation) {
+    int (*real_flock)(int, int) = dlsym(RTLD_NEXT, "flock");
+    int result = real_flock(fd, operation);
+    if (result == 0 && operation == (LOCK_EX | LOCK_NB)) raise(SIGTERM);
+    return result;
+}
+''')
+        subprocess.run(['cc', '-shared', '-fPIC', '-o', str(library), str(source), '-ldl'],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        name = 'interrupted-acquired'
+        marker = Path(self.tmp.name, 'acquired-started')
+        script = ('import pathlib,sys,time; '
+                  'pathlib.Path(sys.argv[1]).touch(); time.sleep(30)')
+        result = subprocess.run(
+            [str(RMUX), 'new', name, '--detached', '--',
+             sys.executable, '-c', script, str(marker)],
+            env=dict(self.env, LD_PRELOAD=str(library)), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('interrupted', result.stderr)
+        self.assertNotIn('may exist', result.stderr)
+        self.assertFalse(marker.exists())
+        self.assertFalse(Path(self.tmp.name, 'rmux-v2', 'sessions', f'{name}.sock').exists())
+        self.assertFalse(Path(self.tmp.name, 'rmux-v2', 'pids', name).exists())
+        self.assertEqual(self.run_rmux('ls').stdout, '')
+        with Path(self.tmp.name, 'rmux-v2', 'locks', name).open('r') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        replacement = self.run_headless('new', name, '--detached', '--', '/bin/sleep', '30')
+        self.assertEqual(replacement.returncode, 0, replacement.stderr)
+        self.assertEqual(self.run_rmux('kill', name).returncode, 0)
+
+    def test_name_lock_serializes_startup_attach_and_kill(self):
+        self.run_rmux('ls')
+        name = 'serialized'
+        lock_path = Path(self.tmp.name, 'rmux-v2', 'locks', name)
+
+        def run_blocked(args, expected_sessions):
+            process = None
             try:
-                def waiting_with_handler():
-                    try:
-                        status = Path(f'/proc/{process.pid}/status').read_text()
-                        caught = next(line for line in status.splitlines() if line.startswith('SigCgt:'))
-                        return (int(caught.split()[1], 16) & (1 << (signal.SIGINT - 1))
-                                and any(os.path.realpath(f'/proc/{process.pid}/fd/{fd}') == str(lock_path)
-                                        for fd in os.listdir(f'/proc/{process.pid}/fd')))
-                    except (FileNotFoundError, ProcessLookupError):
-                        return False
-                self.wait_for(waiting_with_handler)
-                process.send_signal(signal.SIGINT)
+                with lock_path.open('w') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    process = subprocess.Popen(
+                        [str(RMUX), *args], env=self.env, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                        start_new_session=True)
+
+                    def has_lock_open():
+                        try:
+                            return any(os.path.realpath(f'/proc/{process.pid}/fd/{fd}')
+                                       == str(lock_path)
+                                       for fd in os.listdir(f'/proc/{process.pid}/fd'))
+                        except (FileNotFoundError, ProcessLookupError):
+                            return False
+
+                    self.wait_for(has_lock_open)
+                    self.assertIsNone(process.poll())
+                    self.assertEqual(self.run_rmux('ls').stdout.splitlines(), expected_sessions)
+                    self.assertIsNone(process.poll())
+                stdout, stderr = process.communicate(timeout=5)
+                self.assertEqual(process.returncode, 0, stderr)
+                return stdout
             finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
-            _, stderr = process.communicate(timeout=5)
-        self.assertNotEqual(process.returncode, 0)
-        self.assertIn('interrupted', stderr)
-        self.assertNotIn('may exist', stderr)
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.communicate()
+
+        run_blocked(['new', name, '--detached', '--', '/bin/sleep', '30'], [])
+        self.assertIn(name, self.run_rmux('ls').stdout.splitlines())
+        reply = run_blocked(['__prepare_v1', 'attach', name], [name])
+        self.assertTrue(reply.startswith('rmux-prepare-v1 ok '))
+        run_blocked(['kill', name], [name])
         self.assertEqual(self.run_rmux('ls').stdout, '')
 
     def test_detached_interrupted_after_spawn_preserves_server(self):
@@ -2408,14 +2537,38 @@ int bind(int fd, const struct sockaddr *addr, socklen_t len) {
         process = subprocess.Popen(
             [str(RMUX), 'new', 'interrupted', '--detached', '--', '/bin/sleep', '30'],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        competitor = None
         try:
             self.wait_for(lambda: marker.exists() and marker.read_text().strip())
             process.send_signal(signal.SIGINT)
+            competitor = subprocess.Popen(
+                [str(RMUX), 'new', 'interrupted', '--detached', '--', '/bin/sleep', '30'],
+                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            lock_path = Path(self.tmp.name, 'rmux-v2', 'locks', 'interrupted')
+
+            def competitor_waiting():
+                try:
+                    return any(os.path.realpath(f'/proc/{competitor.pid}/fd/{fd}') == str(lock_path)
+                               for fd in os.listdir(f'/proc/{competitor.pid}/fd'))
+                except (FileNotFoundError, ProcessLookupError):
+                    return False
+
+            self.wait_for(competitor_waiting)
+            time.sleep(0.1)
+            self.assertIsNone(process.poll())
+            self.assertIsNone(competitor.poll())
+            with lock_path.open('r') as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse(Path(self.tmp.name, 'rmux-v2', 'sessions', 'interrupted.sock').exists())
+            release.touch()
             _, stderr = process.communicate(timeout=5)
             self.assertNotEqual(process.returncode, 0)
             self.assertIn('interrupted', stderr)
             self.assertIn('may exist', stderr)
-            release.touch()
+            _, competitor_stderr = competitor.communicate(timeout=5)
+            self.assertNotEqual(competitor.returncode, 0)
+            self.assertIn('session already exists: interrupted', competitor_stderr)
             self.wait_for(lambda: 'interrupted' in self.run_rmux('ls').stdout.splitlines())
             self.assertEqual(self.run_rmux('ctl', 'interrupted', 'status').returncode, 0)
         finally:
@@ -2423,6 +2576,35 @@ int bind(int fd, const struct sockaddr *addr, socklen_t len) {
             if process.poll() is None:
                 process.kill()
                 process.communicate()
+            if competitor is not None and competitor.poll() is None:
+                competitor.kill()
+                competitor.communicate()
+
+        timeout_marker = Path(self.tmp.name, 'timeout-server-pid')
+        timeout_release = Path(self.tmp.name, 'timeout-release-bind')
+        timeout_env = dict(env, RMUX_TEST_BIND_MARKER=str(timeout_marker),
+                           RMUX_TEST_BIND_RELEASE=str(timeout_release))
+        timed = subprocess.Popen(
+            [str(RMUX), 'new', 'timeout', '--detached', '--', '/bin/sleep', '30'],
+            env=timeout_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.wait_for(lambda: timeout_marker.exists() and timeout_marker.read_text().strip())
+            server_pid = int(timeout_marker.read_text())
+            timed.send_signal(signal.SIGINT)
+            _, stderr = timed.communicate(timeout=7)
+            self.assertNotEqual(timed.returncode, 0)
+            self.assertIn('timed out waiting for session server', stderr)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(server_pid, 0)
+            replacement = self.run_headless('new', 'timeout', '--detached', '--',
+                                            '/bin/sleep', '30')
+            self.assertEqual(replacement.returncode, 0, replacement.stderr)
+            self.assertEqual(self.run_rmux('ctl', 'timeout', 'status').returncode, 0)
+        finally:
+            timeout_release.touch()
+            if timed.poll() is None:
+                timed.kill()
+                timed.communicate()
 
     def test_detached_headless_creation_and_existing_name(self):
         marker = Path(self.tmp.name, 'started')

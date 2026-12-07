@@ -472,7 +472,11 @@ fn prepare_session(
     term: Option<&std::ffi::OsStr>,
     cancellation: Option<&remote::Cancellation>,
 ) -> Result<PathBuf, PrepareFailure> {
-    let _lock = paths.lock(name).map_err(|error| {
+    let lock = match cancellation {
+        Some(cancellation) => paths.lock_cancellable(name, || cancellation.is_interrupted()),
+        None => paths.lock(name),
+    };
+    let _lock = lock.map_err(|error| {
         if cancellation.is_some_and(remote::Cancellation::is_interrupted) {
             "interrupted".to_owned()
         } else {
@@ -707,22 +711,34 @@ fn start_server(
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if cancellation.is_some_and(remote::Cancellation::is_interrupted) {
-            return Err(PrepareFailure::uncertain("interrupted"));
-        }
-        if paths.probe(name).map_err(|error| PrepareFailure::uncertain(error.to_string()))? {
+        let ready = match paths.probe(name) {
+            Ok(ready) => ready,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PrepareFailure::uncertain(error.to_string()));
+            }
+        };
+        if ready {
             if cancellation.is_some_and(remote::Cancellation::is_interrupted) {
                 return Err(PrepareFailure::uncertain("interrupted"));
             }
             return Ok(());
         }
-        if let Some(status) = child.try_wait()
-            .map_err(|error| PrepareFailure::uncertain(error.to_string()))?
-        {
-            return Err(format!("session server exited with {status} before becoming ready").into());
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(format!("session server exited with {status} before becoming ready").into());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PrepareFailure::uncertain(error.to_string()));
+            }
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
+            let _ = child.wait();
             return Err(PrepareFailure::uncertain("timed out waiting for session server"));
         }
         std::thread::sleep(Duration::from_millis(10));

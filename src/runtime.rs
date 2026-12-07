@@ -62,19 +62,52 @@ impl SessionPaths {
     }
 
     pub(crate) fn lock(&self, name: &str) -> io::Result<SessionLock> {
-        let path = self.locks.join(name);
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)?;
+        let file = self.open_lock(name)?;
         let result = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) };
         if result == -1 {
             return Err(io::Error::last_os_error());
         }
         Ok(SessionLock(file))
+    }
+
+    pub(crate) fn lock_cancellable(
+        &self,
+        name: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<SessionLock> {
+        let file = self.open_lock(name)?;
+        loop {
+            if cancelled() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+            }
+            // Signal handlers can restart a blocking flock, so poll only cancellable locks.
+            let result = unsafe {
+                libc::flock(
+                    std::os::fd::AsRawFd::as_raw_fd(&file),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+            };
+            if result == 0 {
+                return Ok(SessionLock(file));
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                io::ErrorKind::Interrupted => {}
+                _ => return Err(error),
+            }
+        }
+    }
+
+    fn open_lock(&self, name: &str) -> io::Result<File> {
+        let path = self.locks.join(name);
+        OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
     }
 
     pub(crate) fn probe(&self, name: &str) -> io::Result<bool> {
