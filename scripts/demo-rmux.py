@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Record rmux demos in dedicated i3 workspaces.
-Usage: python3 scripts/demo-rmux.py [--demo full|sessions|vim|remote] [output.gif]
+Usage: python3 scripts/demo-rmux.py [--demo full|sessions|vim|remote|ctl] [output.gif]
 
 Requires i3, st, ffmpeg, xclip, dunstctl, and python-xlib with XTEST support.
-The sessions, Vim, and remote demos use real terminal output without narration.
+The sessions, Vim, remote, and ctl demos use real terminal output without narration.
 The remote demo connects to pcdc through an SSH-only latency proxy. Output
 files are never overwritten. The script leaves its session and workspace open.
 """
@@ -304,6 +304,119 @@ def record_sessions_demo(keyboard: Keyboard, st: str, rmux: str) -> None:
     ):
         keyboard.chord(modifiers, key)
         time.sleep(1.2)
+
+
+def control_layout(rmux: str) -> dict:
+    result = subprocess.run(
+        [rmux, "ctl", SESSION, "status", "--json"],
+        check=True, capture_output=True, text=True,
+    )
+    status = json.loads(result.stdout)
+    if status["attached_clients"] != 1:
+        raise RuntimeError("ctl demo requires exactly one attached client")
+    return status["layout"]
+
+
+def window_buffers(tree: dict) -> dict[int, int]:
+    if tree["kind"] == "window":
+        return {tree["id"]: tree["buffer"]}
+    return {**window_buffers(tree["first"]), **window_buffers(tree["second"])}
+
+
+def new_id(before, after, description: str) -> int:
+    added = set(after) - set(before)
+    if len(added) != 1:
+        raise RuntimeError(f"ctl demo did not create exactly one {description}")
+    return added.pop()
+
+
+def record_ctl_demo(keyboard: Keyboard, st: str, rmux: str, first: int) -> None:
+    execute_visible(keyboard, "echo api ready")
+    rename_buffer(keyboard, "api")
+    keyboard.chord(("Alt_L",), "v")
+    time.sleep(0.8)
+    keyboard.chord(("Control_L",), "t")
+    time.sleep(0.8)
+    execute_visible(keyboard, "echo worker ready")
+    rename_buffer(keyboard, "worker")
+
+    layout = control_layout(rmux)
+    windows = window_buffers(layout["tree"])
+    if (
+        len(windows) != 2
+        or len(set(windows.values())) != 2
+        or set(layout["buffer_names"].values()) != {"api", "worker"}
+    ):
+        raise RuntimeError("ctl demo could not prepare the two visible buffers")
+
+    run_i3("split h")
+    second = launch_prompt(st, rmux)
+    zoom_st(keyboard)
+    run_i3(f"[id={first}] resize set width 52 ppt")
+    run_i3(f"[id={second}] focus")
+    time.sleep(1.0)
+    execute_visible(keyboard, "rmux ls")
+    time.sleep(1.0)
+    execute_visible(keyboard, f"s={SESSION}")
+    execute_visible(keyboard, "rmux ctl $s status")
+    time.sleep(1.0)
+
+    execute_visible(keyboard, "rmux ctl $s new-buffer --name logs")
+    updated = control_layout(rmux)
+    logs = new_id(layout["buffers"], updated["buffers"], "buffer")
+    if updated["buffer_names"].get(str(logs)) != "logs" or updated["active_buffer"] != logs:
+        raise RuntimeError("ctl demo did not display the logs buffer")
+    layout = updated
+    run_i3(f"[id={first}] focus")
+    execute_visible(keyboard, "echo logs ready")
+    run_i3(f"[id={second}] focus")
+    time.sleep(1.0)
+
+    execute_visible(keyboard, "rmux ctl $s split-horizontal")
+    updated = control_layout(rmux)
+    windows = window_buffers(updated["tree"])
+    window = new_id(window_buffers(layout["tree"]), windows, "window")
+    if updated["focused_window"] != window or windows[window] != logs:
+        raise RuntimeError("ctl demo did not display the new window")
+    layout = updated
+    time.sleep(1.0)
+
+    execute_visible(keyboard, "rmux ctl $s new-buffer --name jobs")
+    updated = control_layout(rmux)
+    jobs = new_id(layout["buffers"], updated["buffers"], "buffer")
+    if (
+        updated["buffer_names"].get(str(jobs)) != "jobs"
+        or updated["focused_window"] != window
+        or window_buffers(updated["tree"])[window] != jobs
+    ):
+        raise RuntimeError("ctl demo did not display the jobs buffer")
+    layout = updated
+    run_i3(f"[id={first}] focus")
+    execute_visible(keyboard, "echo jobs ready")
+    run_i3(f"[id={second}] focus")
+    time.sleep(1.0)
+
+    execute_visible(keyboard, f"rmux ctl $s move-window --window {window} up")
+    updated = control_layout(rmux)
+    before = window_buffers(layout["tree"])
+    after = window_buffers(updated["tree"])
+    if before != after or list(after).index(window) >= list(before).index(window):
+        raise RuntimeError("ctl demo did not move the jobs window up")
+    layout = updated
+    time.sleep(1.0)
+
+    execute_visible(keyboard, f"rmux ctl $s close-window --window {window}")
+    updated = control_layout(rmux)
+    if set(window_buffers(updated["tree"])) != set(after) - {window}:
+        raise RuntimeError("ctl demo did not close the jobs window")
+    layout = updated
+    time.sleep(1.0)
+
+    execute_visible(keyboard, f"rmux ctl $s close-buffer --buffer {jobs} {logs}")
+    updated = control_layout(rmux)
+    if set(updated["buffers"]) != set(layout["buffers"]) - {jobs, logs}:
+        raise RuntimeError("ctl demo did not close the jobs and logs buffers")
+    time.sleep(1.5)
 
 
 def write_delayed_ssh(directory: Path) -> None:
@@ -728,7 +841,7 @@ def suppress_notifications():
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Record an rmux terminal demo")
-    parser.add_argument("--demo", choices=("full", "sessions", "vim", "remote"), default="full")
+    parser.add_argument("--demo", choices=("full", "sessions", "vim", "remote", "ctl"), default="full")
     parser.add_argument("output", nargs="?", help="GIF output path")
     args = parser.parse_args()
     if not os.environ.get("DISPLAY"):
@@ -774,7 +887,7 @@ def main() -> int:
         time.sleep(0.7)
         rect = capture_rect(demo_output["rect"], screen.width_in_pixels, screen.height_in_pixels)
         width, height = rect["width"], rect["height"]
-        if args.demo in ("sessions", "remote"):
+        if args.demo in ("sessions", "remote", "ctl"):
             disclosure = None
             if args.demo == "remote":
                 directory = Path(temporary.name)
@@ -811,6 +924,17 @@ def main() -> int:
             return 0
         if args.demo == "sessions":
             record_sessions_demo(keyboard, st, rmux)
+            stop_recording(recorder)
+            recorder = None
+            export_gif(capture, output)
+            print(f"GIF: {output}")
+            print(f"Demo session: {SESSION}")
+            print(f"Demo workspace: {WORKSPACE}")
+            print(f"Reattach with: {rmux} attach {SESSION}")
+            print("The demo client and session are left open for inspection.")
+            return 0
+        if args.demo == "ctl":
+            record_ctl_demo(keyboard, st, rmux, first)
             stop_recording(recorder)
             recorder = None
             export_gif(capture, output)

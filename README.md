@@ -12,6 +12,10 @@
 
 ![rmux remote demo: create, list, and attach an SSH session, with Vim-mode prediction under artificial latency](docs/rmux-remote.gif)
 
+**Session control:** Use `rmux ctl` from a separate terminal to manage buffers and windows without attaching.
+
+![rmux control demo: a separate terminal creates and closes buffers and windows in an attached session](docs/rmux-ctl.gif)
+
 rmux keeps named terminal sessions running independently of the terminal windows attached to them. Each session has one shared split layout and one or more independently running buffers.
 
 See the [full guide](docs/README.md) for installation, keyboard controls, Vim navigation, and configuration.
