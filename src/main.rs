@@ -150,11 +150,16 @@ impl PrepareFailure {
             return self.error;
         }
         let check = match target {
-            Some(target) if target.bytes().all(|byte|
-                byte.is_ascii_alphanumeric() || b"._-@".contains(&byte)) => {
-                format!("rmux ls {target}")
+            Some(target) => {
+                let destination = format!("{target}:{name}");
+                let destination = if destination.bytes().all(|byte|
+                    byte.is_ascii_alphanumeric() || b"._-@:".contains(&byte)) {
+                    destination
+                } else {
+                    format!("'{}'", destination.replace('\'', "'\\''"))
+                };
+                format!("rmux ctl {destination} status")
             }
-            Some(target) => format!("rmux ls '{}'", target.replace('\'', "'\\''")),
             None => "rmux ls".into(),
         };
         format!("{}; session {name:?} may exist; check with `{check}`", self.error)
@@ -201,14 +206,12 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    if args.first().is_some_and(|arg| arg == "__prepare") {
-        // Run on the remote host. The SSH caller needs either the socket path
-        // or a failure that says whether the session might have been created.
+    if args.first().is_some_and(|arg| arg == "__prepare_v1") {
         let preparation = (|| {
             let (mode, name, cwd, command, term) = parse_prepare_args(&args[1..])?;
             let paths = SessionPaths::new().map_err(|error| error.to_string())?;
             let socket = prepare_session(
-                &mode, &name, &paths, cwd.as_deref(), &command, term.as_deref(),
+                &mode, &name, &paths, cwd.as_deref(), &command, term.as_deref(), None,
             )?;
             Ok::<_, PrepareFailure>((mode, name, socket))
         })();
@@ -218,8 +221,11 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
         match preparation {
             Ok((mode, name, socket)) => {
                 // Once prepared, even a failed reply can leave the session running.
-                let reply = stdout.write_all(socket.as_os_str().as_bytes())
-                    .and_then(|()| stdout.write_all(b"\n"));
+                let reply = (|| {
+                    stdout.write_all(remote::PREPARE_SUCCESS_V1)?;
+                    stdout.write_all(socket.as_os_str().as_bytes())?;
+                    stdout.write_all(b"\n")
+                })();
                 reply.map_err(|error| {
                     PrepareFailure::uncertain(format!("could not report remote socket path: {error}"))
                         .report(&mode, &name, None)
@@ -353,10 +359,28 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
     if mode == "new" && !detached {
         client::validate_terminal().map_err(|error| error.to_string())?;
     }
-    prepare_session(&mode, &name, &paths, cwd.as_deref(), &command, None)
+    let cancellation = if mode == "new" {
+        Some(remote::Cancellation::install().map_err(|error| error.to_string())?)
+    } else {
+        None
+    };
+    prepare_session(&mode, &name, &paths, cwd.as_deref(), &command, None, cancellation.as_ref())
         .map_err(|error| error.report(&mode, &name, None))?;
     if detached {
         return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(cancellation) = cancellation {
+        let result = client::attach_socket_cancellable(
+            &paths.socket_path(&name),
+            &name,
+            config.expect("non-kill commands load config"),
+            &cancellation,
+        );
+        return match result {
+            Err(_) if cancellation.is_interrupted() => Ok(ExitCode::SUCCESS),
+            result => result.map(|()| ExitCode::SUCCESS)
+                .map_err(|error| PrepareFailure::uncertain(error.to_string()).report(&mode, &name, None)),
+        };
     }
     client::attach(
         &paths,
@@ -446,14 +470,24 @@ fn prepare_session(
     cwd: Option<&std::path::Path>,
     command: &[OsString],
     term: Option<&std::ffi::OsStr>,
+    cancellation: Option<&remote::Cancellation>,
 ) -> Result<PathBuf, PrepareFailure> {
-    let _lock = paths.lock(name).map_err(|error| error.to_string())?;
+    let _lock = paths.lock(name).map_err(|error| {
+        if cancellation.is_some_and(remote::Cancellation::is_interrupted) {
+            "interrupted".to_owned()
+        } else {
+            error.to_string()
+        }
+    })?;
+    if cancellation.is_some_and(remote::Cancellation::is_interrupted) {
+        return Err(PrepareFailure::definite("interrupted"));
+    }
     let existing = paths.probe(name).map_err(|error| error.to_string())?;
     if session_creation_needed(mode, name, existing)? {
         paths
             .remove_stale(name)
             .map_err(|error| error.to_string())?;
-        start_server(name, paths, cwd, command, term)?;
+        start_server(name, paths, cwd, command, term, cancellation)?;
     }
     Ok(paths.socket_path(name))
 }
@@ -610,6 +644,7 @@ fn start_server(
     cwd: Option<&std::path::Path>,
     command: &[OsString],
     term: Option<&std::ffi::OsStr>,
+    cancellation: Option<&remote::Cancellation>,
 ) -> Result<(), PrepareFailure> {
     if let Some(cwd) = cwd {
         let metadata = std::fs::metadata(cwd)
@@ -663,13 +698,22 @@ fn start_server(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr);
+    if cancellation.is_some_and(remote::Cancellation::is_interrupted) {
+        return Err(PrepareFailure::definite("interrupted"));
+    }
     let mut child = server
         .spawn()
         .map_err(|error| format!("could not create session: {error}"))?;
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        if cancellation.is_some_and(remote::Cancellation::is_interrupted) {
+            return Err(PrepareFailure::uncertain("interrupted"));
+        }
         if paths.probe(name).map_err(|error| PrepareFailure::uncertain(error.to_string()))? {
+            if cancellation.is_some_and(remote::Cancellation::is_interrupted) {
+                return Err(PrepareFailure::uncertain("interrupted"));
+            }
             return Ok(());
         }
         if let Some(status) = child.try_wait()
@@ -690,6 +734,45 @@ mod tests {
     use super::{Response, parse_args, parse_prepare_args, session_creation_needed, validate_name};
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    #[test]
+    fn uncertain_remote_creation_advice_targets_the_exact_ssh_session() {
+        for (host, name) in [
+            ("localhost", "work"),
+            ("local", "work"),
+            ("user@example.com", "work"),
+            ("host'$(false)", "name with 'quotes'"),
+        ] {
+            let report = super::PrepareFailure::uncertain("connection lost")
+                .report("new", name, Some(host));
+            let command = report.split('`').nth(1).expect("recovery command");
+            let script = format!("rmux() {{ printf '%s\\0' \"$@\"; }}; {command}");
+            let output = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let args = output.stdout.split(|byte| *byte == 0)
+                .filter(|arg| !arg.is_empty())
+                .map(|arg| OsString::from(std::str::from_utf8(arg).unwrap()))
+                .collect::<Vec<_>>();
+            let (mode, parsed_name, target, _, action, _) = parse_args(&args).unwrap();
+            assert_eq!(mode, "ctl");
+            assert_eq!(parsed_name.as_deref(), Some(name));
+            assert_eq!(target.as_deref(), Some(host));
+            assert_eq!(action, [OsString::from("status")]);
+        }
+    }
+
+    #[test]
+    fn creation_advice_is_only_given_for_uncertain_creation() {
+        assert_eq!(
+            super::PrepareFailure::uncertain("lost").report("new", "work", None),
+            "lost; session \"work\" may exist; check with `rmux ls`"
+        );
+        assert_eq!(super::PrepareFailure::definite("lost").report("new", "work", Some("host")), "lost");
+        assert_eq!(super::PrepareFailure::uncertain("lost").report("attach", "work", Some("host")), "lost");
+    }
 
     #[test]
     fn remote_prepare_accepts_new_and_preserves_cwd_command_and_term() {

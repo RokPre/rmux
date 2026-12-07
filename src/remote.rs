@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub(crate) const PREPARE_SUCCESS_V1: &[u8] = b"rmux-prepare-v1 ok ";
+
 pub(crate) fn operation_argv(mode: &str, name: Option<&str>) -> Result<Vec<OsString>, String> {
     match mode {
         "ls" => Ok(vec![OsString::from("rmux"), OsString::from("ls")]),
@@ -32,7 +34,7 @@ pub(crate) fn prepare_argv(
     if !matches!(mode, "new" | "attach") {
         return Err(format!("remote {mode} is not implemented"));
     }
-    let mut argv = vec!["rmux".into(), "__prepare".into(), mode.into(), name.into()];
+    let mut argv = vec!["rmux".into(), "__prepare_v1".into(), mode.into(), name.into()];
     if let Some(term) = term.filter(|term| !term.is_empty()) {
         argv.push("--term".into());
         argv.push(term.to_owned());
@@ -404,25 +406,7 @@ impl RemoteSsh {
         let term = std::env::var_os("TERM").filter(|term| !term.is_empty());
         let argv = prepare_argv(mode, name, cwd, command, term.as_deref())?;
         let output = cancelled_output(&mut self.command(&argv)?, cancellation)?;
-        if let Some(reply) = output.stdout.strip_suffix(b"\n") {
-            if let Ok(failure) = serde_json::from_slice::<crate::PrepareFailure>(reply) {
-                if failure.protocol == 1 {
-                    return Err(failure);
-                }
-                return Err(crate::PrepareFailure::uncertain(
-                    "remote prepare returned an unsupported failure reply",
-                ));
-            }
-        }
-        if !output.status.success() {
-            return Err(crate::PrepareFailure::uncertain(prepare_failure(output.status, &output.stderr)));
-        }
-        let path = output.stdout.strip_suffix(b"\n")
-            .ok_or_else(|| crate::PrepareFailure::uncertain("remote prepare returned an incomplete socket path"))?;
-        if path.is_empty() || path.contains(&b'\n') || path.contains(&0) {
-            return Err(crate::PrepareFailure::uncertain("remote prepare returned an invalid socket path"));
-        }
-        Ok(PathBuf::from(OsString::from_vec(path.to_vec())))
+        parse_prepare_reply(&output)
     }
 
     pub(crate) fn forward(
@@ -615,6 +599,31 @@ impl Drop for RemoteSsh {
         terminate_master(&mut self.master);
         let _ = fs::remove_dir_all(&self.directory);
     }
+}
+
+fn parse_prepare_reply(output: &Output) -> Result<PathBuf, crate::PrepareFailure> {
+    if let Some(reply) = output.stdout.strip_suffix(b"\n") {
+        if let Ok(failure) = serde_json::from_slice::<crate::PrepareFailure>(reply) {
+            if failure.protocol == 1 {
+                return Err(failure);
+            }
+            return Err(crate::PrepareFailure::uncertain(
+                "remote prepare returned an unsupported failure reply",
+            ));
+        }
+    }
+    if !output.status.success() {
+        return Err(crate::PrepareFailure::uncertain(prepare_failure(output.status, &output.stderr)));
+    }
+    let reply = output.stdout.strip_prefix(PREPARE_SUCCESS_V1).ok_or_else(|| {
+        crate::PrepareFailure::uncertain("remote prepare returned a missing or unsupported success reply")
+    })?;
+    let path = reply.strip_suffix(b"\n")
+        .ok_or_else(|| crate::PrepareFailure::uncertain("remote prepare returned an incomplete socket path"))?;
+    if path.is_empty() || path.contains(&b'\n') || path.contains(&0) {
+        return Err(crate::PrepareFailure::uncertain("remote prepare returned an invalid socket path"));
+    }
+    Ok(PathBuf::from(OsString::from_vec(path.to_vec())))
 }
 
 fn prepare_failure(status: ExitStatus, stderr: &[u8]) -> String {
@@ -878,6 +887,25 @@ time.sleep(30)
     }
 
     #[test]
+    fn prepare_reply_preserves_socket_path_bytes() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let path = b"/tmp/path \xff\t.sock";
+        let mut stdout = super::PREPARE_SUCCESS_V1.to_vec();
+        stdout.extend_from_slice(path);
+        stdout.push(b'\n');
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout,
+            stderr: Vec::new(),
+        };
+        assert_eq!(
+            super::parse_prepare_reply(&output).unwrap(),
+            PathBuf::from(OsString::from_vec(path.to_vec()))
+        );
+    }
+
+    #[test]
     fn remote_list_and_kill_dispatch_to_rmux_commands() {
         assert_eq!(
             operation_argv("ls", None).unwrap(),
@@ -906,7 +934,7 @@ time.sleep(30)
             argv,
             vec![
                 "rmux".into(),
-                "__prepare".into(),
+                "__prepare_v1".into(),
                 "new".into(),
                 "a name".into(),
                 "--term".into(),

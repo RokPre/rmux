@@ -3,6 +3,7 @@ import json
 import os
 import pty
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -2125,11 +2126,12 @@ class Sessions(unittest.TestCase):
                 os.close(output_master)
 
     def test_remote_prepare_reports_broken_socket_reply_after_creation(self):
+        name = 'broken-reply'
         read_fd, write_fd = os.pipe()
         os.close(read_fd)
         try:
             result = subprocess.run(
-                [str(RMUX), '__prepare', 'new', 'broken-reply', '--', '/bin/sleep', '30'],
+                [str(RMUX), '__prepare_v1', 'new', name, '--', '/bin/sleep', '30'],
                 env=self.env, stdin=subprocess.DEVNULL, stdout=write_fd,
                 stderr=subprocess.PIPE, text=True, start_new_session=True, timeout=5)
         finally:
@@ -2138,7 +2140,32 @@ class Sessions(unittest.TestCase):
         self.assertIn('could not report remote socket path', result.stderr)
         self.assertIn('may exist', result.stderr)
         self.assertIn('rmux ls', result.stderr)
-        self.assertIn('broken-reply', self.run_rmux('ls').stdout.splitlines())
+        self.assertIn(name, self.run_rmux('ls').stdout.splitlines())
+
+    def test_remote_prepare_replies_preserve_socket_path_bytes(self):
+        runtime = Path(os.fsdecode(os.fsencode(self.tmp.name) + b'/raw-\xff'))
+        runtime.mkdir()
+        env = dict(self.env, XDG_RUNTIME_DIR=str(runtime))
+        name = 'raw-path'
+        path = os.fsencode(runtime / 'rmux-v2' / 'sessions' / f'{name}.sock')
+        try:
+            for mode in ('new', 'attach'):
+                with self.subTest(mode=mode):
+                    command = ['--', '/bin/sleep', '30'] if mode == 'new' else []
+                    result = subprocess.run(
+                        [str(RMUX), '__prepare_v1', mode, name, *command],
+                        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, start_new_session=True, timeout=5)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, b'rmux-prepare-v1 ok ' + path + b'\n')
+        finally:
+            subprocess.run([str(RMUX), 'kill', name], env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+
+    def test_remote_prepare_rejects_unacknowledged_command(self):
+        result = self.run_headless('__prepare', 'new', 'legacy', '--', '/bin/sleep', '30')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.run_rmux('ls').stdout, '')
 
     def test_remote_new_reports_creation_outcomes_without_retry(self):
         import shlex
@@ -2221,6 +2248,10 @@ class Sessions(unittest.TestCase):
             self.assertNotEqual(masked.returncode, 0)
             self.assertIn('session already exists', masked.stderr)
             self.assertNotIn('may exist', masked.stderr)
+            missing = interactive('attach', 'host:missing')
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn('session does not exist: missing', missing.stderr)
+            self.assertNotIn('may exist', missing.stderr)
             self.env['RMUX_TEST_SAFETY_MODE'] = 'normal'
             invalid = self.run_headless('new', 'host:invalid', '--detached',
                                         '--cwd', str(remote_runtime / 'missing'))
@@ -2239,20 +2270,20 @@ class Sessions(unittest.TestCase):
                                      '--', '/bin/sleep', '30')
             self.assertNotEqual(lost.returncode, 0)
             self.assertIn('may exist', lost.stderr)
-            self.assertIn('rmux ls host', lost.stderr)
+            self.assertIn('`rmux ctl host:lost-detached status`', lost.stderr)
             self.assertIn('lost-detached', remote_run('ls').stdout.splitlines())
             lost_interactive = interactive('new', 'host:lost-interactive',
                                            '--', '/bin/sleep', '30')
             self.assertNotEqual(lost_interactive.returncode, 0)
             self.assertIn('may exist', lost_interactive.stderr)
-            self.assertIn('rmux ls host', lost_interactive.stderr)
+            self.assertIn('`rmux ctl host:lost-interactive status`', lost_interactive.stderr)
             self.assertIn('lost-interactive', remote_run('ls').stdout.splitlines())
             quoted = self.run_headless('new', 'host;danger:quoted', '--detached',
                                        '--', '/bin/sleep', '30')
             self.assertNotEqual(quoted.returncode, 0)
             self.assertIn('may exist', quoted.stderr)
             check = quoted.stderr.split('`')[1]
-            self.assertEqual(shlex.split(check), ['rmux', 'ls', 'host;danger'])
+            self.assertEqual(shlex.split(check), ['rmux', 'ctl', 'host;danger:quoted', 'status'])
             self.assertIn('quoted', remote_run('ls').stdout.splitlines())
 
             self.env['RMUX_TEST_SAFETY_MODE'] = 'incomplete'
@@ -2261,6 +2292,7 @@ class Sessions(unittest.TestCase):
             self.assertNotEqual(incomplete.returncode, 0)
             self.assertIn('incomplete socket path', incomplete.stderr)
             self.assertIn('may exist', incomplete.stderr)
+            self.assertIn('`rmux ctl host:incomplete status`', incomplete.stderr)
             self.assertIn('incomplete', remote_run('ls').stdout.splitlines())
 
             self.env['RMUX_TEST_SAFETY_MODE'] = 'reported-uncertain'
@@ -2269,7 +2301,7 @@ class Sessions(unittest.TestCase):
             self.assertNotEqual(reported.returncode, 0)
             self.assertIn('probe failed', reported.stderr)
             self.assertIn('may exist', reported.stderr)
-            self.assertIn('rmux ls host', reported.stderr)
+            self.assertIn('`rmux ctl host:reported-uncertain status`', reported.stderr)
             self.assertIn('reported-uncertain', remote_run('ls').stdout.splitlines())
 
             self.env['RMUX_TEST_SAFETY_MODE'] = 'unsupported'
@@ -2278,6 +2310,7 @@ class Sessions(unittest.TestCase):
             self.assertNotEqual(unsupported.returncode, 0)
             self.assertIn('unsupported failure reply', unsupported.stderr)
             self.assertIn('may exist', unsupported.stderr)
+            self.assertIn('`rmux ctl host:unsupported status`', unsupported.stderr)
             self.assertIn('unsupported', remote_run('ls').stdout.splitlines())
 
             self.env['RMUX_TEST_SAFETY_MODE'] = 'normal'
@@ -2285,34 +2318,111 @@ class Sessions(unittest.TestCase):
             self.assertNotEqual(forwarded.returncode, 0)
             self.assertIn('forward', forwarded.stderr)
             self.assertIn('may exist', forwarded.stderr)
-            self.assertIn('rmux ls host', forwarded.stderr)
+            self.assertIn('`rmux ctl host:forwarded status`', forwarded.stderr)
             self.assertIn('forwarded', remote_run('ls').stdout.splitlines())
             attached = interactive('attach', 'host:ordinary')
             self.assertNotEqual(attached.returncode, 0)
             self.assertIn('forward', attached.stderr)
             self.assertNotIn('may exist', attached.stderr)
-            self.assertNotIn('rmux ls', attached.stderr)
+            self.assertNotIn('check with', attached.stderr)
 
             self.env['RMUX_TEST_SAFETY_MODE'] = 'attach-fail'
             attach_failed = interactive('new', 'host:attach-failed', '--', '/bin/sleep', '30')
             self.assertNotEqual(attach_failed.returncode, 0)
             self.assertIn('may exist', attach_failed.stderr)
-            self.assertIn('rmux ls host', attach_failed.stderr)
+            self.assertIn('`rmux ctl host:attach-failed status`', attach_failed.stderr)
             self.assertIn('attach-failed', remote_run('ls').stdout.splitlines())
             existing_attach = interactive('attach', 'host:ordinary')
             self.assertNotEqual(existing_attach.returncode, 0)
             self.assertNotIn('may exist', existing_attach.stderr)
-            self.assertNotIn('rmux ls', existing_attach.stderr)
+            self.assertNotIn('check with', existing_attach.stderr)
 
             calls = [shlex.split(json.loads(line)) for line in log.read_text().splitlines()]
-            creations = [call[3] for call in calls if call[1:3] == ['__prepare', 'new']]
-            self.assertEqual(creations, ['ordinary', 'ordinary', 'ordinary', 'invalid',
-                                         'lost-detached', 'lost-interactive', 'quoted',
-                                         'incomplete', 'reported-uncertain', 'unsupported',
-                                         'forwarded', 'attach-failed'])
+            creations = [call[3] for call in calls if call[2] == 'new']
+            self.assertEqual(creations, [
+                'ordinary', 'ordinary', 'ordinary', 'invalid', 'lost-detached',
+                'lost-interactive', 'quoted', 'incomplete', 'reported-uncertain',
+                'unsupported', 'forwarded', 'attach-failed',
+            ])
+            attachments = [call for call in calls if call[2] == 'attach']
+            self.assertEqual(len(attachments), 3)
+            self.assertTrue(all(call[1] == '__prepare_v1' for call in calls))
         finally:
             for name in names:
                 remote_run('kill', name)
+
+    def test_detached_interrupted_before_spawn_is_definite(self):
+        self.run_rmux('ls')
+        lock_path = Path(self.tmp.name, 'rmux-v2', 'locks', 'interrupted')
+        with lock_path.open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = subprocess.Popen(
+                [str(RMUX), 'new', 'interrupted', '--detached', '--', '/bin/sleep', '30'],
+                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                def waiting_with_handler():
+                    try:
+                        status = Path(f'/proc/{process.pid}/status').read_text()
+                        caught = next(line for line in status.splitlines() if line.startswith('SigCgt:'))
+                        return (int(caught.split()[1], 16) & (1 << (signal.SIGINT - 1))
+                                and any(os.path.realpath(f'/proc/{process.pid}/fd/{fd}') == str(lock_path)
+                                        for fd in os.listdir(f'/proc/{process.pid}/fd')))
+                    except (FileNotFoundError, ProcessLookupError):
+                        return False
+                self.wait_for(waiting_with_handler)
+                process.send_signal(signal.SIGINT)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            _, stderr = process.communicate(timeout=5)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn('interrupted', stderr)
+        self.assertNotIn('may exist', stderr)
+        self.assertEqual(self.run_rmux('ls').stdout, '')
+
+    def test_detached_interrupted_after_spawn_preserves_server(self):
+        # A stopped orphaned process group receives SIGHUP when its creator exits;
+        # hold bind without stopping the server so the test exercises interruption.
+        source = Path(self.tmp.name, 'pause-bind.c')
+        library = Path(self.tmp.name, 'pause-bind.so')
+        source.write_text(r'''
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <unistd.h>
+int bind(int fd, const struct sockaddr *addr, socklen_t len) {
+    FILE *marker = fopen(getenv("RMUX_TEST_BIND_MARKER"), "w");
+    if (marker) { fprintf(marker, "%ld\n", (long)getpid()); fclose(marker); }
+    while (access(getenv("RMUX_TEST_BIND_RELEASE"), F_OK) != 0) usleep(10000);
+    int (*real_bind)(int, const struct sockaddr *, socklen_t) = dlsym(RTLD_NEXT, "bind");
+    return real_bind(fd, addr, len);
+}
+''')
+        subprocess.run(['cc', '-shared', '-fPIC', '-o', str(library), str(source), '-ldl'],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        marker = Path(self.tmp.name, 'server-pid')
+        release = Path(self.tmp.name, 'release-bind')
+        env = dict(self.env, LD_PRELOAD=str(library), RMUX_TEST_BIND_MARKER=str(marker),
+                   RMUX_TEST_BIND_RELEASE=str(release))
+        process = subprocess.Popen(
+            [str(RMUX), 'new', 'interrupted', '--detached', '--', '/bin/sleep', '30'],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.wait_for(lambda: marker.exists() and marker.read_text().strip())
+            process.send_signal(signal.SIGINT)
+            _, stderr = process.communicate(timeout=5)
+            self.assertNotEqual(process.returncode, 0)
+            self.assertIn('interrupted', stderr)
+            self.assertIn('may exist', stderr)
+            release.touch()
+            self.wait_for(lambda: 'interrupted' in self.run_rmux('ls').stdout.splitlines())
+            self.assertEqual(self.run_rmux('ctl', 'interrupted', 'status').returncode, 0)
+        finally:
+            release.touch()
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
 
     def test_detached_headless_creation_and_existing_name(self):
         marker = Path(self.tmp.name, 'started')
@@ -2418,7 +2528,7 @@ class Sessions(unittest.TestCase):
         self.wait_for(lambda: '41 124\n' in marker.read_text())
         self.assertIsNone(client.poll())
 
-    def test_detached_remote_prepares_without_forwarding(self):
+    def test_remote_prepare_requires_acknowledgement_before_forwarding(self):
         import shlex
 
         fake_bin = Path(self.tmp.name, 'fake-bin')
@@ -2435,14 +2545,35 @@ class Sessions(unittest.TestCase):
             ' pathlib.Path(args[args.index("-S") + 1]).touch()\n'
             ' while True: time.sleep(10)\n'
             'if "-O" in args:\n'
-            ' raise SystemExit(0 if args[args.index("-O") + 1] == "exit" else 1)\n'
+            ' operation = args[args.index("-O") + 1]\n'
+            ' if operation == "forward":\n'
+            '  with open(os.environ["RMUX_TEST_FORWARD_PATH"], "ab") as out:\n'
+            '   out.write(os.fsencode(os.environ["RMUX_REMOTE_SOCKET"]) + b"\\0")\n'
+            ' raise SystemExit(0 if operation == "exit" else 1)\n'
             'if os.environ.get("RMUX_TEST_SSH_FAIL"):\n'
             ' print("session already exists: remote", file=sys.stderr)\n'
             ' raise SystemExit(1)\n'
-            'print("/tmp/remote.sock")\n'
+            'reply = os.environ.get("RMUX_TEST_SSH_REPLY")\n'
+            'sys.stdout.buffer.write(bytes.fromhex(reply) if reply is not None '
+            'else b"rmux-prepare-v1 ok /tmp/remote.sock\\n")\n'
+            'raise SystemExit(int(os.environ.get("RMUX_TEST_SSH_STATUS", "0")))\n'
         )
         ssh.chmod(0o755)
-        self.env.update(PATH=f'{fake_bin}:{self.env["PATH"]}', RMUX_TEST_SSH_LOG=str(log))
+        forward_path = Path(self.tmp.name, 'forward-path')
+        self.env.update(PATH=f'{fake_bin}:{self.env["PATH"]}', RMUX_TEST_SSH_LOG=str(log),
+                        RMUX_TEST_FORWARD_PATH=str(forward_path))
+
+        def interactive(mode):
+            master, slave = pty.openpty()
+            try:
+                return subprocess.run(
+                    [str(RMUX), mode, 'host:remote'], env=self.env,
+                    stdin=slave, stdout=slave, stderr=subprocess.PIPE, text=True,
+                    start_new_session=True, timeout=5)
+            finally:
+                os.close(master)
+                os.close(slave)
+
         name = "remote 'quoted; $(echo nope)"
         cwd = "directory 'quoted; $(echo nope)"
         command = ['/bin/echo', '', '$HOME', "quote'\"; $(echo nope)", '雪', '--detached']
@@ -2454,7 +2585,7 @@ class Sessions(unittest.TestCase):
         self.assertIn('-M', calls[0])
         self.assertNotIn('-O', calls[1])
         self.assertEqual(shlex.split(calls[1][-1]),
-                         ['rmux', '__prepare', 'new', name, '--term', 'xterm',
+                         ['rmux', '__prepare_v1', 'new', name, '--term', 'xterm',
                           '--cwd', cwd, '--', *command])
         self.assertEqual(calls[2][calls[2].index('-O') + 1], 'exit')
 
@@ -2467,8 +2598,93 @@ class Sessions(unittest.TestCase):
         self.assertIn('-M', calls[3])
         self.assertNotIn('-O', calls[4])
         self.assertEqual(shlex.split(calls[4][-1]),
-                         ['rmux', '__prepare', 'new', 'remote', '--term', 'xterm'])
+                         ['rmux', '__prepare_v1', 'new', 'remote', '--term', 'xterm'])
         self.assertEqual(calls[5][calls[5].index('-O') + 1], 'exit')
+
+        self.env.pop('RMUX_TEST_SSH_FAIL')
+        prefix = b'rmux-prepare-v1 ok '
+        cases = [
+            ('valid bytes', prefix + b'/tmp/\xff remote.sock\n', 0, None),
+            ('legacy path', b'/tmp/remote.sock\n', 0, 'missing or unsupported success reply'),
+            ('arbitrary output', b'forced command accepted\n', 0, 'missing or unsupported success reply'),
+            ('empty', b'', 0, 'missing or unsupported success reply'),
+            ('wrong version', b'rmux-prepare-v2 ok /tmp/remote.sock\n', 0,
+             'missing or unsupported success reply'),
+            ('banner', b'banner\n' + prefix + b'/tmp/remote.sock\n', 0,
+             'missing or unsupported success reply'),
+            ('incomplete', prefix + b'/tmp/remote.sock', 0, 'incomplete socket path'),
+            ('empty path', prefix + b'\n', 0, 'invalid socket path'),
+            ('embedded newline', prefix + b'/tmp/remote\n.sock\n', 0, 'invalid socket path'),
+            ('embedded nul', prefix + b'/tmp/remote\x00.sock\n', 0, 'invalid socket path'),
+            ('failed exit', prefix + b'/tmp/remote.sock\n', 1, 'remote prepare failed'),
+        ]
+        for label, reply, status, error in cases:
+            with self.subTest(reply=label):
+                self.env['RMUX_TEST_SSH_REPLY'] = reply.hex()
+                self.env['RMUX_TEST_SSH_STATUS'] = str(status)
+                result = self.run_headless('new', 'host:remote', '--detached')
+                if error is None:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stderr)
+                    self.assertIn('may exist', result.stderr)
+
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(calls), 6 + 3 * len(cases))
+        for index in range(6, len(calls), 3):
+            self.assertIn('-M', calls[index])
+            self.assertEqual(shlex.split(calls[index + 1][-1])[:3],
+                             ['rmux', '__prepare_v1', 'new'])
+            self.assertEqual(calls[index + 2][calls[index + 2].index('-O') + 1], 'exit')
+
+        # Both interactive operations must reject invalid replies before forwarding.
+        for label, reply, status, error in cases:
+            if error is None:
+                continue
+            for mode in ('new', 'attach'):
+                with self.subTest(mode=mode, reply=label):
+                    self.env['RMUX_TEST_SSH_REPLY'] = reply.hex()
+                    self.env['RMUX_TEST_SSH_STATUS'] = str(status)
+                    result = interactive(mode)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stderr)
+                    if mode == 'new':
+                        self.assertIn('may exist', result.stderr)
+                    else:
+                        self.assertNotIn('may exist', result.stderr)
+                    previous_count = len(calls)
+                    calls = [json.loads(line) for line in log.read_text().splitlines()]
+                    self.assertEqual(len(calls), previous_count + 3)
+                    self.assertIn('-M', calls[-3])
+                    self.assertEqual(shlex.split(calls[-2][-1])[:3],
+                                     ['rmux', '__prepare_v1', mode])
+                    self.assertEqual(calls[-1][calls[-1].index('-O') + 1], 'exit')
+        self.assertFalse(forward_path.exists())
+
+        # A valid acknowledgement must carry the original bytes to forwarding.
+        self.env['RMUX_TEST_SSH_REPLY'] = (prefix + b'/tmp/\xff remote.sock\n').hex()
+        self.env['RMUX_TEST_SSH_STATUS'] = '0'
+        for mode in ('new', 'attach'):
+            with self.subTest(mode=mode, reply='valid bytes'):
+                result = interactive(mode)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('forward', result.stderr)
+                if mode == 'new':
+                    self.assertIn('may exist', result.stderr)
+                else:
+                    self.assertNotIn('may exist', result.stderr)
+                previous_count = len(calls)
+                calls = [json.loads(line) for line in log.read_text().splitlines()]
+                current = calls[previous_count:]
+                prepare = [call for call in current if '-M' not in call and '-O' not in call]
+                forwards = [call for call in current if '-O' in call
+                            and call[call.index('-O') + 1] == 'forward']
+                self.assertEqual(len(prepare), 1)
+                self.assertEqual(shlex.split(prepare[0][-1])[:3],
+                                 ['rmux', '__prepare_v1', mode])
+                self.assertEqual(len(forwards), 1)
+        self.assertEqual(forward_path.read_bytes(), b'/tmp/\xff remote.sock\0' * 2)
 
     def test_normal_new_attaches_and_passes_detached_command_argument(self):
         marker = Path(self.tmp.name, 'normal-argv')
