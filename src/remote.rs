@@ -157,13 +157,13 @@ fn bounded_status(command: &mut Command, limit: Duration) {
     terminate_child(&mut child);
 }
 
-fn cancelled_output(command: &mut Command, cancellation: &Cancellation) -> Result<Output, String> {
+fn cancelled_output(command: &mut Command, cancellation: &Cancellation) -> Result<Output, crate::PrepareFailure> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| crate::PrepareFailure::definite(format!("could not run remote prepare: {error}")))?;
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let stdout_reader = thread::spawn(move || {
@@ -176,7 +176,8 @@ fn cancelled_output(command: &mut Command, cancellation: &Cancellation) -> Resul
         let _ = std::io::Read::read_to_end(&mut std::io::BufReader::new(stderr), &mut bytes);
         bytes
     });
-    let status = wait_child(&mut child, cancellation)?;
+    let status = wait_child(&mut child, cancellation)
+        .map_err(|error| crate::PrepareFailure::uncertain(format!("could not run remote prepare: {error}")))?;
     Ok(Output {
         status,
         stdout: stdout_reader.join().unwrap_or_default(),
@@ -398,18 +399,28 @@ impl RemoteSsh {
         cwd: Option<&std::path::Path>,
         command: &[OsString],
         cancellation: &Cancellation,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PathBuf, crate::PrepareFailure> {
         cancellation.check()?;
         let term = std::env::var_os("TERM").filter(|term| !term.is_empty());
         let argv = prepare_argv(mode, name, cwd, command, term.as_deref())?;
-        let output = cancelled_output(&mut self.command(&argv)?, cancellation)
-            .map_err(|error| format!("could not run remote prepare: {error}"))?;
-        if !output.status.success() {
-            return Err(prepare_failure(output.status, &output.stderr));
+        let output = cancelled_output(&mut self.command(&argv)?, cancellation)?;
+        if let Some(reply) = output.stdout.strip_suffix(b"\n") {
+            if let Ok(failure) = serde_json::from_slice::<crate::PrepareFailure>(reply) {
+                if failure.protocol == 1 {
+                    return Err(failure);
+                }
+                return Err(crate::PrepareFailure::uncertain(
+                    "remote prepare returned an unsupported failure reply",
+                ));
+            }
         }
-        let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+        if !output.status.success() {
+            return Err(crate::PrepareFailure::uncertain(prepare_failure(output.status, &output.stderr)));
+        }
+        let path = output.stdout.strip_suffix(b"\n")
+            .ok_or_else(|| crate::PrepareFailure::uncertain("remote prepare returned an incomplete socket path"))?;
         if path.is_empty() || path.contains(&b'\n') || path.contains(&0) {
-            return Err("remote prepare returned an invalid socket path".into());
+            return Err(crate::PrepareFailure::uncertain("remote prepare returned an invalid socket path"));
         }
         Ok(PathBuf::from(OsString::from_vec(path.to_vec())))
     }

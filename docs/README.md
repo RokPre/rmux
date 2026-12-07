@@ -38,18 +38,20 @@ This builds the release binary and installs it as `~/.local/bin/rmux`. It replac
 The basic commands are:
 
 ```sh
-rmux new SESSION [--cwd DIRECTORY] [-- COMMAND [ARG...]]
+rmux new SESSION [--detached] [--cwd DIRECTORY] [-- COMMAND [ARG...]]
 rmux attach SESSION
 rmux kill SESSION
 rmux ls [HOST]
-rmux new HOST:SESSION [--cwd DIRECTORY] [-- COMMAND [ARG...]]
+rmux new HOST:SESSION [--detached] [--cwd DIRECTORY] [-- COMMAND [ARG...]]
 rmux attach HOST:SESSION
 rmux kill HOST:SESSION
 rmux --version
 rmux -v
 ```
 
-For remote session commands, `HOST` may be `host` or `user@host`, as resolved by OpenSSH. `new` creates a session and attaches; it fails if the name already exists. `attach` requires an existing session. Without a command, a new session starts the selected host user's interactive shell. When creating a session, `--cwd` selects its working directory on that host; `-- COMMAND ...` runs that argv there.
+For remote session commands, `HOST` may be `host` or `user@host`, as resolved by OpenSSH. `new` creates a session and attaches by default; `--detached` creates it without attaching or requiring a terminal. `new` fails if the name already exists. `attach` requires an existing session. Without a command, a new session starts the selected host user's interactive shell. When creating a session, `--cwd` selects its working directory on that host; `-- COMMAND ...` runs that argv there. `--detached` and `--cwd` can appear in either order before `--`.
+
+Detached creation returns once the session is ready, not when its program finishes. If no terminal size is available, the session starts at 80 columns by 24 rows; attaching resizes visible buffers to the attached terminal. An interactive `new` checks that the terminal is usable before creating the session. If a later error says the session may exist, check `rmux ls` or `rmux ls HOST` before retrying.
 
 Without a host prefix, session commands operate locally. `ls` without an argument, or with `local` or `localhost`, lists local sessions; `rmux ls HOST` lists sessions on that SSH host (optionally `user@host`).
 
@@ -57,7 +59,7 @@ Without a host prefix, session commands operate locally. `ls` without an argumen
 
 ## Remote sessions
 
-Remote sessions use the system `ssh` command and your OpenSSH configuration, identities/agent, authentication, port, and proxy or jump-host settings. Install a compatible `rmux` executable on both the local and remote hosts; the remote executable must be available as `rmux` in the SSH command's `PATH`. Commands that attach require the SSH server to allow Unix-domain socket (StreamLocal) forwarding; remote `ctl` does not.
+Remote sessions use the system `ssh` command and your OpenSSH configuration, identities/agent, authentication, port, and proxy or jump-host settings. Install a compatible `rmux` executable on both the local and remote hosts; the remote executable must be available as `rmux` in the SSH command's `PATH`. Commands that attach require the SSH server to allow Unix-domain socket (StreamLocal) forwarding; detached creation and remote `ctl` do not.
 
 The remote `rmux` server and its buffers run on the remote host. The local rmux client renders the terminal UI and handles local clipboard yanks (which require local `xclip` as described above). `--cwd` is a remote directory, and the command following `--` runs remotely with its arguments.
 

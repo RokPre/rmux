@@ -47,7 +47,8 @@ pub(crate) fn debug_log(message: std::fmt::Arguments<'_>) {
     }
 }
 const USAGE: &str = "usage:
-  rmux new SESSION|HOST:SESSION [--cwd DIRECTORY] [-- COMMAND [ARG...]]
+  rmux new SESSION [--detached] [--cwd DIRECTORY] [-- COMMAND [ARG...]]
+  rmux new HOST:SESSION [--detached] [--cwd DIRECTORY] [-- COMMAND [ARG...]]
   rmux attach|kill SESSION|HOST:SESSION
   rmux ctl SESSION|HOST:SESSION status [--json]
   rmux ctl SESSION|HOST:SESSION new-buffer [--name NAME] [--cwd DIR] [--window ID | --hidden] [-- PROGRAM ARG...]
@@ -128,6 +129,44 @@ pub(crate) struct Response {
     pub continuation_version: Option<u16>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct PrepareFailure {
+    protocol: u8,
+    error: String,
+    may_exist: bool,
+}
+
+impl PrepareFailure {
+    fn definite(error: impl Into<String>) -> Self {
+        Self { protocol: 1, error: error.into(), may_exist: false }
+    }
+
+    fn uncertain(error: impl Into<String>) -> Self {
+        Self { protocol: 1, error: error.into(), may_exist: true }
+    }
+
+    fn report(self, mode: &str, name: &str, target: Option<&str>) -> String {
+        if mode != "new" || !self.may_exist {
+            return self.error;
+        }
+        let check = match target {
+            Some(target) if target.bytes().all(|byte|
+                byte.is_ascii_alphanumeric() || b"._-@".contains(&byte)) => {
+                format!("rmux ls {target}")
+            }
+            Some(target) => format!("rmux ls '{}'", target.replace('\'', "'\\''")),
+            None => "rmux ls".into(),
+        };
+        format!("{}; session {name:?} may exist; check with `{check}`", self.error)
+    }
+}
+
+impl From<String> for PrepareFailure {
+    fn from(error: String) -> Self {
+        Self::definite(error)
+    }
+}
+
 fn main() -> ExitCode {
     match run(env::args_os().skip(1).collect()) {
         Ok(status) => status,
@@ -163,23 +202,44 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
     }
 
     if args.first().is_some_and(|arg| arg == "__prepare") {
-        let (mode, name, cwd, command, term) = parse_prepare_args(&args[1..])?;
-        let paths = SessionPaths::new().map_err(|error| error.to_string())?;
-        let socket = prepare_session(
-            &mode,
-            &name,
-            &paths,
-            cwd.as_deref(),
-            &command,
-            term.as_deref(),
-        )?;
+        // Run on the remote host. The SSH caller needs either the socket path
+        // or a failure that says whether the session might have been created.
+        let preparation = (|| {
+            let (mode, name, cwd, command, term) = parse_prepare_args(&args[1..])?;
+            let paths = SessionPaths::new().map_err(|error| error.to_string())?;
+            let socket = prepare_session(
+                &mode, &name, &paths, cwd.as_deref(), &command, term.as_deref(),
+            )?;
+            Ok::<_, PrepareFailure>((mode, name, socket))
+        })();
+
         use std::io::Write;
         let mut stdout = std::io::stdout().lock();
-        stdout
-            .write_all(socket.as_os_str().as_bytes())
-            .and_then(|()| stdout.write_all(b"\n"))
-            .map_err(|error| format!("could not report remote socket path: {error}"))?;
-        return Ok(ExitCode::SUCCESS);
+        match preparation {
+            Ok((mode, name, socket)) => {
+                // Once prepared, even a failed reply can leave the session running.
+                let reply = stdout.write_all(socket.as_os_str().as_bytes())
+                    .and_then(|()| stdout.write_all(b"\n"));
+                reply.map_err(|error| {
+                    PrepareFailure::uncertain(format!("could not report remote socket path: {error}"))
+                        .report(&mode, &name, None)
+                })?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Err(failure) => {
+                // Send the failure to the SSH caller, then report it on stderr.
+                let reply = serde_json::to_vec(&failure)
+                    .map_err(|error| format!("could not encode remote prepare failure: {error}"))?;
+                let reply_result = stdout.write_all(&reply).and_then(|()| stdout.write_all(b"\n"));
+                let mode = args.get(1).and_then(|arg| arg.to_str()).unwrap_or("");
+                let name = args.get(2).and_then(|arg| arg.to_str()).unwrap_or("");
+                let message = failure.report(mode, name, None);
+                return Err(match reply_result {
+                    Ok(()) => message,
+                    Err(error) => format!("{message}; could not report remote prepare failure: {error}"),
+                });
+            }
+        }
     }
 
     if args.first().is_some_and(|arg| arg == "__serve") {
@@ -198,27 +258,35 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    let (mode, name, remote, cwd, command) = parse_args(&args)?;
+    let (mode, name, remote, cwd, command, detached) = parse_args(&args)?;
     if let Some(target) = remote {
-        let config = if matches!(mode.as_str(), "new" | "attach") {
+        let config = if matches!(mode.as_str(), "new" | "attach") && !detached {
             Some(Config::load()?)
         } else {
             None
         };
+        if mode == "new" && !detached {
+            client::validate_terminal().map_err(|error| error.to_string())?;
+        }
         let cancellation = remote::Cancellation::install().map_err(|error| error.to_string())?;
         let ssh = remote::RemoteSsh::connect(&target, &cancellation)?;
         if matches!(mode.as_str(), "new" | "attach") {
             let name = name.expect("remote session commands require a name");
-            let remote_socket =
-                ssh.prepare_session(&mode, &name, cwd.as_deref(), &command, &cancellation)?;
-            let _forward = ssh.forward(&remote_socket, &cancellation)?;
+            let remote_socket = ssh
+                .prepare_session(&mode, &name, cwd.as_deref(), &command, &cancellation)
+                .map_err(|error| error.report(&mode, &name, Some(&target)))?;
+            if detached {
+                return Ok(ExitCode::SUCCESS);
+            }
+            let _forward = ssh.forward(&remote_socket, &cancellation)
+                .map_err(|error| PrepareFailure::uncertain(error).report(&mode, &name, Some(&target)))?;
             client::attach_socket_cancellable(
                 _forward.local_path(),
                 &name,
                 config.expect("attachment commands load config"),
                 &cancellation,
             )
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| PrepareFailure::uncertain(error.to_string()).report(&mode, &name, Some(&target)))?;
             return Ok(ExitCode::SUCCESS);
         }
         if mode == "ctl" {
@@ -262,7 +330,7 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    let config = if mode == "kill" {
+    let config = if mode == "kill" || detached {
         None
     } else {
         Some(Config::load()?)
@@ -282,14 +350,21 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    prepare_session(&mode, &name, &paths, cwd.as_deref(), &command, None)?;
+    if mode == "new" && !detached {
+        client::validate_terminal().map_err(|error| error.to_string())?;
+    }
+    prepare_session(&mode, &name, &paths, cwd.as_deref(), &command, None)
+        .map_err(|error| error.report(&mode, &name, None))?;
+    if detached {
+        return Ok(ExitCode::SUCCESS);
+    }
     client::attach(
         &paths,
         &name,
         config.expect("non-kill commands load config"),
     )
     .map(|()| ExitCode::SUCCESS)
-    .map_err(|error| error.to_string())
+    .map_err(|error| PrepareFailure::uncertain(error.to_string()).report(&mode, &name, None))
 }
 
 fn run_control(paths: &SessionPaths, name: &str, command: &[OsString]) -> Result<String, String> {
@@ -351,8 +426,8 @@ fn parse_prepare_args(
             _ => index += 1,
         }
     }
-    let (mode, name, remote, cwd, command) = parse_args(&args)?;
-    if remote.is_some() || !matches!(mode.as_str(), "new" | "attach") {
+    let (mode, name, remote, cwd, command, detached) = parse_args(&args)?;
+    if remote.is_some() || detached || !matches!(mode.as_str(), "new" | "attach") {
         return Err("invalid remote prepare operation".into());
     }
     Ok((
@@ -371,7 +446,7 @@ fn prepare_session(
     cwd: Option<&std::path::Path>,
     command: &[OsString],
     term: Option<&std::ffi::OsStr>,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, PrepareFailure> {
     let _lock = paths.lock(name).map_err(|error| error.to_string())?;
     let existing = paths.probe(name).map_err(|error| error.to_string())?;
     if session_creation_needed(mode, name, existing)? {
@@ -402,6 +477,7 @@ fn parse_args(
         Option<String>,
         Option<PathBuf>,
         Vec<OsString>,
+        bool,
     ),
     String,
 > {
@@ -422,7 +498,7 @@ fn parse_args(
         if let Some(target) = remote.as_deref() {
             validate_remote_target(target)?;
         }
-        return Ok(("ls".into(), None, remote, None, Vec::new()));
+        return Ok(("ls".into(), None, remote, None, Vec::new(), false));
     }
     if !matches!(mode, "new" | "attach" | "kill" | "ctl") || args.len() < 2 {
         return Err(usage());
@@ -436,11 +512,19 @@ fn parse_args(
     let mut index = 2;
     let mut cwd = None;
     let mut command = Vec::new();
+    let mut detached = false;
     match mode {
         "new" => {
-            if args.get(index).is_some_and(|arg| arg == "--cwd") {
-                cwd = Some(PathBuf::from(args.get(index + 1).ok_or_else(usage)?));
-                index += 2;
+            while let Some(arg) = args.get(index) {
+                if arg == "--cwd" && cwd.is_none() {
+                    cwd = Some(PathBuf::from(args.get(index + 1).ok_or_else(usage)?));
+                    index += 2;
+                } else if arg == "--detached" && !detached {
+                    detached = true;
+                    index += 1;
+                } else {
+                    break;
+                }
             }
             if index < args.len() {
                 if args[index] != "--" || index + 1 == args.len() {
@@ -457,7 +541,7 @@ fn parse_args(
         _ => {}
     }
 
-    Ok((mode.into(), Some(name), remote, cwd, command))
+    Ok((mode.into(), Some(name), remote, cwd, command, detached))
 }
 
 fn parse_destination(destination: &str) -> Result<(String, Option<String>), String> {
@@ -526,7 +610,7 @@ fn start_server(
     cwd: Option<&std::path::Path>,
     command: &[OsString],
     term: Option<&std::ffi::OsStr>,
-) -> Result<(), String> {
+) -> Result<(), PrepareFailure> {
     if let Some(cwd) = cwd {
         let metadata = std::fs::metadata(cwd)
             .map_err(|error| format!("invalid working directory {}: {error}", cwd.display()))?;
@@ -534,7 +618,7 @@ fn start_server(
             return Err(format!(
                 "working directory is not a directory: {}",
                 cwd.display()
-            ));
+            ).into());
         }
     }
 
@@ -585,17 +669,17 @@ fn start_server(
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if paths.probe(name).map_err(|error| error.to_string())? {
+        if paths.probe(name).map_err(|error| PrepareFailure::uncertain(error.to_string()))? {
             return Ok(());
         }
-        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            return Err(format!(
-                "could not create session: server exited with {status}"
-            ));
+        if let Some(status) = child.try_wait()
+            .map_err(|error| PrepareFailure::uncertain(error.to_string()))?
+        {
+            return Err(format!("session server exited with {status} before becoming ready").into());
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
-            return Err("timed out waiting for session server".into());
+            return Err(PrepareFailure::uncertain("timed out waiting for session server"));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -654,6 +738,7 @@ mod tests {
             vec!["kill", "work"],
             vec!["ls"],
             vec!["up", "work"],
+            vec!["new", "work", "--detached"],
         ] {
             let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
             assert!(parse_prepare_args(&args).is_err());
@@ -696,12 +781,72 @@ mod tests {
             "echo hello",
         ]
         .map(OsString::from);
-        let (mode, name, remote, cwd, command) = parse_args(&args).unwrap();
+        let (mode, name, remote, cwd, command, detached) = parse_args(&args).unwrap();
         assert_eq!(mode, "new");
         assert_eq!(name.as_deref(), Some("work"));
         assert_eq!(remote, None);
         assert_eq!(cwd.unwrap(), PathBuf::from("/tmp/project"));
         assert_eq!(command, ["sh", "-c", "echo hello"].map(OsString::from));
+        assert!(!detached);
+    }
+
+    #[test]
+    fn parses_detached_creation_options_in_either_order() {
+        let args = ["new", "work", "--detached"].map(OsString::from);
+        let (_, _, _, cwd, command, detached) = parse_args(&args).unwrap();
+        assert!(detached);
+        assert!(cwd.is_none());
+        assert!(command.is_empty());
+
+        for options in [
+            ["--detached", "--cwd", "/tmp/work dir"],
+            ["--cwd", "/tmp/work dir", "--detached"],
+        ] {
+            let args = ["new", "work"]
+                .into_iter()
+                .chain(options)
+                .chain(["--", "program", "--detached", "--cwd", "two words", "--"])
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            let (_, _, _, cwd, command, detached) = parse_args(&args).unwrap();
+            assert!(detached);
+            assert_eq!(cwd, Some(PathBuf::from("/tmp/work dir")));
+            assert_eq!(
+                command,
+                ["program", "--detached", "--cwd", "two words", "--"].map(OsString::from)
+            );
+        }
+    }
+
+    #[test]
+    fn detached_options_do_not_consume_command_arguments_or_cwd_operand() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut args = ["new", "work", "--cwd", "--detached", "--", "program", "--detached"]
+            .map(OsString::from)
+            .to_vec();
+        args.push(OsString::from_vec(vec![0xff, b'x']));
+        let (_, _, _, cwd, command, detached) = parse_args(&args).unwrap();
+        assert!(!detached);
+        assert_eq!(cwd, Some(PathBuf::from("--detached")));
+        assert_eq!(command, args[5..]);
+    }
+
+    #[test]
+    fn rejects_invalid_detached_options() {
+        for args in [
+            vec!["new", "work", "--detached", "--detached"],
+            vec!["new", "work", "--cwd", "/tmp", "--cwd", "/tmp"],
+            vec!["new", "work", "--detached", "--cwd"],
+            vec!["new", "work", "--detached", "--"],
+            vec!["new", "work", "--detached", "--unknown"],
+            vec!["attach", "work", "--detached"],
+            vec!["kill", "work", "--detached"],
+            vec!["ls", "local", "--detached"],
+        ] {
+            let parsed = args.iter().map(OsString::from).collect::<Vec<_>>();
+            assert!(parse_args(&parsed).is_err(), "accepted {args:?}");
+        }
     }
 
     #[test]
@@ -710,12 +855,13 @@ mod tests {
             [("host:work", "host"), ("user@host:work", "user@host")]
         {
             let args = ["attach", destination].map(OsString::from);
-            let (mode, name, remote, cwd, command) = parse_args(&args).unwrap();
+            let (mode, name, remote, cwd, command, detached) = parse_args(&args).unwrap();
             assert_eq!(mode, "attach");
             assert_eq!(name.as_deref(), Some("work"));
             assert_eq!(remote.as_deref(), Some(expected_target));
             assert!(cwd.is_none());
             assert!(command.is_empty());
+            assert!(!detached);
         }
     }
 

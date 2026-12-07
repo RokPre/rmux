@@ -382,6 +382,62 @@ class RemoteSessions(unittest.TestCase):
         self.assertIsNone(proc.poll(), 'remote session exited')
         self.disconnect(proc)
 
+    def test_remote_detached_creation_without_tty_preserves_cwd_and_argv(self):
+        name = self.session_name("detached 'quoted; $(echo nope)")
+        remote = f'{TARGET}:{name}'
+        self.assertNotIn(name, self.remote_ls())
+        self.remote_names.add(name)
+        cwd = self.root / "work dir 'quoted; $(echo nope)"
+        cwd.mkdir()
+        marker = self.root / 'detached argv.json'
+        duplicate_marker = self.root / 'duplicate argv.json'
+        arguments = ['', 'two words', '$HOME', "quote'\"; $(echo nope)", '雪',
+                     '--detached', '--cwd', '--']
+        script = (
+            'import json,os,sys,time\n'
+            'path = sys.argv[1]\n'
+            'with open(path + ".tmp", "w") as out:\n'
+            ' json.dump({"cwd": os.getcwd(), "argv": sys.argv[2:]}, out)\n'
+            'os.replace(path + ".tmp", path)\n'
+            'print("REMOTE_DETACHED_READY", flush=True)\n'
+            'time.sleep(180)\n'
+        )
+
+        def create(output):
+            return subprocess.run(
+                [str(RMUX), 'new', remote, '--detached', '--cwd', str(cwd), '--',
+                 'python3', '-u', '-c', script, str(output), *arguments],
+                env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, timeout=15, start_new_session=True,
+            )
+
+        result = create(marker)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.wait_for(marker.exists, 'remote detached command did not start')
+        self.assertEqual(json.loads(marker.read_text()), {'cwd': str(cwd), 'argv': arguments})
+        self.assertIn(name, self.remote_ls())
+
+        def remote_status():
+            return json.loads(self.run_rmux('ctl', remote, 'status', '--json').stdout)
+
+        status = remote_status()
+        self.assertEqual(status['session'], name)
+        self.assertEqual(status['attached_clients'], 0)
+        duplicate = create(duplicate_marker)
+        self.assertNotEqual(duplicate.returncode, 0)
+        self.assertIn('session already exists', duplicate.stderr)
+        self.assertFalse(duplicate_marker.exists())
+        self.assertEqual(remote_status()['attached_clients'], 0)
+
+        attached, terminal = self.start_pty('attach', remote)
+        self.wait_pty_output(terminal, b'REMOTE_DETACHED_READY')
+        self.wait_for(lambda: remote_status()['attached_clients'] == 1,
+                      'remote detached session did not count the attached client')
+        self.disconnect(attached)
+        self.wait_for(lambda: remote_status()['attached_clients'] == 0,
+                      'remote detached session did not survive client disconnect')
+        self.assertIn(name, self.remote_ls())
+
     def test_remote_new_attach_persists_after_disconnect_and_kill(self):
         name = self.session_name('remote-persist')
         self.assertNotIn(name, self.remote_ls(), 'persistence test name already exists remotely')
@@ -662,11 +718,15 @@ class RemoteSessions(unittest.TestCase):
             "print('/run/user/0/rmux-v2/sessions/fake.sock')",
         ))
         env = self.fake_ssh_env('forward-denied', body)
-        result = self.run_rmux('new', f'{TARGET}:{local_name}', '--',
-                               'sh', '-c', 'true', check=False, env=env)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('forwarding', result.stderr.lower())
-        self.assertIn('administratively prohibited', result.stderr)
+        process, terminal = self.start_pty('new', f'{TARGET}:{local_name}', '--',
+                                           'sh', '-c', 'true', env=env)
+        output = self.wait_pty_output(terminal, f'rmux ls {TARGET}'.encode())
+        process.wait(timeout=5)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn(b'forwarding', output.lower())
+        self.assertIn(b'may exist', output)
+        self.assertIn(b'administratively prohibited', output)
+        self.assertIn(f'rmux ls {TARGET}'.encode(), output)
         self.assertEqual(self.run_rmux('ls').stdout.splitlines(), [local_name])
 
     def test_missing_remote_rmux_does_not_fall_back_to_local_sessions(self):

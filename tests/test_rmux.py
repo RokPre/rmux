@@ -4,8 +4,11 @@ import os
 import pty
 import select
 import socket
+import struct
 import subprocess
+import sys
 import tempfile
+import termios
 import threading
 import time
 import unittest
@@ -148,6 +151,11 @@ class Sessions(unittest.TestCase):
         return subprocess.run([str(RMUX), *args], env=self.env, text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
 
+    def run_headless(self, *args, cwd=None):
+        return subprocess.run([str(RMUX), *args], env=self.env, cwd=cwd, text=True,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, start_new_session=True, timeout=5)
+
     def test_invalid_config_fails_before_session_start(self):
         config = self.config_dir / 'rmux' / 'config.toml'
         config.parent.mkdir()
@@ -184,8 +192,10 @@ class Sessions(unittest.TestCase):
             except OSError:
                 return
 
-    def start(self, *args, cwd=None):
+    def start(self, *args, cwd=None, size=None):
         master, slave = pty.openpty()
+        if size is not None:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', *size, 0, 0))
         process = subprocess.Popen([str(RMUX.resolve()), *args], env=self.env, cwd=cwd, stdin=slave,
                                    stdout=slave, stderr=slave, start_new_session=True)
         os.close(slave)
@@ -2014,6 +2024,466 @@ class Sessions(unittest.TestCase):
             self.assertEqual(local_only['layout']['buffers'], [1])
         finally:
             remote_run('kill', name)
+
+    def test_interactive_new_rejects_unusable_terminals_before_creating(self):
+        fake_bin = Path(self.tmp.name, 'preflight-bin')
+        fake_bin.mkdir()
+        ssh_marker = Path(self.tmp.name, 'ssh-started')
+        ssh = fake_bin / 'ssh'
+        ssh.write_text(f'#!/bin/sh\ntouch "{ssh_marker}"\nexit 1\n')
+        ssh.chmod(0o755)
+        self.env['PATH'] = f'{fake_bin}:{self.env["PATH"]}'
+        marker = Path(self.tmp.name, 'program-started')
+        command = [sys.executable, '-c',
+                   'import pathlib,sys; pathlib.Path(sys.argv[1]).touch()', str(marker)]
+
+        for destination in ('local-preflight', 'host:remote-preflight'):
+            with self.subTest(destination=destination):
+                result = self.run_headless('new', destination, '--', *command)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('terminal', result.stderr)
+                self.assertIn('--detached', result.stderr)
+                self.assertNotIn('may exist', result.stderr)
+        self.assertFalse(ssh_marker.exists())
+
+        master, slave = pty.openpty()
+        write_only = os.open(os.ttyname(slave), os.O_WRONLY | os.O_NOCTTY)
+        read_only = os.open(os.ttyname(slave), os.O_RDONLY | os.O_NOCTTY)
+        try:
+            for stdin, stdout in ((subprocess.DEVNULL, slave), (slave, subprocess.DEVNULL),
+                                  (write_only, slave), (slave, read_only)):
+                with self.subTest(stdin=stdin, stdout=stdout):
+                    result = subprocess.run(
+                        [str(RMUX), 'new', 'mixed-preflight', '--', *command], env=self.env,
+                        stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, text=True,
+                        start_new_session=True, timeout=5)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('terminal', result.stderr)
+                    self.assertNotIn('may exist', result.stderr)
+
+            # A controlling tty cannot make redirected stdin usable by the client.
+            result = subprocess.run(
+                [str(RMUX), 'new', 'controlling-preflight', '--', *command], env=self.env,
+                stdin=subprocess.DEVNULL, stdout=slave, stderr=subprocess.PIPE, text=True,
+                start_new_session=True,
+                preexec_fn=lambda: fcntl.ioctl(slave, termios.TIOCSCTTY, 0), timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('terminal', result.stderr)
+        finally:
+            for fd in (master, slave, write_only, read_only):
+                os.close(fd)
+
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.run_rmux('ls').stdout, '')
+        for args in (('attach', 'missing'), ('kill', 'missing')):
+            result = self.run_headless(*args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn('may exist', result.stderr)
+            self.assertNotIn('requires a readable terminal', result.stderr)
+        invalid = self.run_headless('new', 'invalid-cwd', '--detached',
+                                    '--cwd', str(Path(self.tmp.name, 'missing')))
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn('invalid working directory', invalid.stderr)
+        self.assertNotIn('may exist', invalid.stderr)
+        self.assertEqual(self.run_rmux('ls').stdout, '')
+
+    def test_local_new_reports_terminal_failure_after_creation(self):
+        trigger = Path(self.tmp.name, 'redraw')
+        script = ('import os,sys,time\n'
+                  'while not os.path.exists(sys.argv[1]): time.sleep(.01)\n'
+                  'os.write(1, b"redraw requested\\n")\n'
+                  'time.sleep(30)\n')
+        input_master, input_slave = pty.openpty()
+        output_master, output_slave = pty.openpty()
+        process = subprocess.Popen(
+            [str(RMUX), 'new', 'local-post-create', '--',
+             sys.executable, '-c', script, str(trigger)],
+            env=self.env, stdin=input_slave, stdout=output_slave, stderr=subprocess.PIPE,
+            text=True, start_new_session=True)
+        os.close(input_slave)
+        os.close(output_slave)
+        try:
+            def attached():
+                status = self.run_rmux('ctl', 'local-post-create', 'status', '--json')
+                return status.returncode == 0 and json.loads(status.stdout)['attached_clients'] == 1
+
+            self.wait_for(attached)
+            os.close(output_master)
+            output_master = None
+            trigger.touch()
+            _, stderr = process.communicate(timeout=5)
+            self.assertNotEqual(process.returncode, 0)
+            self.assertIn('may exist', stderr)
+            self.assertIn('rmux ls', stderr)
+            self.assertIn('local-post-create', self.run_rmux('ls').stdout.splitlines())
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+            os.close(input_master)
+            if output_master is not None:
+                os.close(output_master)
+
+    def test_remote_prepare_reports_broken_socket_reply_after_creation(self):
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run(
+                [str(RMUX), '__prepare', 'new', 'broken-reply', '--', '/bin/sleep', '30'],
+                env=self.env, stdin=subprocess.DEVNULL, stdout=write_fd,
+                stderr=subprocess.PIPE, text=True, start_new_session=True, timeout=5)
+        finally:
+            os.close(write_fd)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('could not report remote socket path', result.stderr)
+        self.assertIn('may exist', result.stderr)
+        self.assertIn('rmux ls', result.stderr)
+        self.assertIn('broken-reply', self.run_rmux('ls').stdout.splitlines())
+
+    def test_remote_new_reports_creation_outcomes_without_retry(self):
+        import shlex
+
+        remote_runtime = Path(self.tmp.name, 'safety-remote-runtime')
+        remote_runtime.mkdir()
+        remote_env = dict(self.env, XDG_RUNTIME_DIR=str(remote_runtime))
+        fake_bin = Path(self.tmp.name, 'safety-fake-bin')
+        fake_bin.mkdir()
+        log = Path(self.tmp.name, 'safety-ssh-commands')
+        ssh = fake_bin / 'ssh'
+        ssh.write_text(
+            '#!/usr/bin/env python3\n'
+            'import json, os, pathlib, shlex, socket, subprocess, sys, time\n'
+            'args = sys.argv[1:]\n'
+            'mode = os.environ.get("RMUX_TEST_SAFETY_MODE", "normal")\n'
+            'if "-M" in args:\n'
+            ' if mode == "auth":\n'
+            '  print("authentication denied", file=sys.stderr); raise SystemExit(255)\n'
+            ' pathlib.Path(args[args.index("-S") + 1]).touch()\n'
+            ' while True: time.sleep(10)\n'
+            'if "-O" in args:\n'
+            ' if args[args.index("-O") + 1] == "forward":\n'
+            '  if mode == "attach-fail":\n'
+            '   listener = socket.socket(socket.AF_UNIX); listener.bind(os.environ["RMUX_LOCAL_SOCKET"])\n'
+            '   listener.close(); raise SystemExit(0)\n'
+            '  print("forward denied", file=sys.stderr); raise SystemExit(255)\n'
+            ' raise SystemExit(0)\n'
+            'with open(os.environ["RMUX_TEST_SAFETY_LOG"], "a") as out:\n'
+            ' out.write(json.dumps(args[-1]) + "\\n")\n'
+            'env = dict(os.environ, XDG_RUNTIME_DIR=os.environ["RMUX_TEST_SAFETY_RUNTIME"])\n'
+            'env["PATH"] = os.environ["RMUX_TEST_SAFETY_REPO"] + ":" + env["PATH"]\n'
+            'result = subprocess.run(["/bin/sh", "-c", args[-1]], env=env,\n'
+            '                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n'
+            'if mode == "lost":\n'
+            ' print("connection lost", file=sys.stderr); raise SystemExit(255)\n'
+            'if mode == "incomplete":\n'
+            ' sys.stdout.buffer.write(result.stdout.rstrip(b"\\n")); raise SystemExit(0)\n'
+            'if mode == "reported-uncertain":\n'
+            ' print(json.dumps({"protocol": 1, "error": "probe failed", "may_exist": True})); raise SystemExit(1)\n'
+            'if mode == "unsupported":\n'
+            ' print(json.dumps({"protocol": 2, "error": "unknown", "may_exist": False})); raise SystemExit(0)\n'
+            'sys.stdout.buffer.write(result.stdout)\n'
+            'sys.stderr.buffer.write(result.stderr)\n'
+            'raise SystemExit(0 if mode == "masked" else result.returncode)\n'
+        )
+        ssh.chmod(0o755)
+        self.env.update(PATH=f'{fake_bin}:{self.env["PATH"]}',
+                        RMUX_TEST_SAFETY_LOG=str(log),
+                        RMUX_TEST_SAFETY_RUNTIME=str(remote_runtime),
+                        RMUX_TEST_SAFETY_REPO=str(RMUX.parent))
+
+        def remote_run(*args):
+            return subprocess.run([str(RMUX), *args], env=remote_env, text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+
+        def interactive(*args):
+            master, slave = pty.openpty()
+            try:
+                return subprocess.run([str(RMUX), *args], env=self.env, stdin=slave, stdout=slave,
+                                      stderr=subprocess.PIPE, text=True, start_new_session=True,
+                                      timeout=8)
+            finally:
+                os.close(master)
+                os.close(slave)
+
+        names = ('ordinary', 'lost-detached', 'lost-interactive', 'quoted', 'incomplete',
+                 'reported-uncertain', 'unsupported', 'forwarded', 'attach-failed')
+        try:
+            ordinary = self.run_headless('new', 'host:ordinary', '--detached',
+                                         '--', '/bin/sleep', '30')
+            self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+            self.assertIn('ordinary', remote_run('ls').stdout.splitlines())
+            duplicate = self.run_headless('new', 'host:ordinary', '--detached')
+            self.assertNotEqual(duplicate.returncode, 0)
+            self.assertIn('session already exists', duplicate.stderr)
+            self.assertNotIn('may exist', duplicate.stderr)
+            self.env['RMUX_TEST_SAFETY_MODE'] = 'masked'
+            masked = self.run_headless('new', 'host:ordinary', '--detached')
+            self.assertNotEqual(masked.returncode, 0)
+            self.assertIn('session already exists', masked.stderr)
+            self.assertNotIn('may exist', masked.stderr)
+            self.env['RMUX_TEST_SAFETY_MODE'] = 'normal'
+            invalid = self.run_headless('new', 'host:invalid', '--detached',
+                                        '--cwd', str(remote_runtime / 'missing'))
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn('invalid working directory', invalid.stderr)
+            self.assertNotIn('may exist', invalid.stderr)
+
+            self.env['RMUX_TEST_SAFETY_MODE'] = 'auth'
+            auth = self.run_headless('new', 'host:auth', '--detached')
+            self.assertNotEqual(auth.returncode, 0)
+            self.assertIn('authentication', auth.stderr)
+            self.assertNotIn('may exist', auth.stderr)
+
+            self.env['RMUX_TEST_SAFETY_MODE'] = 'lost'
+            lost = self.run_headless('new', 'host:lost-detached', '--detached',
+                                     '--', '/bin/sleep', '30')
+            self.assertNotEqual(lost.returncode, 0)
+            self.assertIn('may exist', lost.stderr)
+            self.assertIn('rmux ls host', lost.stderr)
+            self.assertIn('lost-detached', remote_run('ls').stdout.splitlines())
+            lost_interactive = interactive('new', 'host:lost-interactive',
+                                           '--', '/bin/sleep', '30')
+            self.assertNotEqual(lost_interactive.returncode, 0)
+            self.assertIn('may exist', lost_interactive.stderr)
+            self.assertIn('rmux ls host', lost_interactive.stderr)
+            self.assertIn('lost-interactive', remote_run('ls').stdout.splitlines())
+            quoted = self.run_headless('new', 'host;danger:quoted', '--detached',
+                                       '--', '/bin/sleep', '30')
+            self.assertNotEqual(quoted.returncode, 0)
+            self.assertIn('may exist', quoted.stderr)
+            check = quoted.stderr.split('`')[1]
+            self.assertEqual(shlex.split(check), ['rmux', 'ls', 'host;danger'])
+            self.assertIn('quoted', remote_run('ls').stdout.splitlines())
+
+            self.env['RMUX_TEST_SAFETY_MODE'] = 'incomplete'
+            incomplete = self.run_headless('new', 'host:incomplete', '--detached',
+                                           '--', '/bin/sleep', '30')
+            self.assertNotEqual(incomplete.returncode, 0)
+            self.assertIn('incomplete socket path', incomplete.stderr)
+            self.assertIn('may exist', incomplete.stderr)
+            self.assertIn('incomplete', remote_run('ls').stdout.splitlines())
+
+            self.env['RMUX_TEST_SAFETY_MODE'] = 'reported-uncertain'
+            reported = self.run_headless('new', 'host:reported-uncertain', '--detached',
+                                         '--', '/bin/sleep', '30')
+            self.assertNotEqual(reported.returncode, 0)
+            self.assertIn('probe failed', reported.stderr)
+            self.assertIn('may exist', reported.stderr)
+            self.assertIn('rmux ls host', reported.stderr)
+            self.assertIn('reported-uncertain', remote_run('ls').stdout.splitlines())
+
+            self.env['RMUX_TEST_SAFETY_MODE'] = 'unsupported'
+            unsupported = self.run_headless('new', 'host:unsupported', '--detached',
+                                            '--', '/bin/sleep', '30')
+            self.assertNotEqual(unsupported.returncode, 0)
+            self.assertIn('unsupported failure reply', unsupported.stderr)
+            self.assertIn('may exist', unsupported.stderr)
+            self.assertIn('unsupported', remote_run('ls').stdout.splitlines())
+
+            self.env['RMUX_TEST_SAFETY_MODE'] = 'normal'
+            forwarded = interactive('new', 'host:forwarded', '--', '/bin/sleep', '30')
+            self.assertNotEqual(forwarded.returncode, 0)
+            self.assertIn('forward', forwarded.stderr)
+            self.assertIn('may exist', forwarded.stderr)
+            self.assertIn('rmux ls host', forwarded.stderr)
+            self.assertIn('forwarded', remote_run('ls').stdout.splitlines())
+            attached = interactive('attach', 'host:ordinary')
+            self.assertNotEqual(attached.returncode, 0)
+            self.assertIn('forward', attached.stderr)
+            self.assertNotIn('may exist', attached.stderr)
+            self.assertNotIn('rmux ls', attached.stderr)
+
+            self.env['RMUX_TEST_SAFETY_MODE'] = 'attach-fail'
+            attach_failed = interactive('new', 'host:attach-failed', '--', '/bin/sleep', '30')
+            self.assertNotEqual(attach_failed.returncode, 0)
+            self.assertIn('may exist', attach_failed.stderr)
+            self.assertIn('rmux ls host', attach_failed.stderr)
+            self.assertIn('attach-failed', remote_run('ls').stdout.splitlines())
+            existing_attach = interactive('attach', 'host:ordinary')
+            self.assertNotEqual(existing_attach.returncode, 0)
+            self.assertNotIn('may exist', existing_attach.stderr)
+            self.assertNotIn('rmux ls', existing_attach.stderr)
+
+            calls = [shlex.split(json.loads(line)) for line in log.read_text().splitlines()]
+            creations = [call[3] for call in calls if call[1:3] == ['__prepare', 'new']]
+            self.assertEqual(creations, ['ordinary', 'ordinary', 'ordinary', 'invalid',
+                                         'lost-detached', 'lost-interactive', 'quoted',
+                                         'incomplete', 'reported-uncertain', 'unsupported',
+                                         'forwarded', 'attach-failed'])
+        finally:
+            for name in names:
+                remote_run('kill', name)
+
+    def test_detached_headless_creation_and_existing_name(self):
+        marker = Path(self.tmp.name, 'started')
+        script = ('import pathlib,sys,time; '
+                  'pathlib.Path(sys.argv[1]).open("a").write("started\\n"); time.sleep(30)')
+        result = self.run_headless('new', 'headless', '--detached', '--',
+                                   sys.executable, '-c', script, str(marker))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.wait_for(lambda: marker.exists() and marker.read_text() == 'started\n')
+        self.assertEqual(self.run_rmux('ls').stdout, 'headless\n')
+        status = self.run_rmux('ctl', 'headless', 'status', '--json')
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertEqual(json.loads(status.stdout)['attached_clients'], 0)
+
+        duplicate = self.run_headless('new', 'headless', '--detached', '--',
+                                      sys.executable, '-c', script, str(marker))
+        self.assertNotEqual(duplicate.returncode, 0)
+        self.assertIn('session already exists: headless', duplicate.stderr)
+        self.assertNotIn('may exist', duplicate.stderr)
+        self.assertEqual(marker.read_text(), 'started\n')
+        self.assertEqual(self.run_rmux('ls').stdout, 'headless\n')
+        self.assertEqual(self.run_rmux('kill', 'headless').returncode, 0)
+        self.wait_for(lambda: self.run_rmux('ls').stdout == '')
+
+    def test_detached_default_shell_runs_without_terminal(self):
+        self.env['SHELL'] = '/bin/sh'
+        result = self.run_headless('new', 'default-shell', '--detached')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.run_rmux('ls').stdout, 'default-shell\n')
+        status = self.run_rmux('ctl', 'default-shell', 'status', '--json')
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertEqual(json.loads(status.stdout)['attached_clients'], 0)
+
+    def test_detached_session_ends_with_program_and_name_can_be_reused(self):
+        trigger = Path(self.tmp.name, 'exit-trigger')
+        script = ('import os,sys,time\n'
+                  'while not os.path.exists(sys.argv[1]): time.sleep(0.01)\n')
+        result = self.run_headless('new', 'exiting', '--detached', '--',
+                                   sys.executable, '-c', script, str(trigger))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.run_rmux('ls').stdout, 'exiting\n')
+        trigger.touch()
+        self.wait_for(lambda: self.run_rmux('ls').stdout == '')
+        replacement = self.run_headless('new', 'exiting', '--detached', '--',
+                                        '/bin/sleep', '30')
+        self.assertEqual(replacement.returncode, 0, replacement.stderr)
+        self.assertEqual(self.run_rmux('ls').stdout, 'exiting\n')
+
+    def test_detached_preserves_cwd_and_command_arguments(self):
+        directory = Path(self.tmp.name, 'work dir')
+        directory.mkdir()
+        script = (
+            'import json,os,sys,time\n'
+            'path = sys.argv[1]\n'
+            'with open(path + ".tmp", "w") as out:\n'
+            ' json.dump({"cwd": os.getcwd(), "argv": sys.argv[2:]}, out)\n'
+            'os.replace(path + ".tmp", path)\n'
+            'time.sleep(30)\n'
+        )
+        command_args = ['--detached', '--cwd', 'two words', '--', '', '$HOME', '雪']
+        for index, options in enumerate([
+            ['--detached', '--cwd', str(directory)],
+            ['--cwd', 'work dir', '--detached'],
+        ]):
+            with self.subTest(options=options):
+                marker = Path(self.tmp.name, f'argv-{index}')
+                result = self.run_headless('new', f'argv-{index}', *options, '--',
+                                           sys.executable, '-c', script, str(marker), *command_args,
+                                           cwd=self.tmp.name)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.wait_for(marker.exists)
+                self.assertEqual(json.loads(marker.read_text()),
+                                 {'cwd': str(directory), 'argv': command_args})
+
+    def test_detached_attach_resizes_running_program(self):
+        marker = Path(self.tmp.name, 'terminal-sizes')
+        script = (
+            'import os,signal,sys\n'
+            'def record(*_):\n'
+            ' size = os.get_terminal_size(0)\n'
+            ' with open(sys.argv[1], "a") as out:\n'
+            '  print(size.lines, size.columns, file=out)\n'
+            'signal.signal(signal.SIGWINCH, record)\n'
+            'record()\n'
+            'while True:\n'
+            ' signal.pause()\n'
+        )
+        result = self.run_headless('new', 'sizing', '--detached', '--',
+                                   sys.executable, '-c', script, str(marker))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.wait_for(lambda: marker.exists() and '\n' in marker.read_text())
+        initial = tuple(map(int, marker.read_text().splitlines()[0].split()))
+        self.assertNotEqual(initial, (36, 111))
+
+        client, terminal = self.start('attach', 'sizing', size=(37, 111))
+        self.wait_for(lambda: '36 111\n' in marker.read_text())
+        self.assertIsNone(client.poll())
+        status = self.run_rmux('ctl', 'sizing', 'status', '--json')
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertEqual(json.loads(status.stdout)['attached_clients'], 1)
+
+        fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack('HHHH', 42, 124, 0, 0))
+        self.wait_for(lambda: '41 124\n' in marker.read_text())
+        self.assertIsNone(client.poll())
+
+    def test_detached_remote_prepares_without_forwarding(self):
+        import shlex
+
+        fake_bin = Path(self.tmp.name, 'fake-bin')
+        fake_bin.mkdir()
+        log = Path(self.tmp.name, 'ssh-commands')
+        ssh = fake_bin / 'ssh'
+        ssh.write_text(
+            '#!/usr/bin/env python3\n'
+            'import json, os, pathlib, sys, time\n'
+            'args = sys.argv[1:]\n'
+            'with open(os.environ["RMUX_TEST_SSH_LOG"], "a") as out:\n'
+            ' out.write(json.dumps(args) + "\\n")\n'
+            'if "-M" in args:\n'
+            ' pathlib.Path(args[args.index("-S") + 1]).touch()\n'
+            ' while True: time.sleep(10)\n'
+            'if "-O" in args:\n'
+            ' raise SystemExit(0 if args[args.index("-O") + 1] == "exit" else 1)\n'
+            'if os.environ.get("RMUX_TEST_SSH_FAIL"):\n'
+            ' print("session already exists: remote", file=sys.stderr)\n'
+            ' raise SystemExit(1)\n'
+            'print("/tmp/remote.sock")\n'
+        )
+        ssh.chmod(0o755)
+        self.env.update(PATH=f'{fake_bin}:{self.env["PATH"]}', RMUX_TEST_SSH_LOG=str(log))
+        name = "remote 'quoted; $(echo nope)"
+        cwd = "directory 'quoted; $(echo nope)"
+        command = ['/bin/echo', '', '$HOME', "quote'\"; $(echo nope)", '雪', '--detached']
+        result = self.run_headless('new', f'host:{name}', '--detached', '--cwd', cwd,
+                                   '--', *command)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(calls), 3)
+        self.assertIn('-M', calls[0])
+        self.assertNotIn('-O', calls[1])
+        self.assertEqual(shlex.split(calls[1][-1]),
+                         ['rmux', '__prepare', 'new', name, '--term', 'xterm',
+                          '--cwd', cwd, '--', *command])
+        self.assertEqual(calls[2][calls[2].index('-O') + 1], 'exit')
+
+        self.env['RMUX_TEST_SSH_FAIL'] = '1'
+        failed = self.run_headless('new', 'host:remote', '--detached')
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('session already exists: remote', failed.stderr)
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(calls), 6)
+        self.assertIn('-M', calls[3])
+        self.assertNotIn('-O', calls[4])
+        self.assertEqual(shlex.split(calls[4][-1]),
+                         ['rmux', '__prepare', 'new', 'remote', '--term', 'xterm'])
+        self.assertEqual(calls[5][calls[5].index('-O') + 1], 'exit')
+
+    def test_normal_new_attaches_and_passes_detached_command_argument(self):
+        marker = Path(self.tmp.name, 'normal-argv')
+        script = ('import pathlib,sys,time; '
+                  'pathlib.Path(sys.argv[1]).write_text("\\n".join(sys.argv[2:])); time.sleep(30)')
+        client, _ = self.start('new', 'normal', '--', sys.executable, '-c', script,
+                               str(marker), '--detached', '--cwd')
+        self.wait_for(lambda: marker.exists() and marker.read_text() == '--detached\n--cwd')
+
+        def is_attached():
+            status = self.run_rmux('ctl', 'normal', 'status', '--json')
+            return status.returncode == 0 and json.loads(status.stdout)['attached_clients'] == 1
+
+        self.wait_for(is_attached)
+        self.assertIsNone(client.poll())
 
     def test_lifecycle_and_attach(self):
         marker = Path(self.tmp.name, 'marker')

@@ -153,6 +153,30 @@ impl IncrementalFrameReader {
 
 struct RawMode;
 struct TerminalScreen;
+pub(crate) fn validate_terminal() -> io::Result<()> {
+    use std::io::IsTerminal;
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let usable = |fd, wrong_access| {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        flags >= 0 && flags & libc::O_ACCMODE != wrong_access
+    };
+    if !stdin.is_terminal()
+        || !stdout.is_terminal()
+        || !usable(stdin.as_raw_fd(), libc::O_WRONLY)
+        || !usable(stdout.as_raw_fd(), libc::O_RDONLY)
+    {
+        return Err(io::Error::other(
+            "interactive session requires a readable terminal on stdin and a writable terminal on stdout; use --detached for headless creation",
+        ));
+    }
+
+    crossterm::terminal::enable_raw_mode()
+        .and_then(|()| crossterm::terminal::disable_raw_mode())
+        .map_err(|error| io::Error::other(format!("cannot use terminal: {error}")))
+}
+
 
 impl RawMode {
     fn enable() -> io::Result<Self> {

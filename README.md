@@ -18,4 +18,8 @@
 
 rmux keeps named terminal sessions running independently of the terminal windows attached to them. Each session has one shared split layout and one or more independently running buffers.
 
+The [OMP extension](contrib/rmux-omp.ts) exposes the rmux CLI as an agent tool.
+Load it with `omp -e /path/to/rmux/contrib/rmux-omp.ts`; `rmux` must be on
+OMP's `PATH`. Use `new --detached` to create a session without a terminal.
+
 See the [full guide](docs/README.md) for installation, keyboard controls, Vim navigation, and configuration.
