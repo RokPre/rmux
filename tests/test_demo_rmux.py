@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import shutil
 import signal
@@ -6,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
 
@@ -97,6 +99,147 @@ class DemoKeyboardTests(unittest.TestCase):
             unittest.mock.call("dollar", delay=0.06, modifiers=("Shift_L",)),
             unittest.mock.call("F", delay=0.06, modifiers=("Shift_L",)),
         ])
+
+
+class DemoControlTests(unittest.TestCase):
+    @staticmethod
+    def layouts():
+        def window(window_id, buffer_id):
+            return {"kind": "window", "id": window_id, "buffer": buffer_id}
+
+        def split(axis, first, second):
+            return {"kind": "split", "axis": axis, "ratio": 50, "first": first, "second": second}
+
+        def layout(tree, focused, active, buffers, names):
+            return {
+                "tree": tree, "focused_window": focused, "active_buffer": active,
+                "buffers": buffers, "buffer_names": {str(key): value for key, value in names.items()},
+            }
+
+        original_names = {13: "api", 29: "worker"}
+        logs_names = {**original_names, 71: "logs"}
+        jobs_names = {**logs_names, 103: "jobs"}
+        left, worker, logs, jobs = window(8, 13), window(17, 29), window(17, 71), window(56, 103)
+        return [
+            layout(split("vertical", left, worker), 17, 29, [13, 29], original_names),
+            layout(split("vertical", left, logs), 17, 71, [13, 29, 71], logs_names),
+            layout(split("vertical", left, split("horizontal", logs, window(56, 71))),
+                   56, 71, [13, 29, 71], logs_names),
+            layout(split("vertical", left, split("horizontal", logs, jobs)),
+                   56, 103, [13, 29, 71, 103], jobs_names),
+            layout(split("vertical", left, split("horizontal", jobs, logs)),
+                   56, 103, [13, 29, 71, 103], jobs_names),
+            layout(split("vertical", left, logs), 17, 71, [13, 29, 71, 103], jobs_names),
+            layout(split("vertical", left, worker), 17, 29, [13, 29], original_names),
+        ]
+
+    def test_control_sequence_uses_observed_ids_without_attaching_second_terminal(self):
+        keyboard = Mock()
+        with (
+            patch.object(demo, "execute_visible") as execute,
+            patch.object(demo, "rename_buffer") as rename,
+            patch.object(demo, "control_layout", side_effect=self.layouts()),
+            patch.object(demo, "run_i3") as i3,
+            patch.object(demo, "launch_prompt", return_value=42) as prompt,
+            patch.object(demo, "launch_client") as attach,
+            patch.object(demo, "zoom_st"),
+            patch.object(demo.time, "sleep"),
+        ):
+            demo.record_ctl_demo(keyboard, "st", "/path/rmux", 19)
+
+        self.assertEqual([call.args[1] for call in execute.call_args_list], [
+            "echo api ready",
+            "echo worker ready",
+            "rmux ls",
+            f"s={demo.SESSION}",
+            "rmux ctl $s status",
+            "rmux ctl $s new-buffer --name logs",
+            "echo logs ready",
+            "rmux ctl $s split-horizontal",
+            "rmux ctl $s new-buffer --name jobs",
+            "echo jobs ready",
+            "rmux ctl $s move-window --window 56 up",
+            "rmux ctl $s close-window --window 56",
+            "rmux ctl $s close-buffer --buffer 103 71",
+        ])
+        self.assertEqual(rename.call_args_list, [
+            unittest.mock.call(keyboard, "api"), unittest.mock.call(keyboard, "worker"),
+        ])
+        keyboard.chord.assert_any_call(("Alt_L",), "v")
+        keyboard.chord.assert_any_call(("Control_L",), "t")
+        prompt.assert_called_once_with("st", "/path/rmux")
+        attach.assert_not_called()
+        self.assertEqual(i3.call_args_list, [
+            unittest.mock.call("split h"),
+            unittest.mock.call("[id=19] resize set width 52 ppt"),
+            unittest.mock.call("[id=42] focus"),
+            unittest.mock.call("[id=19] focus"),
+            unittest.mock.call("[id=42] focus"),
+            unittest.mock.call("[id=19] focus"),
+            unittest.mock.call("[id=42] focus"),
+        ])
+
+    def test_control_sequence_stops_if_creation_did_not_apply(self):
+        initial = self.layouts()[0]
+        with (
+            patch.object(demo, "execute_visible") as execute,
+            patch.object(demo, "rename_buffer"),
+            patch.object(demo, "control_layout", side_effect=[initial, initial]),
+            patch.object(demo, "run_i3"),
+            patch.object(demo, "launch_prompt", return_value=42),
+            patch.object(demo, "zoom_st"),
+            patch.object(demo.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "exactly one buffer"):
+                demo.record_ctl_demo(Mock(), "st", "/path/rmux", 19)
+        self.assertEqual(execute.call_args.args[1], "rmux ctl $s new-buffer --name logs")
+
+    def test_status_uses_selected_binary_and_rejects_extra_attachments(self):
+        result = subprocess.CompletedProcess([], 0, stdout=json.dumps({
+            "attached_clients": 1, "layout": {"focused_window": 17},
+        }))
+        with patch.object(demo.subprocess, "run", return_value=result) as run:
+            self.assertEqual(demo.control_layout("/path/rmux"), {"focused_window": 17})
+        run.assert_called_once_with(
+            ["/path/rmux", "ctl", demo.SESSION, "status", "--json"],
+            check=True, capture_output=True, text=True,
+        )
+        result.stdout = json.dumps({"attached_clients": 2, "layout": {}})
+        with patch.object(demo.subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(RuntimeError, "exactly one attached client"):
+                demo.control_layout("/path/rmux")
+
+    def test_ctl_cli_records_before_creating_session(self):
+        events = []
+        keyboard = Mock()
+        output_info = {"name": "screen", "rect": {}}
+        rect = {"x": 0, "y": 0, "width": 1920, "height": 1080}
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(demo.sys, "argv", ["demo-rmux.py", "--demo", "ctl", str(Path(directory) / "ctl.gif")]),
+                patch.dict(os.environ, {"DISPLAY": ":1"}),
+                patch.object(demo, "executable", side_effect=str),
+                patch.object(demo, "focused_workspace", return_value="old"),
+                patch.object(demo, "preferred_output", return_value=output_info),
+                patch.object(demo, "visible_workspace", return_value="old"),
+                patch.object(demo, "Keyboard", return_value=keyboard),
+                patch.object(demo, "capture_rect", return_value=rect),
+                patch.object(demo, "suppress_notifications", return_value=nullcontext()),
+                patch.object(demo, "run_i3"),
+                patch.object(demo, "start_recording", side_effect=lambda *args: events.append("record") or Mock()),
+                patch.object(demo, "stop_recording"),
+                patch.object(demo, "export_gif"),
+                patch.object(demo, "launch_prompt", side_effect=lambda *args: events.append("prompt") or 19),
+                patch.object(demo, "launch_client") as launch_client,
+                patch.object(demo, "zoom_st"),
+                patch.object(demo, "execute_visible", side_effect=lambda keyboard, command: events.append(command)),
+                patch.object(demo, "record_ctl_demo", side_effect=lambda *args: events.append("ctl")) as record_ctl,
+                patch.object(demo.time, "sleep"),
+            ):
+                self.assertEqual(demo.main(), 0)
+        self.assertEqual(events, ["record", "prompt", f"rmux new {demo.SESSION}", "ctl"])
+        record_ctl.assert_called_once_with(keyboard, "st", str(demo.RMUX), 19)
+        launch_client.assert_not_called()
 
 
 class DemoPrivacyTests(unittest.TestCase):

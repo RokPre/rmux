@@ -59,6 +59,12 @@ rmux_bin=$3
 shift 3
 fixture=/tmp/${fixture_host##*/}
 [[ $fixture_host == /tmp/rmux-ssh-fixture.* && $fixture == /tmp/rmux-ssh-fixture.* ]] || exit 2
+for map in uid_map gid_map; do
+  if ! awk '$1 <= 1 && 1 < $1 + $3 { mapped = 1 } END { exit !mapped }' "/proc/self/$map"; then
+    echo "fixture requires namespace ID 1 to be mapped in $map" >&2
+    exit 1
+  fi
+done
 
 mount --make-rprivate /
 mount -t tmpfs -o size=256m,mode=1777,nosuid,nodev tmpfs /tmp
@@ -69,8 +75,9 @@ mkdir -p -m 700 /run/user/0
 mount --bind "$fixture/empty-privsep" /usr/share/empty.sshd
 
 mkdir -m 700 "$fixture/home" "$fixture/home/.ssh" "$fixture/runtime" "$fixture/tmp"
-printf 'root:x:0:0:root:%s:/bin/sh\n' "$fixture/home" >"$fixture/passwd"
-printf 'root:x:19000:0:99999:7:::\n' >"$fixture/shadow"
+printf 'root:x:0:0:root:%s:/bin/sh\nsshd:x:1:1:sshd:/usr/share/empty.sshd:/usr/sbin/nologin\n' \
+  "$fixture/home" >"$fixture/passwd"
+printf 'root:x:19000:0:99999:7:::\nsshd:!:19000:0:99999:7:::\n' >"$fixture/shadow"
 chmod 600 "$fixture/passwd" "$fixture/shadow"
 mount --bind "$fixture/passwd" /etc/passwd
 mount --bind "$fixture/shadow" /etc/shadow

@@ -1,5 +1,6 @@
 mod client;
 mod config;
+mod control;
 mod input;
 mod layout;
 mod remote;
@@ -48,6 +49,19 @@ pub(crate) fn debug_log(message: std::fmt::Arguments<'_>) {
 const USAGE: &str = "usage:
   rmux new|up SESSION|HOST:SESSION [--cwd DIRECTORY] [-- COMMAND [ARG...]]
   rmux attach|kill SESSION|HOST:SESSION
+  rmux ctl SESSION|HOST:SESSION status [--json]
+  rmux ctl SESSION|HOST:SESSION new-buffer [--name NAME] [--cwd DIR] [--window ID | --hidden] [-- PROGRAM ARG...]
+  rmux ctl SESSION|HOST:SESSION show-buffer --buffer ID [--window ID]
+  rmux ctl SESSION|HOST:SESSION rename-buffer --buffer ID NAME
+  rmux ctl SESSION|HOST:SESSION move-buffer --buffer ID left|right [COUNT]
+  rmux ctl SESSION|HOST:SESSION split-vertical [--window ID] [--buffer ID]
+  rmux ctl SESSION|HOST:SESSION split-horizontal [--window ID] [--buffer ID]
+  rmux ctl SESSION|HOST:SESSION focus-window --window ID
+  rmux ctl SESSION|HOST:SESSION move-window [--window ID] left|right|up|down
+  rmux ctl SESSION|HOST:SESSION resize-window [--window ID] left|right|up|down [--step N]
+  rmux ctl SESSION|HOST:SESSION equalize-windows
+  rmux ctl SESSION|HOST:SESSION close-window --window ID [ID ...]
+  rmux ctl SESSION|HOST:SESSION close-buffer [--buffer ID [ID ...]] [--name NAME [NAME ...] | --name=NAME]
   rmux ls [HOST|local|localhost]
   rmux --version
   rmux -v
@@ -59,6 +73,10 @@ pub(crate) struct Request {
     pub op: String,
     #[serde(default)]
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<serde_json::Value>,
     #[serde(default)]
     pub rows: u16,
     #[serde(default)]
@@ -122,6 +140,28 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
+    if args.first().is_some_and(|arg| arg == "__ctl") {
+        let result = (|| {
+            let name = args.get(1).and_then(|arg| arg.to_str())
+                .ok_or("control session name must be valid UTF-8")?;
+            validate_name(name)?;
+            let paths = SessionPaths::new().map_err(|error| error.to_string())?;
+            run_control(&paths, name, &args[2..])
+        })();
+        let (output, error) = match result {
+            Ok(output) => (Some(output), None),
+            Err(error) => (None, Some(error)),
+        };
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        serde_json::to_writer(&mut stdout, &control::RemoteControlReply {
+            protocol: 1, output, error,
+        })
+        .and_then(|()| stdout.write_all(b"\n").map_err(serde_json::Error::io))
+        .map_err(|error| format!("could not report remote control result: {error}"))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
     if args.first().is_some_and(|arg| arg == "__prepare") {
         let (mode, name, cwd, command, term) = parse_prepare_args(&args[1..])?;
         let paths = SessionPaths::new().map_err(|error| error.to_string())?;
@@ -181,6 +221,25 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
             .map_err(|error| error.to_string())?;
             return Ok(ExitCode::SUCCESS);
         }
+        if mode == "ctl" {
+            let mut argv = vec![
+                OsString::from("rmux"),
+                OsString::from("__ctl"),
+                OsString::from(name.as_deref().expect("ctl requires a session name")),
+            ];
+            argv.extend(command);
+            let output = match ssh.run_control(&argv, &cancellation) {
+                Ok(output) => output,
+                Err(error) => {
+                    eprintln!("rmux: {}", error.message);
+                    return Ok(ExitCode::from(error.exit_code));
+                }
+            };
+            use std::io::Write;
+            std::io::stdout().lock().write_all(output.as_bytes())
+                .map_err(|error| format!("could not write control result: {error}"))?;
+            return Ok(ExitCode::SUCCESS);
+        }
         let remote_argv = remote::operation_argv(&mode, name.as_deref())?;
         let status = ssh.run(&remote_argv, &cancellation)?;
         return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
@@ -191,6 +250,15 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
         for name in paths.live_sessions().map_err(|error| error.to_string())? {
             println!("{name}");
         }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if mode == "ctl" {
+        let name = name.expect("ctl requires a session name");
+        let output = run_control(&paths, &name, &command)?;
+        use std::io::Write;
+        std::io::stdout().lock().write_all(output.as_bytes())
+            .map_err(|error| format!("could not write control result: {error}"))?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -222,6 +290,37 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
     )
     .map(|()| ExitCode::SUCCESS)
     .map_err(|error| error.to_string())
+}
+
+fn run_control(paths: &SessionPaths, name: &str, command: &[OsString]) -> Result<String, String> {
+    let output = match control::parse_action(command)? {
+        control::Action::Status { json } => {
+            let status = control::status(paths, name)?;
+            if json {
+                format!("{}\n", serde_json::to_string(&status)
+                    .map_err(|error| format!("could not encode status: {error}"))?)
+            } else {
+                status.text()?
+            }
+        }
+        control::Action::NewBuffer(args) => format!("{}\n", control::new_buffer(paths, name, &args)?),
+        control::Action::ShowBuffer(args) => { control::show_buffer(paths, name, &args)?; String::new() }
+        control::Action::RenameBuffer(args) => { control::rename_buffer(paths, name, &args)?; String::new() }
+        control::Action::MoveBuffer(args) => { control::move_buffer(paths, name, &args)?; String::new() }
+        control::Action::SplitVertical(args) => {
+            format!("{}\n", control::split_window(paths, name, "split-vertical", &args)?)
+        }
+        control::Action::SplitHorizontal(args) => {
+            format!("{}\n", control::split_window(paths, name, "split-horizontal", &args)?)
+        }
+        control::Action::FocusWindow(args) => { control::focus_window(paths, name, &args)?; String::new() }
+        control::Action::MoveWindow(args) => { control::move_window(paths, name, &args)?; String::new() }
+        control::Action::ResizeWindow(args) => { control::resize_window(paths, name, &args)?; String::new() }
+        control::Action::EqualizeWindows => { control::equalize_windows(paths, name)?; String::new() }
+        control::Action::CloseWindow(args) => { control::close_window(paths, name, &args)?; String::new() }
+        control::Action::CloseBuffer(args) => { control::close_buffer(paths, name, &args)?; String::new() }
+    };
+    Ok(output)
 }
 
 fn parse_prepare_args(
@@ -325,7 +424,7 @@ fn parse_args(
         }
         return Ok(("ls".into(), None, remote, None, Vec::new()));
     }
-    if !matches!(mode, "new" | "up" | "attach" | "kill") || args.len() < 2 {
+    if !matches!(mode, "new" | "up" | "attach" | "kill" | "ctl") || args.len() < 2 {
         return Err(usage());
     }
 
@@ -349,6 +448,10 @@ fn parse_args(
                 }
                 command.extend_from_slice(&args[index + 1..]);
             }
+        }
+        "ctl" => {
+            control::parse_action(&args[index..]).map_err(|error| format!("{error}\n{USAGE}"))?;
+            command.extend_from_slice(&args[index..]);
         }
         _ if index != args.len() => return Err(usage()),
         _ => {}

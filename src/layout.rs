@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +9,8 @@ pub(crate) enum Axis {
     Horizontal,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Direction {
     Left,
     Down,
@@ -18,6 +19,16 @@ pub(crate) enum Direction {
 }
 
 impl Direction {
+    pub(crate) fn from_name(value: &str) -> Option<Self> {
+        match value {
+            "left" => Some(Self::Left),
+            "down" => Some(Self::Down),
+            "up" => Some(Self::Up),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+
     pub(crate) fn from_byte(value: u8) -> Option<Self> {
         match value {
             b'h' => Some(Self::Left),
@@ -53,6 +64,7 @@ pub(crate) struct LayoutSnapshot {
     pub(crate) buffer_names: HashMap<u64, String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct WindowLayout {
     tree: WindowNode,
     focused_window: u64,
@@ -124,24 +136,46 @@ impl WindowLayout {
         find_buffer(&self.tree, self.focused_window)
     }
 
+    pub(crate) fn focused_window(&self) -> u64 {
+        self.focused_window
+    }
+
+    pub(crate) fn set_focused_window(&mut self, window: u64) -> bool {
+        if self.window_buffer(window).is_none() {
+            return false;
+        }
+        self.focused_window = window;
+        true
+    }
+
+    pub(crate) fn window_buffer(&self, window: u64) -> Option<u64> {
+        find_buffer(&self.tree, window)
+    }
+
+    pub(crate) fn set_window_buffer(&mut self, window: u64, buffer: u64) -> bool {
+        set_buffer(&mut self.tree, window, buffer)
+    }
+
     pub(crate) fn set_focused_buffer(&mut self, buffer: u64) -> bool {
         set_buffer(&mut self.tree, self.focused_window, buffer)
     }
 
     pub(crate) fn split_focused(&mut self, axis: Axis) -> bool {
-        let id = self.next_window;
-        let Some(next) = id.checked_add(1) else {
-            return false;
-        };
         let Some(buffer) = self.focused_buffer() else {
             return false;
         };
-        if !split(&mut self.tree, self.focused_window, id, buffer, axis) {
-            return false;
+        self.split_window(self.focused_window, buffer, axis).is_some()
+    }
+
+    pub(crate) fn split_window(&mut self, window: u64, buffer: u64, axis: Axis) -> Option<u64> {
+        let id = self.next_window;
+        let next = id.checked_add(1)?;
+        if !split(&mut self.tree, window, id, buffer, axis) {
+            return None;
         }
         self.focused_window = id;
         self.next_window = next;
-        true
+        Some(id)
     }
 
     pub(crate) fn close_focused_window(&mut self) -> bool {
@@ -162,6 +196,39 @@ impl WindowLayout {
         true
     }
 
+    pub(crate) fn close_windows(&mut self, windows: &[u64]) -> Result<(), String> {
+        if windows.is_empty() {
+            return Err("close-window requires at least one window ID".into());
+        }
+        let mut order = Vec::new();
+        collect_ids(&self.tree, &mut order);
+        let existing: HashSet<_> = order.iter().copied().collect();
+        let mut closing = HashSet::new();
+        for &window in windows {
+            if !existing.contains(&window) {
+                return Err(format!("window does not exist: {window}"));
+            }
+            closing.insert(window);
+        }
+        if closing.len() == order.len() {
+            return Err("cannot close every window".into());
+        }
+        let focus = if closing.contains(&self.focused_window) {
+            let index = order.iter().position(|id| *id == self.focused_window)
+                .expect("focused window must exist");
+            *order[index + 1..].iter().find(|id| !closing.contains(id))
+                .or_else(|| order[..index].iter().rev().find(|id| !closing.contains(id)))
+                .expect("at least one window must survive")
+        } else {
+            self.focused_window
+        };
+        for window in order.iter().filter(|id| closing.contains(id)) {
+            assert!(remove_window(&mut self.tree, *window), "validated window must exist");
+        }
+        self.focused_window = focus;
+        Ok(())
+    }
+
     pub(crate) fn focus_direction(&mut self, direction: Direction) -> bool {
         let rects = window_rects(&self.tree);
         let Some((_, source)) = rects.iter().find(|(id, _)| *id == self.focused_window) else {
@@ -177,22 +244,30 @@ impl WindowLayout {
     }
 
     pub(crate) fn move_focused_window(&mut self, direction: Direction) -> bool {
+        self.move_window(self.focused_window, direction)
+    }
+
+    pub(crate) fn move_window(&mut self, window: u64, direction: Direction) -> bool {
         let rects = window_rects(&self.tree);
-        let Some((_, source)) = rects.iter().find(|(id, _)| *id == self.focused_window) else {
+        let Some((_, source)) = rects.iter().find(|(id, _)| *id == window) else {
             return false;
         };
         let target = rects
             .iter()
-            .filter(|(id, rect)| *id != self.focused_window && adjacent(*source, *rect, direction))
+            .filter(|(id, rect)| *id != window && adjacent(*source, *rect, direction))
             .max_by(|(_, a), (_, b)| compare_candidates(*source, *a, *b, direction));
         let Some((target_id, _)) = target else {
             return false;
         };
-        swap_windows(&mut self.tree, self.focused_window, *target_id)
+        swap_windows(&mut self.tree, window, *target_id)
     }
 
     pub(crate) fn resize_focused_window(&mut self, direction: Direction, step: u8) -> bool {
-        resize(&mut self.tree, self.focused_window, direction, step).unwrap_or(false)
+        self.resize_window(self.focused_window, direction, step)
+    }
+
+    pub(crate) fn resize_window(&mut self, window: u64, direction: Direction, step: u8) -> bool {
+        resize(&mut self.tree, window, direction, step).unwrap_or(false)
     }
 
     pub(crate) fn equalize(&mut self) -> bool {
@@ -203,15 +278,23 @@ impl WindowLayout {
         replace_buffer(&mut self.tree, old, new)
     }
 
-    pub(crate) fn snapshot(&self, buffers: &[u64], buffer_names: &HashMap<u64, String>) -> Vec<u8> {
-        serde_json::to_vec(&LayoutSnapshot {
+    pub(crate) fn snapshot_data(
+        &self,
+        buffers: &[u64],
+        buffer_names: &HashMap<u64, String>,
+    ) -> LayoutSnapshot {
+        LayoutSnapshot {
             tree: self.tree.clone(),
             focused_window: self.focused_window,
             active_buffer: self.focused_buffer(),
             buffers: buffers.to_vec(),
             buffer_names: buffer_names.clone(),
-        })
-        .expect("serializing a window layout cannot fail")
+        }
+    }
+
+    pub(crate) fn snapshot(&self, buffers: &[u64], buffer_names: &HashMap<u64, String>) -> Vec<u8> {
+        serde_json::to_vec(&self.snapshot_data(buffers, buffer_names))
+            .expect("serializing a window layout cannot fail")
     }
 }
 
@@ -587,12 +670,13 @@ fn resize(node: &mut WindowNode, focused: u64, direction: Direction, step: u8) -
                 return None;
             }
             // Move the split boundary in the requested direction.
+            let previous = *ratio;
             if matches!(direction, Direction::Right | Direction::Down) {
                 *ratio = (*ratio).saturating_add(step).min(99);
             } else {
                 *ratio = (*ratio).saturating_sub(step).max(1);
             }
-            Some(true)
+            Some(*ratio != previous)
         }
     }
 }

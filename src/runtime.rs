@@ -102,6 +102,8 @@ impl SessionPaths {
             &Request {
                 op: "ping".into(),
                 name: name.into(),
+                action: None,
+                args: None,
                 rows: 0,
                 cols: 0,
                 resize_step: 5,
@@ -185,6 +187,8 @@ impl SessionPaths {
                 &Request {
                     op: "identity".into(),
                     name: name.into(),
+                    action: None,
+                    args: None,
                     rows: 0,
                     cols: 0,
                     resize_step: 5,
@@ -236,6 +240,8 @@ impl SessionPaths {
             &Request {
                 op: "kill".into(),
                 name: name.into(),
+                action: None,
+                args: None,
                 rows: 0,
                 cols: 0,
                 resize_step: 5,

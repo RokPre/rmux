@@ -20,7 +20,44 @@ use crate::server::{
 
 const PROMPT_ESCAPE_TIMEOUT: Duration = Duration::from_millis(40);
 const PROMPT_KEYS: &[&[u8]] = &[b"\x1b\x7f", b"\x1b\x08", b"\x1b[1;5D", b"\x1b[1;5C"];
-const CLIENT_MAX_FRAME_SIZE: usize = 1024 * 1024;
+pub(crate) const CLIENT_MAX_FRAME_SIZE: usize = 1024 * 1024;
+const MAX_LAYOUT_NESTING: usize = 192;
+
+pub(crate) fn decode_layout(payload: &[u8]) -> io::Result<crate::layout::LayoutSnapshot> {
+    let mut depth = 0_usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for &byte in payload {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+        } else {
+            match byte {
+                b'"' => quoted = true,
+                b'{' | b'[' => {
+                    depth += 1;
+                    if depth > MAX_LAYOUT_NESTING {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "layout is too deep"));
+                    }
+                }
+                b'}' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    use serde::Deserialize;
+    let mut deserializer = serde_json::Deserializer::from_slice(payload);
+    deserializer.disable_recursion_limit();
+    let snapshot = crate::layout::LayoutSnapshot::deserialize(&mut deserializer)
+        .and_then(|snapshot| deserializer.end().map(|()| snapshot))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(snapshot)
+}
 
 fn supports_vim_continuation(version: Option<u16>) -> bool {
     matches!(version, Some(3 | 4))
@@ -395,8 +432,7 @@ fn commit_state_frames(
     renderer.validate_row_parts(frames)?;
     for (kind, payload) in frames.drain(..) {
         if kind == WINDOW_STATE {
-            let snapshot = serde_json::from_slice(&payload)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let snapshot = decode_layout(&payload)?;
             renderer.set_layout(snapshot);
         } else if kind == crate::server::VIM_CONTINUATION {
             renderer.apply_vim_continuation(&payload)?;
@@ -419,8 +455,7 @@ fn stage_state_frame(
     if transactional {
         Ok(queue_state_frame(frames, total_bytes, kind, payload))
     } else if kind == WINDOW_STATE {
-        let snapshot = serde_json::from_slice(&payload)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let snapshot = decode_layout(&payload)?;
         renderer.set_layout(snapshot);
         Ok(true)
     } else if kind == crate::server::VIM_CONTINUATION {
@@ -637,6 +672,8 @@ pub(crate) fn attach_socket_cancellable(
         &Request {
             op: "attach".into(),
             name: name.into(),
+            action: None,
+            args: None,
             rows: rows.max(1),
             cols: cols.max(1),
             resize_step: config.resize.step_percent,
