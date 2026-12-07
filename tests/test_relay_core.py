@@ -1,11 +1,13 @@
 import asyncio
 import socket
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
-from scripts.relay_core import DirectionGate, UnixStreamRelay
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from relay_core import DirectionGate, UnixStreamRelay
 
 
 class RelayCoreTests(unittest.IsolatedAsyncioTestCase):

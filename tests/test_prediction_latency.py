@@ -19,7 +19,7 @@ import time
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 RMUX = ROOT / "target" / "debug" / "rmux"
 sys.path.insert(0, str(ROOT / "scripts"))
 import relay_core

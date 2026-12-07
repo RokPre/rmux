@@ -9,10 +9,11 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 
-spec = importlib.util.spec_from_file_location("demo_rmux", Path(__file__).with_name("demo-rmux.py"))
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+spec = importlib.util.spec_from_file_location("demo_rmux", SCRIPTS / "demo-rmux.py")
 demo = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(demo)
-delay_spec = importlib.util.spec_from_file_location("demo_ssh_delay", Path(__file__).with_name("demo-ssh-delay.py"))
+delay_spec = importlib.util.spec_from_file_location("demo_ssh_delay", SCRIPTS / "demo-ssh-delay.py")
 delay = importlib.util.module_from_spec(delay_spec)
 delay_spec.loader.exec_module(delay)
 

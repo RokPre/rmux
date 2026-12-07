@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RMUX = ROOT / "target" / "debug" / "rmux"
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
 from test_prediction_latency import (  # noqa: E402
     INPUT_ACK,
     INPUT_SYNC,

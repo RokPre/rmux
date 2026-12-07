@@ -26,7 +26,7 @@ done
 if (($#)); then
   test_command=("$@")
 else
-  test_command=(python3 -m unittest discover -s "$repo_root" -p test_remote_e2e.py -v)
+  test_command=(python3 -m unittest discover -s "$repo_root/tests" -p test_remote_e2e.py -v)
 fi
 
 fixture_host=$(mktemp -d /tmp/rmux-ssh-fixture.XXXXXXXX)

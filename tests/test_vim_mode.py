@@ -16,7 +16,8 @@ import time
 import unittest
 from pathlib import Path
 
-RMUX = Path(__file__).with_name('rmux')
+ROOT = Path(__file__).resolve().parents[1]
+RMUX = ROOT / 'rmux'
 INPUT = 1
 CLOSE = 2
 WINDOW_STATE = 3
@@ -513,7 +514,7 @@ class VimModeSessions(unittest.TestCase):
         return VimModeSessions._window_buffers(node['first']) + VimModeSessions._window_buffers(node['second'])
     @unittest.skipUnless(shutil.which('nvim'), 'Neovim is not installed')
     def test_neovim_crash_restores_app_control_without_affecting_other_buffers(self):
-        hook = Path(__file__).with_name('contrib') / 'rmux.nvim.lua'
+        hook = ROOT / 'contrib' / 'rmux.nvim.lua'
         pid_file = self.root / 'nvim.pid'
         capture_pid = ('lua vim.fn.writefile({tostring(vim.fn.getpid())}, ' +
                        json.dumps(str(pid_file)) + ')')
@@ -577,7 +578,7 @@ class VimModeSessions(unittest.TestCase):
         if not shutil.which('omp'):
             self.skipTest('OMP is not installed')
 
-        extension = Path(__file__).resolve().parents[3] / 'dotFiles/omp/agent/extensions/rerender.ts'
+        extension = ROOT.parents[2] / 'dotFiles/omp/agent/extensions/rerender.ts'
         if not extension.is_file():
             self.skipTest('OMP rerender extension is not installed')
 
@@ -607,7 +608,7 @@ class VimModeSessions(unittest.TestCase):
                       any(buffer != omp_buffer for buffer in self._window_buffers(self.layout['tree'])),
                       'new buffer did not appear')
         nvim_buffer = next(buffer for buffer in self.vim_states if buffer != omp_buffer)
-        hook = Path(__file__).with_name('contrib') / 'rmux.nvim.lua'
+        hook = ROOT / 'contrib' / 'rmux.nvim.lua'
         command = ('nvim -u NONE -i NONE --cmd ' +
                    shlex.quote(f'luafile {hook}'))
         self.send_keys(terminal, ('exec ' + command + '\r').encode())
@@ -709,7 +710,7 @@ class VimModeSessions(unittest.TestCase):
         if not shutil.which('omp'):
             self.skipTest('OMP is not installed')
 
-        extension = Path(__file__).resolve().parents[3] / 'dotFiles/omp/agent/extensions/rerender.ts'
+        extension = ROOT.parents[2] / 'dotFiles/omp/agent/extensions/rerender.ts'
         if not extension.is_file():
             self.skipTest('OMP rerender extension is not installed')
 

@@ -11,7 +11,8 @@ import time
 import unittest
 from pathlib import Path
 
-RMUX = Path(__file__).with_name('rmux')
+ROOT = Path(__file__).resolve().parents[1]
+RMUX = ROOT / 'rmux'
 ROW_CHECKPOINT = 31
 ROW_UPDATE = 32
 STATE_CHECKPOINT_START = 30
@@ -794,7 +795,7 @@ class Sessions(unittest.TestCase):
     def test_version_flags(self):
         import tomllib
 
-        with Path(__file__).with_name('Cargo.toml').open('rb') as file:
+        with (ROOT / 'Cargo.toml').open('rb') as file:
             version = tomllib.load(file)['package']['version']
         for flag in ('--version', '-v'):
             with self.subTest(flag=flag):

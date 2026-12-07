@@ -15,7 +15,7 @@ from pathlib import Path
 
 
 TARGET = os.environ.get('RMUX_SSH_TARGET')
-RMUX = Path(os.environ.get('RMUX_BIN', Path(__file__).parent / 'target/debug/rmux'))
+RMUX = Path(os.environ.get('RMUX_BIN', Path(__file__).resolve().parents[1] / 'target/debug/rmux'))
 
 
 FIXTURE_DIR = os.environ.get('RMUX_FIXTURE_DIR')

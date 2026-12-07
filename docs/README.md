@@ -70,10 +70,10 @@ To build the local client and run the remote SSH acceptance suite:
 
 ```sh
 cargo build
-bash scripts/test-remote-ssh.sh
+bash tests/test-remote-ssh.sh
 ```
 
-The script uses `target/debug/rmux` by default and starts its SSH fixture inside isolated user, mount, network, and PID namespaces; it does not connect to a configured remote host. It requires the namespace and SSH test tools listed by the script. Use `RMUX_BIN` to select a different local test binary, or set `RMUX_REMOTE_PATH` to the directory containing the `rmux` executable visible inside the fixture, for example `RMUX_REMOTE_PATH=/path/to/bin bash scripts/test-remote-ssh.sh`.
+The script uses `target/debug/rmux` by default and starts its SSH fixture inside isolated user, mount, network, and PID namespaces; it does not connect to a configured remote host. It requires the namespace and SSH test tools listed by the script. Use `RMUX_BIN` to select a different local test binary, or set `RMUX_REMOTE_PATH` to the directory containing the `rmux` executable visible inside the fixture, for example `RMUX_REMOTE_PATH=/path/to/bin bash tests/test-remote-ssh.sh`.
 
 ## Keyboard controls
 

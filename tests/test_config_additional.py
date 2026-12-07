@@ -1,7 +1,7 @@
 """Additional real-CLI config integration tests.
 
-Run from this directory after ``make`` with:
-    python3 -m unittest -v test_config_additional.py
+Run from the repository root after ``make`` with:
+    python3 -m unittest -v tests/test_config_additional.py
 """
 
 import os
@@ -9,7 +9,10 @@ import socket
 import time
 import unittest
 
-from test_rmux import SPLIT_VERTICAL, Sessions
+if __package__:
+    from .test_rmux import SPLIT_VERTICAL, Sessions
+else:
+    from test_rmux import SPLIT_VERTICAL, Sessions
 
 
 class AdditionalConfigSessions(Sessions):
