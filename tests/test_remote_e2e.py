@@ -400,7 +400,7 @@ class RemoteSessions(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.wait_for(lambda: name not in self.remote_ls(), 'remote kill left session listed')
 
-    def test_remote_up_and_ls_local_selectors_with_same_name_isolated(self):
+    def test_remote_new_and_ls_local_selectors_with_same_name_isolated(self):
         name = self.session_name('same-name')
         self.assertNotIn(name, self.remote_ls(), 'same-name test name already exists remotely')
         self.local_names.add(name)
@@ -409,9 +409,9 @@ class RemoteSessions(unittest.TestCase):
                       'local session did not start')
         self.disconnect(local)
 
-        remote, _ = self.start_pty('up', f'{TARGET}:{name}', '--', 'sh', '-c',
+        remote, _ = self.start_pty('new', f'{TARGET}:{name}', '--', 'sh', '-c',
                                    'while :; do sleep 1; done')
-        self.wait_for(lambda: name in self.remote_ls(), 'remote up did not create session')
+        self.wait_for(lambda: name in self.remote_ls(), 'remote new did not create session')
         self.remote_names.add(name)
         self.disconnect(remote)
         self.assertEqual(self.run_rmux('ls').stdout.splitlines(), [name])

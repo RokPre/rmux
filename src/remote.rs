@@ -29,7 +29,7 @@ pub(crate) fn prepare_argv(
     command: &[OsString],
     term: Option<&OsStr>,
 ) -> Result<Vec<OsString>, String> {
-    if !matches!(mode, "new" | "up" | "attach") {
+    if !matches!(mode, "new" | "attach") {
         return Err(format!("remote {mode} is not implemented"));
     }
     let mut argv = vec!["rmux".into(), "__prepare".into(), mode.into(), name.into()];
@@ -907,15 +907,16 @@ time.sleep(30)
             ]
         );
         assert!(
-            !super::prepare_argv("up", "work", None, &[], None)
+            !super::prepare_argv("new", "work", None, &[], None)
                 .unwrap()
                 .contains(&OsString::from("--term"))
         );
         assert!(
-            !super::prepare_argv("up", "work", None, &[], Some(OsStr::new("")))
+            !super::prepare_argv("new", "work", None, &[], Some(OsStr::new("")))
                 .unwrap()
                 .contains(&OsString::from("--term"))
         );
+        assert!(super::prepare_argv("up", "work", None, &[], None).is_err());
         let encoded = encode_shell_command(&[
             OsString::from("printf"),
             OsString::from("%s"),

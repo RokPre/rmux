@@ -2015,7 +2015,7 @@ class Sessions(unittest.TestCase):
         finally:
             remote_run('kill', name)
 
-    def test_lifecycle_and_up(self):
+    def test_lifecycle_and_attach(self):
         marker = Path(self.tmp.name, 'marker')
         command = f'printf "%s\\n" "$$:$PWD:$1" >> {marker}; exec sh -i'
         first, fd = self.start('new', 'demo', '--cwd', self.tmp.name, '--',
@@ -2026,7 +2026,7 @@ class Sessions(unittest.TestCase):
         self.assertNotEqual(self.run_rmux('new', 'demo').returncode, 0)
         first.terminate()
         first.wait(timeout=5)
-        second, fd2 = self.start('up', 'demo', '--cwd', '/nonexistent', '--', 'false')
+        second, fd2 = self.start('attach', 'demo')
         self.wait_for(lambda: self.run_rmux('ls').stdout == 'demo\n')
         time.sleep(0.2)
         self.assertIsNone(second.poll())
@@ -2565,18 +2565,24 @@ class Sessions(unittest.TestCase):
         self.assertEqual(self.run_rmux('ls').stdout, '')
         self.assertNotEqual(self.run_rmux('new', 'x/y').returncode, 0)
 
-    def test_concurrent_up_creates_one_process(self):
+    def test_concurrent_new_creates_one_process(self):
         marker = Path(self.tmp.name, 'count')
         command = f'echo started >> {marker}; exec sh -i'
-        first, fd1 = self.start('up', 'race', '--', 'sh', '-c', command)
-        second, fd2 = self.start('up', 'race', '--', 'sh', '-c', command)
+        first, fd1 = self.start('new', 'race', '--', 'sh', '-c', command)
+        second, fd2 = self.start('new', 'race', '--', 'sh', '-c', command)
         self.wait_for(marker.exists)
-        time.sleep(0.3)
+        self.wait_for(lambda: first.poll() is not None or second.poll() is not None)
         self.assertEqual(marker.read_text().splitlines(), ['started'])
-        self.assertIsNone(first.poll())
-        self.assertIsNone(second.poll())
-        os.write(fd1, b'exit\n')
+        winner, winner_fd, loser = (first, fd1, second) if first.poll() is None else (second, fd2, first)
+        self.assertIsNone(winner.poll())
+        self.assertNotEqual(loser.returncode, 0)
+        os.write(winner_fd, b'exit\n')
         self.wait_for(lambda: self.run_rmux('ls').stdout == '')
+
+    def test_up_is_rejected(self):
+        result = self.run_rmux('up', 'removed')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.run_rmux('ls').stdout, '')
 
 
     def test_kill_stops_process_tree_and_attached_clients(self):
@@ -2677,7 +2683,7 @@ class Sessions(unittest.TestCase):
         os.write(fd1, b'exit\n')
         os.write(fd2, b'exit\n')
 
-    def test_kill_and_up_do_not_kill_replacement(self):
+    def test_kill_and_new_do_not_kill_replacement(self):
         first, fd = self.start('new', 'race', '--', 'sh', '-i')
         self.wait_for(lambda: 'race' in self.run_rmux('ls').stdout.splitlines())
         lock_path = Path(self.tmp.name, 'rmux-v2', 'locks', 'race')
@@ -2686,7 +2692,7 @@ class Sessions(unittest.TestCase):
             killer = subprocess.Popen([str(RMUX), 'kill', 'race'], env=self.env,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             time.sleep(0.1)
-            replacement, fd2 = self.start('up', 'race', '--', 'sh', '-i')
+            replacement, fd2 = self.start('new', 'race', '--', 'sh', '-i')
             time.sleep(0.1)
             fcntl.flock(lock, fcntl.LOCK_UN)
         stdout, stderr = killer.communicate(timeout=5)

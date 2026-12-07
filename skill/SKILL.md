@@ -19,12 +19,11 @@ Use `rmux` to manage terminal sessions and `rmux ctl` to inspect or change an ex
 ```sh
 rmux ls [HOST|local|localhost]
 rmux new SESSION [--cwd DIRECTORY] [-- COMMAND ARG...]
-rmux up SESSION [--cwd DIRECTORY] [-- COMMAND ARG...]
 rmux attach SESSION
 rmux kill SESSION
 ```
 
-`new` creates and attaches, `up` creates if absent or attaches if present, and `attach` requires an existing session. These also accept `HOST:SESSION`. `kill` forcibly terminates the session and its child processes; do not use it unless the user has authorized that destructive action.
+`new` creates and attaches, while `attach` requires an existing session. These also accept `HOST:SESSION`. `kill` forcibly terminates the session and its child processes; do not use it unless the user has authorized that destructive action.
 
 ## Control commands
 

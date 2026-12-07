@@ -39,19 +39,17 @@ The basic commands are:
 
 ```sh
 rmux new SESSION [--cwd DIRECTORY] [-- COMMAND [ARG...]]
-rmux up SESSION [--cwd DIRECTORY] [-- COMMAND [ARG...]]
 rmux attach SESSION
 rmux kill SESSION
 rmux ls [HOST]
 rmux new HOST:SESSION [--cwd DIRECTORY] [-- COMMAND [ARG...]]
-rmux up HOST:SESSION [--cwd DIRECTORY] [-- COMMAND [ARG...]]
 rmux attach HOST:SESSION
 rmux kill HOST:SESSION
 rmux --version
 rmux -v
 ```
 
-For remote session commands, `HOST` may be `host` or `user@host`, as resolved by OpenSSH. `new` creates a session and attaches; it fails if the name already exists. `up` creates the session if needed, otherwise attaches to it. `attach` requires an existing session. Without a command, a new session starts the selected host user's interactive shell. When creating a session, `--cwd` selects its working directory on that host; `-- COMMAND ...` runs that argv there.
+For remote session commands, `HOST` may be `host` or `user@host`, as resolved by OpenSSH. `new` creates a session and attaches; it fails if the name already exists. `attach` requires an existing session. Without a command, a new session starts the selected host user's interactive shell. When creating a session, `--cwd` selects its working directory on that host; `-- COMMAND ...` runs that argv there.
 
 Without a host prefix, session commands operate locally. `ls` without an argument, or with `local` or `localhost`, lists local sessions; `rmux ls HOST` lists sessions on that SSH host (optionally `user@host`).
 
@@ -297,7 +295,7 @@ Buffer-line focused styling applies to the buffer in the focused rmux window; sh
 - Closing a **buffer** with `Ctrl-W` stops that buffer's terminal process. If several windows display it, they all switch to a remaining buffer.
 - Closing the last buffer ends the session. Exiting the last buffer's shell has the same effect.
 - The last rmux window stays open; `Alt-W` cannot close it. This keeps the session available while buffers remain.
-- Disconnecting or closing an outer terminal window detaches that client but leaves the session and buffers running. Reattach with `rmux attach NAME` or `rmux up NAME`.
+- Disconnecting or closing an outer terminal window detaches that client but leaves the session and buffers running. Reattach with `rmux attach NAME`.
 - Sessions are processes on the host that owns them and do not survive that host's reboot.
 ## Shared views and sizing
 

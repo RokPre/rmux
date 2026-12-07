@@ -47,7 +47,7 @@ pub(crate) fn debug_log(message: std::fmt::Arguments<'_>) {
     }
 }
 const USAGE: &str = "usage:
-  rmux new|up SESSION|HOST:SESSION [--cwd DIRECTORY] [-- COMMAND [ARG...]]
+  rmux new SESSION|HOST:SESSION [--cwd DIRECTORY] [-- COMMAND [ARG...]]
   rmux attach|kill SESSION|HOST:SESSION
   rmux ctl SESSION|HOST:SESSION status [--json]
   rmux ctl SESSION|HOST:SESSION new-buffer [--name NAME] [--cwd DIR] [--window ID | --hidden] [-- PROGRAM ARG...]
@@ -200,14 +200,14 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
 
     let (mode, name, remote, cwd, command) = parse_args(&args)?;
     if let Some(target) = remote {
-        let config = if matches!(mode.as_str(), "new" | "up" | "attach") {
+        let config = if matches!(mode.as_str(), "new" | "attach") {
             Some(Config::load()?)
         } else {
             None
         };
         let cancellation = remote::Cancellation::install().map_err(|error| error.to_string())?;
         let ssh = remote::RemoteSsh::connect(&target, &cancellation)?;
-        if matches!(mode.as_str(), "new" | "up" | "attach") {
+        if matches!(mode.as_str(), "new" | "attach") {
             let name = name.expect("remote session commands require a name");
             let remote_socket =
                 ssh.prepare_session(&mode, &name, cwd.as_deref(), &command, &cancellation)?;
@@ -352,7 +352,7 @@ fn parse_prepare_args(
         }
     }
     let (mode, name, remote, cwd, command) = parse_args(&args)?;
-    if remote.is_some() || !matches!(mode.as_str(), "new" | "up" | "attach") {
+    if remote.is_some() || !matches!(mode.as_str(), "new" | "attach") {
         return Err("invalid remote prepare operation".into());
     }
     Ok((
@@ -387,8 +387,8 @@ fn session_creation_needed(mode: &str, name: &str, existing: bool) -> Result<boo
     match mode {
         "new" if existing => Err(format!("session already exists: {name}")),
         "attach" if !existing => Err(format!("session does not exist: {name}")),
-        "new" | "up" if !existing => Ok(true),
-        "new" | "up" | "attach" => Ok(false),
+        "new" if !existing => Ok(true),
+        "new" | "attach" => Ok(false),
         _ => Err("invalid remote prepare operation".into()),
     }
 }
@@ -424,7 +424,7 @@ fn parse_args(
         }
         return Ok(("ls".into(), None, remote, None, Vec::new()));
     }
-    if !matches!(mode, "new" | "up" | "attach" | "kill" | "ctl") || args.len() < 2 {
+    if !matches!(mode, "new" | "attach" | "kill" | "ctl") || args.len() < 2 {
         return Err(usage());
     }
 
@@ -437,7 +437,7 @@ fn parse_args(
     let mut cwd = None;
     let mut command = Vec::new();
     match mode {
-        "new" | "up" => {
+        "new" => {
             if args.get(index).is_some_and(|arg| arg == "--cwd") {
                 cwd = Some(PathBuf::from(args.get(index + 1).ok_or_else(usage)?));
                 index += 2;
@@ -608,28 +608,26 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn remote_prepare_accepts_all_modes_and_preserves_cwd_command_and_term() {
-        for mode in ["new", "up"] {
-            let args = [
-                mode,
-                "work",
-                "--term",
-                "xterm-256color",
-                "--cwd",
-                "/tmp/project",
-                "--",
-                "sh",
-                "-c",
-                "echo --term",
-            ]
-            .map(OsString::from);
-            let (parsed_mode, name, cwd, command, term) = parse_prepare_args(&args).unwrap();
-            assert_eq!(parsed_mode, mode);
-            assert_eq!(name, "work");
-            assert_eq!(cwd, Some(PathBuf::from("/tmp/project")));
-            assert_eq!(command, ["sh", "-c", "echo --term"].map(OsString::from));
-            assert_eq!(term, Some(OsString::from("xterm-256color")));
-        }
+    fn remote_prepare_accepts_new_and_preserves_cwd_command_and_term() {
+        let args = [
+            "new",
+            "work",
+            "--term",
+            "xterm-256color",
+            "--cwd",
+            "/tmp/project",
+            "--",
+            "sh",
+            "-c",
+            "echo --term",
+        ]
+        .map(OsString::from);
+        let (parsed_mode, name, cwd, command, term) = parse_prepare_args(&args).unwrap();
+        assert_eq!(parsed_mode, "new");
+        assert_eq!(name, "work");
+        assert_eq!(cwd, Some(PathBuf::from("/tmp/project")));
+        assert_eq!(command, ["sh", "-c", "echo --term"].map(OsString::from));
+        assert_eq!(term, Some(OsString::from("xterm-256color")));
 
         let args = ["attach", "work"].map(OsString::from);
         let (mode, name, cwd, command, term) = parse_prepare_args(&args).unwrap();
@@ -655,16 +653,15 @@ mod tests {
             vec!["attach", "host:work"],
             vec!["kill", "work"],
             vec!["ls"],
+            vec!["up", "work"],
         ] {
             let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
             assert!(parse_prepare_args(&args).is_err());
         }
     }
     #[test]
-    fn remote_prepare_preserves_new_up_and_attach_state_semantics() {
+    fn remote_prepare_preserves_new_and_attach_state_semantics() {
         assert!(session_creation_needed("new", "work", false).unwrap());
-        assert!(session_creation_needed("up", "work", false).unwrap());
-        assert!(!session_creation_needed("up", "work", true).unwrap());
         assert!(!session_creation_needed("attach", "work", true).unwrap());
         assert_eq!(
             session_creation_needed("new", "work", true).unwrap_err(),
@@ -674,6 +671,16 @@ mod tests {
             session_creation_needed("attach", "work", false).unwrap_err(),
             "session does not exist: work"
         );
+    }
+
+    #[test]
+    fn up_is_rejected_for_local_and_remote_sessions() {
+        for destination in ["work", "host:work"] {
+            let args = ["up", destination].map(OsString::from);
+            assert!(parse_args(&args).is_err());
+        }
+        assert!(session_creation_needed("up", "work", false).is_err());
+        assert!(session_creation_needed("up", "work", true).is_err());
     }
 
     #[test]
