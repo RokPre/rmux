@@ -1,14 +1,6 @@
 # TODOs
 
-- [ ] TODO: Revisit headless session input when a concrete need arises [headless_session_input](#headless_session_input)
 - [ ] TODO: Add configurable per-window borders and gaps [window_borders](#window_borders)
-- [ ] TODO: Polish the rmux demo as features evolve [demo_polish](#demo_polish)
-
-## headless_session_input
-
-- Scope: coordinated
-
-Deferred: sending input to a program already running in a buffer is separate from session_ctl. If a concrete workflow needs it, check whether the program provides a native interface. Define target selection, submission, acknowledgement and failure behavior before implementing it. Raw terminal input can be consumed without the requested action completing. Starting a new process does not control an existing program.
 
 ## window_borders
 
@@ -16,12 +8,6 @@ Deferred: sending input to a program already running in a buffer is separate fro
 - Dependency: configuration
 
 Add optional individual borders around rmux windows, with configurable characters and distinct focused and unfocused colors, plus configurable gaps between adjacent borders or dividers. Preserve the existing single-divider layout as the default. Ensure borders and gaps are reflected consistently in rendering and shared buffer sizing, including small windows and multiple differently sized clients. Revisit and update border configuration when the implementation is designed.
-
-## demo_polish
-
-- Scope: local
-
-Revisit the embedded rmux GIF or video as the project grows. Improve pacing and narration, choose a clear feature order, make the presentation more colorful and engaging, remove redundant actions, and include useful new features as they arrive.
 
 # DONEs
 
