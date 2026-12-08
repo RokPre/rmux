@@ -3,9 +3,9 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::num::NonZeroU16;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -437,6 +437,9 @@ struct Session {
 
 pub(crate) fn run_server(args: &[std::ffi::OsString]) -> io::Result<()> {
     let (name, socket_path, size, cwd, command) = parse_server_args(args)?;
+    // Keep unreaped children as stable PID anchors, even when the caller
+    // inherited SIGCHLD=SIG_IGN.
+    let _child_reaping = ChildReapGuard::new()?;
     let paths = SessionPaths::new()?;
     if socket_path != paths.socket_path(&name) {
         return Err(io::Error::new(
@@ -450,21 +453,34 @@ pub(crate) fn run_server(args: &[std::ffi::OsString]) -> io::Result<()> {
         Some(cwd) => std::env::current_dir()?.join(cwd),
         None => std::env::current_dir()?,
     };
-    let (mut initial_buffer, reader) = spawn_buffer(command, &cwd, size)?;
-    let pid = std::process::id();
-    let start_time = process_start_time(pid)?;
-    paths.write_pid(&name, pid, start_time)?;
+    let mut initial_process = InitialProcess::default();
+    let (initial_buffer, reader) = match spawn_buffer_inner(
+        command, &cwd, size, Some(&mut initial_process),
+    ) {
+        Ok(buffer) => buffer,
+        Err(error) => return Err(failed_start(error, initial_process)),
+    };
+    // Leave failed-start PID records in place: a previous server can still
+    // publish a replacement while the creator holds the name lock.
+    let listener = (|| {
+        let pid = std::process::id();
+        let start_time = process_start_time(pid)?;
+        paths.write_pid(&name, pid, start_time)?;
 
-    let listener = match UnixListener::bind(&socket_path) {
+        let listener = UnixListener::bind(&socket_path)?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+        Ok::<_, io::Error>(listener)
+    })();
+    let listener = match listener {
         Ok(listener) => listener,
         Err(error) => {
-            paths.remove_pid(&name);
-            terminate_child(initial_buffer.child.as_mut(), initial_buffer.session_id);
+            let error = failed_start(error, initial_process);
+            // A socket at this path may have been replaced by another process.
+            // Leave it for the next startup's stale-socket check.
             return Err(error);
         }
     };
-    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
-    listener.set_nonblocking(true)?;
 
     let session = Arc::new(Session {
         name: name.clone(),
@@ -621,20 +637,110 @@ fn update_row_identity(
     invalidated
 }
 
+pub(crate) struct ChildReapGuard(libc::sigaction);
+
+impl ChildReapGuard {
+    pub(crate) fn new() -> io::Result<Self> {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = libc::SIG_DFL;
+        unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        if unsafe { libc::sigaction(libc::SIGCHLD, &action, &mut previous) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(previous))
+    }
+}
+
+impl Drop for ChildReapGuard {
+    fn drop(&mut self) {
+        unsafe { libc::sigaction(libc::SIGCHLD, &self.0, std::ptr::null_mut()) };
+    }
+}
+
+#[derive(Default)]
+struct InitialProcess {
+    spawned: bool,
+    pid: Option<u32>,
+    start_time: Option<u64>,
+    spawn: Option<InitialSpawn>,
+}
+
+#[derive(Clone, Copy)]
+struct InitialSpawn {
+    thread_id: u32,
+    device: u64,
+    inode: u64,
+    rdev: u64,
+}
+
+fn report_startup(record: &str) {
+    let _ = io::stdout().write_all(record.as_bytes());
+}
+
+fn failed_start(error: io::Error, initial: InitialProcess) -> io::Error {
+    report_startup(&format!("E {}\n", error.to_string().replace('\n', " ")));
+    // The creator owns startup cleanup while its pipe is open. If it has
+    // disappeared, clean up here instead, without reaping the PTY child first.
+    let _ = io::stdin().read(&mut [0]);
+    let cleanup = if let Some(pid) = initial.pid {
+        terminate_startup_session(
+            pid, initial.start_time, std::process::id(),
+            Instant::now() + Duration::from_secs(2),
+        )
+    } else if initial.spawned {
+        Err(io::Error::other("initial PTY process identity is unavailable"))
+    } else {
+        Ok(())
+    };
+    match cleanup {
+        Ok(()) => error,
+        Err(cleanup) => io::Error::other(format!("{error}; startup cleanup failed: {cleanup}; session processes may remain")),
+    }
+}
+
 fn spawn_buffer(
     command: Vec<OsString>,
     cwd: &Path,
     size: PtySize,
+) -> io::Result<(Buffer, Box<dyn Read + Send>)> {
+    spawn_buffer_inner(command, cwd, size, None)
+}
+
+fn spawn_buffer_inner(
+    command: Vec<OsString>,
+    cwd: &Path,
+    size: PtySize,
+    mut initial: Option<&mut InitialProcess>,
 ) -> io::Result<(Buffer, Box<dyn Read + Send>)> {
     let pair = native_pty_system()
         .openpty(size)
         .map_err(io::Error::other)?;
     let mut command_builder = CommandBuilder::from_argv(command);
     command_builder.cwd(cwd);
+    if initial.is_some() {
+        let thread_id = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+        let children = format!("/proc/self/task/{thread_id}/children");
+        if fs::read_to_string(children).is_ok_and(|children| children.trim().is_empty()) {
+            if let Some(metadata) = pair.master.tty_name().and_then(|path| fs::metadata(path).ok()) {
+                report_startup(&format!(
+                    "S {thread_id} {} {} {}\n", metadata.dev(), metadata.ino(), metadata.rdev()
+                ));
+            }
+        }
+    }
     let child = pair
         .slave
         .spawn_command(command_builder)
         .map_err(io::Error::other)?;
+    if let Some(initial) = initial.as_mut() {
+        initial.spawned = true;
+        report_startup("U\n");
+        initial.pid = child.process_id();
+        if let Some(pid) = initial.pid {
+            report_startup(&format!("P {pid}\n"));
+        }
+    }
     drop(pair.slave);
     let master = pair.master;
     let session_id = child.process_id().map(|pid| pid as libc::pid_t);
@@ -646,6 +752,10 @@ fn spawn_buffer(
                 start_time,
             })
     });
+    if let (Some(initial), Some(identity)) = (initial, child_identity) {
+        initial.start_time = Some(identity.start_time);
+        report_startup(&format!("I {} {}\n", identity.pid, identity.start_time));
+    }
     let writer = master.take_writer().map_err(io::Error::other)?;
     let reader = master.try_clone_reader().map_err(io::Error::other)?;
     let parser = vt100::Parser::new_with_callbacks(
@@ -4961,6 +5071,641 @@ fn process_groups_in_session(session_id: libc::pid_t) -> io::Result<Vec<libc::pi
     Ok(groups.into_iter().collect())
 }
 
+pub(crate) struct StartupReport {
+    output: std::process::ChildStdout,
+    pending: Vec<u8>,
+    initial: InitialProcess,
+    failure: Option<String>,
+    setup_error: Option<String>,
+}
+
+impl StartupReport {
+    pub(crate) fn new(output: std::process::ChildStdout) -> Self {
+        let flags = unsafe { libc::fcntl(output.as_raw_fd(), libc::F_GETFL) };
+        let setup_error = if flags < 0
+            || unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        {
+            Some(io::Error::last_os_error().to_string())
+        } else {
+            None
+        };
+        Self { output, pending: Vec::new(), initial: InitialProcess::default(), failure: None, setup_error }
+    }
+
+    pub(crate) fn read(&mut self) -> io::Result<()> {
+        if let Some(error) = &self.setup_error {
+            return Err(io::Error::other(format!("cannot read startup report: {error}")));
+        }
+        let mut bytes = [0; 1024];
+        loop {
+            match self.output.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(count) => self.pending.extend_from_slice(&bytes[..count]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let line = String::from_utf8(self.pending.drain(..=end).collect())
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let line = line.trim_end_matches('\n');
+            if line == "U" {
+                self.initial.spawned = true;
+            } else if let Some(spawn) = line.strip_prefix("S ") {
+                let mut fields = spawn.split_whitespace();
+                let invalid = || io::Error::other("invalid startup spawn identity");
+                let thread_id = fields.next().and_then(|field| field.parse().ok()).ok_or_else(invalid)?;
+                let device = fields.next().and_then(|field| field.parse().ok()).ok_or_else(invalid)?;
+                let inode = fields.next().and_then(|field| field.parse().ok()).ok_or_else(invalid)?;
+                let rdev = fields.next().and_then(|field| field.parse().ok()).ok_or_else(invalid)?;
+                if thread_id == 0 || fields.next().is_some() || self.initial.spawn.is_some() {
+                    return Err(invalid());
+                }
+                self.initial.spawn = Some(InitialSpawn { thread_id, device, inode, rdev });
+            } else if let Some(pid) = line.strip_prefix("P ") {
+                self.initial.pid = Some(pid.parse().map_err(|error| {
+                    io::Error::new(io::ErrorKind::InvalidData, error)
+                })?);
+            } else if let Some(identity) = line.strip_prefix("I ") {
+                let mut fields = identity.split_whitespace();
+                let pid: u32 = fields.next().and_then(|field| field.parse().ok())
+                    .ok_or_else(|| io::Error::other("invalid startup process identity"))?;
+                let start = fields.next().and_then(|field| field.parse().ok())
+                    .ok_or_else(|| io::Error::other("invalid startup process identity"))?;
+                if self.initial.pid != Some(pid) || fields.next().is_some() {
+                    return Err(io::Error::other("inconsistent startup process identity"));
+                }
+                self.initial.start_time = Some(start);
+            } else if let Some(error) = line.strip_prefix("E ") {
+                self.failure = Some(error.to_owned());
+            } else {
+                return Err(io::Error::other("invalid startup report"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
+    pub(crate) fn spawned(&self) -> bool {
+        self.initial.spawned
+    }
+}
+
+fn proc_pid_namespace_matches(status: &str, pid: u32) -> bool {
+    let mut lines = status.lines().filter_map(|line| line.strip_prefix("NSpid:"));
+    let Some(line) = lines.next() else { return false };
+    let mut ids = line.split_whitespace();
+    ids.next().and_then(|id| id.parse::<u32>().ok()) == Some(pid)
+        && ids.next().is_none()
+        && lines.next().is_none()
+}
+
+fn ensure_proc_pid_namespace() -> io::Result<()> {
+    let status = fs::read_to_string("/proc/self/status")?;
+    if !proc_pid_namespace_matches(&status, std::process::id()) {
+        return Err(io::Error::other("procfs PID namespace does not match the caller"));
+    }
+    Ok(())
+}
+
+fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as libc::c_int };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn signal_pidfd(fd: &OwnedFd, signal: libc::c_int) -> io::Result<()> {
+    let result = unsafe {
+        libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, 0, 0)
+    };
+    if result < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+fn pidfd_exited(fd: &OwnedFd) -> io::Result<bool> {
+    let mut pollfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let result = unsafe { libc::poll(&mut pollfd, 1, 0) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pollfd.revents & (libc::POLLNVAL | libc::POLLERR) != 0 {
+        return Err(io::Error::other("cannot inspect process descriptor"));
+    }
+    if result > 0 && pollfd.revents & (libc::POLLIN | libc::POLLHUP) == 0 {
+        return Err(io::Error::other("unexpected process descriptor state"));
+    }
+    Ok(result > 0)
+}
+
+fn startup_stat(pid: u32) -> io::Result<Option<ProcessStat>> {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => parse_process_stat(&stat).map(Some)
+            .ok_or_else(|| io::Error::other("invalid process stat during startup cleanup")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+            || error.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+// The server must retain the initial child, including its zombie, until this
+// scan is over. Recheck that anchor before signalling every session member.
+fn validate_startup_anchor(session_id: u32, start_time: u64, server_pid: u32) -> io::Result<()> {
+    let leader = startup_stat(session_id)?
+        .ok_or_else(|| io::Error::other("initial PTY process identity is no longer available"))?;
+    if leader.parent_pid != server_pid || leader.session_id != session_id
+        || leader.start_time != start_time
+    {
+        return Err(io::Error::other("initial PTY process identity no longer matches"));
+    }
+    Ok(())
+}
+
+fn terminate_startup_session(
+    session_id: u32,
+    start_time: Option<u64>,
+    server_pid: u32,
+    deadline: Instant,
+) -> io::Result<()> {
+    ensure_proc_pid_namespace()?;
+    if session_id <= 1 {
+        return Err(io::Error::other("invalid initial PTY process identity"));
+    }
+    let initial = startup_stat(session_id)?
+        .ok_or_else(|| io::Error::other("initial PTY process identity is no longer available"))?;
+    let start_time = start_time.unwrap_or(initial.start_time);
+    validate_startup_anchor(session_id, start_time, server_pid)?;
+
+    loop {
+        validate_startup_anchor(session_id, start_time, server_pid)?;
+        let mut alive = false;
+        let mut scan_error = None;
+        for entry in fs::read_dir("/proc")? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    scan_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok())
+                .filter(|pid| *pid <= libc::pid_t::MAX as u32)
+            else {
+                continue;
+            };
+            // getsid does not require opening another process's protected
+            // procfs files, so unrelated unreadable entries do not stop cleanup.
+            let session = unsafe { libc::getsid(pid as libc::pid_t) };
+            if session < 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    scan_error.get_or_insert(error);
+                }
+                continue;
+            }
+            if session as u32 != session_id {
+                continue;
+            }
+            let stat = match startup_stat(pid) {
+                Ok(Some(stat)) if stat.session_id == session_id => stat,
+                Ok(_) => { alive = true; continue; }
+                Err(error) => { scan_error.get_or_insert(error); continue; }
+            };
+            let fd = match open_pidfd(pid) {
+                Ok(fd) => fd,
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+                    alive = true;
+                    continue;
+                }
+                Err(error) => {
+                    scan_error.get_or_insert(io::Error::other(format!(
+                        "cannot safely identify PTY process {pid}: {error}"
+                    )));
+                    continue;
+                }
+            };
+            match pidfd_exited(&fd) {
+                Ok(true) => continue,
+                Ok(false) => alive = true,
+                Err(error) => { scan_error.get_or_insert(error); continue; }
+            }
+            let current = match startup_stat(pid) {
+                Ok(current) => current,
+                Err(error) => { scan_error.get_or_insert(error); continue; }
+            };
+            if !current.is_some_and(|current| {
+                current.start_time == stat.start_time && current.session_id == session_id
+            }) {
+                continue;
+            }
+            validate_startup_anchor(session_id, start_time, server_pid)?;
+            if let Err(error) = signal_pidfd(&fd, libc::SIGKILL) {
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    scan_error.get_or_insert(io::Error::other(format!(
+                        "cannot safely signal PTY process {pid}: {error}"
+                    )));
+                }
+            }
+        }
+        validate_startup_anchor(session_id, start_time, server_pid)?;
+        if !alive {
+            return scan_error.map_or(Ok(()), Err);
+        }
+        if Instant::now() >= deadline {
+            return Err(scan_error.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::TimedOut, "timed out terminating PTY session")
+            }));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+// An exited leader has no fd table to identify its PTY. A surviving member
+// of its anchored session can still prove ownership through its terminal fds.
+fn startup_session_has_pty(
+    session_id: u32,
+    start_time: u64,
+    server_pid: u32,
+    spawn: InitialSpawn,
+) -> io::Result<bool> {
+    validate_startup_anchor(session_id, start_time, server_pid)?;
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok())
+            .filter(|pid| *pid <= libc::pid_t::MAX as u32)
+        else {
+            continue;
+        };
+        if unsafe { libc::getsid(pid as libc::pid_t) } != session_id as libc::pid_t {
+            continue;
+        }
+        let Some(before) = startup_stat(pid)? else { continue };
+        if before.session_id != session_id {
+            continue;
+        }
+        let fd = match open_pidfd(pid) {
+            Ok(fd) => fd,
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
+            Err(error) => return Err(error),
+        };
+        if pidfd_exited(&fd)? {
+            continue;
+        }
+        let tasks = match fs::read_dir(format!("/proc/{pid}/task")) {
+            Ok(tasks) => tasks,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for task in tasks {
+            let task = task?;
+            let matches_pty = (0..=2).all(|descriptor| {
+                fs::metadata(task.path().join("fd").join(descriptor.to_string()))
+                    .is_ok_and(|metadata| {
+                        (metadata.dev(), metadata.ino(), metadata.rdev())
+                            == (spawn.device, spawn.inode, spawn.rdev)
+                    })
+            });
+            if matches_pty && !pidfd_exited(&fd)?
+                && startup_stat(pid)?.is_some_and(|after| {
+                    after.start_time == before.start_time && after.session_id == session_id
+                })
+            {
+                validate_startup_anchor(session_id, start_time, server_pid)?;
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+
+fn verify_initial_pty(
+    pid: u32,
+    server_pid: u32,
+    initial: ProcessStat,
+    spawn: InitialSpawn,
+    mut metadata: impl FnMut(u32) -> io::Result<fs::Metadata>,
+) -> io::Result<ProcessStat> {
+    let verification = (|| {
+        for descriptor in 0..=2 {
+            let metadata = metadata(descriptor)
+                .map_err(|error| io::Error::other(format!("cannot identify initial PTY: {error}")))?;
+            if (metadata.dev(), metadata.ino(), metadata.rdev())
+                != (spawn.device, spawn.inode, spawn.rdev)
+            {
+                return Err(io::Error::other("initial PTY process identity does not match the PTY"));
+            }
+        }
+        Ok(())
+    })();
+    let current = startup_stat(pid)?
+        .ok_or_else(|| io::Error::other("initial PTY process identity is unavailable"))?;
+    if current.parent_pid != server_pid || current.start_time != initial.start_time {
+        return Err(io::Error::other("initial PTY process identity no longer matches"));
+    }
+    if current.is_alive() {
+        verification?;
+    }
+    Ok(current)
+}
+
+fn terminate_exited_initial(
+    pid: u32,
+    initial: ProcessStat,
+    server_pid: u32,
+    spawn: InitialSpawn,
+    deadline: Instant,
+) -> io::Result<()> {
+    if initial.session_id == pid
+        && startup_session_has_pty(pid, initial.start_time, server_pid, spawn)?
+    {
+        return terminate_startup_session(pid, Some(initial.start_time), server_pid, deadline);
+    }
+    Err(io::Error::other("cannot identify PTY of exited initial process"))
+}
+
+// The server is stopped while its unreaped children are inspected. The
+// spawning thread had no children when it reported the newly allocated PTY.
+fn terminate_unreported_initial(
+    server_pid: u32,
+    spawn: InitialSpawn,
+    deadline: Instant,
+) -> io::Result<()> {
+    let children_path = format!("/proc/{server_pid}/task/{}/children", spawn.thread_id);
+    let children = fs::read_to_string(&children_path)?;
+    let mut children = children.split_whitespace();
+    let pid: u32 = children.next().and_then(|pid| pid.parse().ok())
+        .ok_or_else(|| io::Error::other("initial PTY process identity is unavailable"))?;
+    if pid <= 1 || children.next().is_some() {
+        return Err(io::Error::other("initial PTY process identity is ambiguous"));
+    }
+
+    let server = startup_stat(server_pid)?
+        .ok_or_else(|| io::Error::other("session server identity is unavailable"))?;
+    let initial = startup_stat(pid)?
+        .ok_or_else(|| io::Error::other("initial PTY process identity is unavailable"))?;
+    if initial.parent_pid != server_pid {
+        return Err(io::Error::other("initial PTY process identity no longer matches"));
+    }
+    if !initial.is_alive() {
+        return terminate_exited_initial(pid, initial, server_pid, spawn, deadline);
+    }
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as libc::c_int };
+    if raw < 0 {
+        return Err(io::Error::other(format!(
+            "cannot safely identify initial PTY process {pid}: {}", io::Error::last_os_error()
+        )));
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let current = verify_initial_pty(pid, server_pid, initial, spawn, |descriptor| {
+        fs::metadata(format!("/proc/{pid}/fd/{descriptor}"))
+    })?;
+    if !current.is_alive() {
+        return terminate_exited_initial(pid, current, server_pid, spawn, deadline);
+    }
+
+    let signal = |signal: libc::c_int| {
+        let result = unsafe {
+            libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, 0, 0)
+        };
+        if result < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    };
+    signal(libc::SIGSTOP)?;
+    let cleanup = (|| {
+        let stopped = loop {
+            let stat = startup_stat(pid)?
+                .ok_or_else(|| io::Error::other("initial PTY process identity is unavailable"))?;
+            if stat.parent_pid != server_pid || stat.start_time != initial.start_time {
+                return Err(io::Error::other("initial PTY process identity no longer matches"));
+            }
+            if !stat.is_alive() || matches!(stat.state, 'T' | 't') {
+                break stat;
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out stopping initial PTY process"));
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        let children = fs::read_to_string(&children_path)?;
+        let mut children = children.split_whitespace();
+        if children.next().and_then(|child| child.parse::<u32>().ok()) != Some(pid)
+            || children.next().is_some()
+        {
+            return Err(io::Error::other("initial PTY process identity is ambiguous"));
+        }
+        if stopped.session_id == pid {
+            return terminate_startup_session(pid, Some(initial.start_time), server_pid, deadline);
+        }
+        if !stopped.is_alive() || stopped.session_id != server.session_id {
+            return Err(io::Error::other("initial PTY session identity is unavailable"));
+        }
+        signal(libc::SIGKILL)?;
+        loop {
+            let stat = startup_stat(pid)?
+                .ok_or_else(|| io::Error::other("initial PTY process identity is unavailable"))?;
+            if stat.parent_pid != server_pid || stat.start_time != initial.start_time {
+                return Err(io::Error::other("initial PTY process identity no longer matches"));
+            }
+            if !stat.is_alive() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out terminating initial PTY process"));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    })();
+    if cleanup.is_err() {
+        let _ = signal(libc::SIGCONT);
+    }
+    cleanup
+}
+
+fn child_pidfd(child: &std::process::Child) -> io::Result<OwnedFd> {
+    let fd = open_pidfd(child.id())?;
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // waitid checks that this pidfd still refers to our child, without
+    // reaping it and releasing its PID.
+    if unsafe {
+        libc::waitid(
+            libc::P_PIDFD, fd.as_raw_fd() as libc::id_t, &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+// A vfork parent cannot take SIGSTOP until its child execs or exits. A pending
+// stop still prevents it from returning to userspace, so its retained PTY
+// child remains an identity anchor while cleanup runs. Fail closed if procfs
+// cannot establish that this is a single-threaded vfork wait.
+fn server_waiting_in_vfork(pid: u32) -> bool {
+    use std::os::unix::fs::FileExt;
+
+    let path = format!("/proc/{pid}");
+    let Ok(syscall) = fs::read_to_string(format!("{path}/syscall")) else { return false };
+    let mut fields = syscall.split_whitespace();
+    let Some(number) = fields.next().and_then(|field| field.parse::<libc::c_long>().ok()) else {
+        return false;
+    };
+    let hex = |field: &str| field.strip_prefix("0x")
+        .and_then(|field| u64::from_str_radix(field, 16).ok());
+    let argument = fields.next().and_then(hex);
+    let second_argument = fields.next().and_then(hex);
+
+    #[cfg(any(
+        target_arch = "x86", target_arch = "x86_64", target_arch = "arm",
+        target_arch = "s390x", target_arch = "powerpc", target_arch = "powerpc64",
+        target_arch = "sparc64", target_arch = "m68k",
+    ))]
+    let vfork = number == libc::SYS_vfork;
+    #[cfg(not(any(
+        target_arch = "x86", target_arch = "x86_64", target_arch = "arm",
+        target_arch = "s390x", target_arch = "powerpc", target_arch = "powerpc64",
+        target_arch = "sparc64", target_arch = "m68k",
+    )))]
+    let vfork = false;
+
+    let flags = if number == libc::SYS_clone {
+        // s390 reverses the first two clone arguments; the remaining
+        // exceptional ABIs are left unsupported rather than guessing.
+        #[cfg(target_arch = "s390x")]
+        { second_argument }
+        #[cfg(any(target_arch = "sparc64", target_arch = "m68k"))]
+        { None }
+        #[cfg(not(any(target_arch = "s390x", target_arch = "sparc64", target_arch = "m68k")))]
+        { argument }
+    } else if number == libc::SYS_clone3 {
+        // clone3's first argument points to a struct whose first field is flags.
+        argument.filter(|_| second_argument.is_some_and(|size| size >= 8)).and_then(|address| {
+            let mut flags = [0; 8];
+            fs::File::open(format!("{path}/mem")).ok()?.read_exact_at(&mut flags, address).ok()?;
+            Some(u64::from_ne_bytes(flags))
+        })
+    } else {
+        None
+    };
+    if !vfork && !flags.is_some_and(|flags| flags & libc::CLONE_VFORK as u64 != 0) {
+        return false;
+    }
+
+    let Ok(wchan) = fs::read_to_string(format!("{path}/wchan")) else { return false };
+    if !matches!(wchan.trim(), "kernel_clone" | "_do_fork" | "wait_for_vfork_done") {
+        return false;
+    }
+    let Ok(status) = fs::read_to_string(format!("{path}/status")) else { return false };
+    let field = |name: &str| status.lines().find_map(|line| line.strip_prefix(name)).map(str::trim);
+    let pending = ["SigPnd:", "ShdPnd:"].iter().filter_map(|name| {
+        field(name).and_then(|value| u64::from_str_radix(value, 16).ok())
+    }).any(|signals| signals & (1_u64 << (libc::SIGSTOP - 1)) != 0);
+    pending
+        && field("Threads:") == Some("1")
+        && startup_stat(pid).is_ok_and(|stat| stat.is_some_and(|stat| stat.state == 'D'))
+        && fs::read_to_string(format!("{path}/syscall")).is_ok_and(|current| current == syscall)
+}
+
+fn stop_starting_server(
+    child: &mut std::process::Child,
+    fd: &OwnedFd,
+    deadline: Instant,
+) -> io::Result<()> {
+    if child.try_wait()?.is_some() {
+        return Err(io::Error::other("server exited before its PTY could be inspected"));
+    }
+    signal_pidfd(fd, libc::SIGSTOP)?;
+    loop {
+        if child.try_wait()?.is_some() {
+            return Err(io::Error::other("server exited before its PTY could be inspected"));
+        }
+        if startup_stat(child.id())?.is_some_and(|stat| matches!(stat.state, 'T' | 't'))
+            || server_waiting_in_vfork(child.id())
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out stopping session server"));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn kill_starting_server(
+    child: &mut std::process::Child,
+    fd: Option<&OwnedFd>,
+) -> io::Result<()> {
+    kill_starting_server_with(child, fd, signal_pidfd)
+}
+
+fn kill_starting_server_with(
+    child: &mut std::process::Child,
+    fd: Option<&OwnedFd>,
+    signal: impl FnOnce(&OwnedFd, libc::c_int) -> io::Result<()>,
+) -> io::Result<()> {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
+    // ChildReapGuard keeps our child unreaped until try_wait above confirms it
+    // has exited. Child::kill is safe without pidfds while that anchor exists.
+    let result = match fd {
+        Some(fd) => signal(fd, libc::SIGKILL).or_else(|_| child.kill()),
+        None => child.kill(),
+    };
+    if let Err(error) = result {
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+    }
+    // Stopping the server or its PTY can exhaust their deadline. Give the
+    // server a separate interval to actually exit and be reaped after SIGKILL.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out terminating session server"));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+pub(crate) fn terminate_starting_server(
+    child: &mut std::process::Child,
+    report: &mut StartupReport,
+) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let fd = child_pidfd(child);
+    let cleanup = fd.as_ref()
+        .map_err(|error| io::Error::other(format!("cannot safely identify session server: {error}")))
+        .and_then(|fd| ensure_proc_pid_namespace().and_then(|()| stop_starting_server(child, fd, deadline)))
+        .and_then(|()| {
+        report.read()?;
+        if let Some(pid) = report.initial.pid {
+            terminate_startup_session(pid, report.initial.start_time, child.id(), deadline)
+        } else if report.failure.is_some() && !report.initial.spawned {
+            Ok(())
+        } else if let Some(spawn) = report.initial.spawn {
+            terminate_unreported_initial(child.id(), spawn, deadline)?;
+            report.initial.spawned = true;
+            Ok(())
+        } else {
+            Err(io::Error::other("initial PTY process identity is unavailable"))
+        }
+    });
+    let server = kill_starting_server(child, fd.as_ref().ok());
+    match (cleanup, server) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(cleanup), Ok(())) => Err(cleanup),
+        (Ok(()), Err(server)) => Err(server),
+        (Err(cleanup), Err(server)) => Err(io::Error::other(format!("{cleanup}; {server}"))),
+    }
+}
+
 fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -5039,6 +5784,58 @@ pub(crate) fn read_frame(reader: &mut impl Read) -> io::Result<Option<(u8, Vec<u
     let mut payload = vec![0; length];
     reader.read_exact(&mut payload)?;
     Ok(Some((header[0], payload)))
+}
+
+#[cfg(test)]
+mod startup_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn proc_ids_must_use_the_callers_pid_namespace() {
+        assert!(proc_pid_namespace_matches("Name:\ttest\nNSpid:\t42\n", 42));
+        assert!(!proc_pid_namespace_matches("NSpid:\t42\t42\n", 42));
+        assert!(!proc_pid_namespace_matches("NSpid:\t100\t42\n", 42));
+        assert!(!proc_pid_namespace_matches("NSpid:\t100\n", 42));
+        assert!(!proc_pid_namespace_matches("NSpid:\t42\nNSpid:\t42\n", 42));
+        assert!(!proc_pid_namespace_matches("Name:\ttest\n", 42));
+    }
+
+    #[test]
+    fn denied_pidfd_signal_falls_back_to_unreaped_child_kill() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let fd = child_pidfd(&child).unwrap();
+        kill_starting_server_with(&mut child, Some(&fd), |_, signal| {
+            assert_eq!(signal, libc::SIGKILL);
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        }).unwrap();
+        assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn leader_exiting_during_descriptor_lookup_uses_zombie_identity() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let initial = startup_stat(pid).unwrap().unwrap();
+        let spawn = InitialSpawn { thread_id: 0, device: 0, inode: 0, rdev: 0 };
+        assert!(verify_initial_pty(pid, std::process::id(), initial, spawn, |_| {
+            Err(io::Error::from_raw_os_error(libc::ENOENT))
+        }).is_err());
+        let current = verify_initial_pty(pid, std::process::id(), initial, spawn, |_| {
+            child.kill().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while startup_stat(pid).unwrap().unwrap().is_alive() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(io::Error::from_raw_os_error(libc::ENOENT))
+        }).unwrap();
+        assert!(!current.is_alive());
+        let wrong_identity = ProcessStat { start_time: initial.start_time + 1, ..initial };
+        assert!(verify_initial_pty(pid, std::process::id(), wrong_identity, spawn, |_| {
+            Err(io::Error::from_raw_os_error(libc::ENOENT))
+        }).is_err());
+        child.wait().unwrap();
+    }
 }
 
 #[cfg(test)]

@@ -699,25 +699,35 @@ fn start_server(
     };
     server
         .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(stderr);
     if cancellation.is_some_and(remote::Cancellation::is_interrupted) {
         return Err(PrepareFailure::definite("interrupted"));
     }
+    let _child_reaping = server::ChildReapGuard::new()
+        .map_err(|error| format!("could not retain session server identity: {error}"))?;
     let mut child = server
         .spawn()
         .map_err(|error| format!("could not create session: {error}"))?;
+    let mut report = server::StartupReport::new(
+        child.stdout.take().expect("server stdout was configured as a pipe"),
+    );
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        if let Err(error) = report.read() {
+            return Err(cleanup_failed_start(&mut child, &mut report, error.to_string()));
+        }
+        if let Some(error) = report.failure().map(str::to_owned) {
+            return Err(cleanup_failed_start(
+                &mut child, &mut report,
+                format!("session server failed before becoming ready: {error}"),
+            ));
+        }
         let ready = match paths.probe(name) {
             Ok(ready) => ready,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(PrepareFailure::uncertain(error.to_string()));
-            }
+            Err(error) => return Err(cleanup_failed_start(&mut child, &mut report, error.to_string())),
         };
         if ready {
             if cancellation.is_some_and(remote::Cancellation::is_interrupted) {
@@ -727,21 +737,41 @@ fn start_server(
         }
         match child.try_wait() {
             Ok(Some(status)) => {
-                return Err(format!("session server exited with {status} before becoming ready").into());
+                return Err(PrepareFailure::uncertain(format!(
+                    "session server exited with {status} before becoming ready; \
+                     startup cleanup could not be verified and session processes may remain"
+                )));
             }
             Ok(None) => {}
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(PrepareFailure::uncertain(error.to_string()));
-            }
+            Err(error) => return Err(cleanup_failed_start(&mut child, &mut report, error.to_string())),
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(PrepareFailure::uncertain("timed out waiting for session server"));
+            return Err(cleanup_failed_start(
+                &mut child, &mut report, "timed out waiting for session server",
+            ));
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn cleanup_failed_start(
+    child: &mut std::process::Child,
+    report: &mut server::StartupReport,
+    error: impl Into<String>,
+) -> PrepareFailure {
+    let error = error.into();
+    // A previous orphaned server can still publish its PID record. Leave the
+    // record in place rather than racing that publication with an unlink;
+    // the next startup removes stale records under the name lock.
+    let cleanup = server::terminate_starting_server(child, report);
+    match cleanup {
+        Ok(()) if report.spawned() => PrepareFailure::uncertain(format!(
+            "{error}; startup cleanup cannot guarantee termination of all descendants; some processes may remain"
+        )),
+        Ok(()) => PrepareFailure::uncertain(error),
+        Err(cleanup) => PrepareFailure::uncertain(format!(
+            "{error}; startup cleanup failed: {cleanup}; session processes may remain"
+        )),
     }
 }
 

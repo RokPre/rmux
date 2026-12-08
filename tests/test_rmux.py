@@ -2508,32 +2508,346 @@ int flock(int fd, int operation) {
         run_blocked(['kill', name], [name])
         self.assertEqual(self.run_rmux('ls').stdout, '')
 
-    def test_detached_interrupted_after_spawn_preserves_server(self):
+    def cleanup_owned_processes(self, owner):
+        status = Path('/proc/self/status').read_text()
+        namespaces = [line.split()[1:] for line in status.splitlines()
+                      if line.startswith('NSpid:')]
+        if namespaces != [[str(os.getpid())]]:
+            self.fail('cannot safely clean test processes: procfs PID namespace differs')
+        tag = os.fsencode(f'RMUX_TEST_PROCESS_OWNER={owner}')
+        deadline = time.monotonic() + 5
+        quiet_since = None
+        while True:
+            signalled = []
+            for entry in Path('/proc').iterdir():
+                if not entry.name.isdecimal():
+                    continue
+                try:
+                    if tag not in (entry / 'environ').read_bytes().split(b'\0'):
+                        continue
+                    fd = os.pidfd_open(int(entry.name))
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
+                    continue
+                try:
+                    # Check ownership again after opening the pidfd, so a
+                    # recycled PID cannot make us signal an unrelated process.
+                    try:
+                        owned = tag in (entry / 'environ').read_bytes().split(b'\0')
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    if owned and not select.select([fd], [], [], 0)[0]:
+                        try:
+                            signal.pidfd_send_signal(fd, signal.SIGKILL)
+                            signalled.append(entry.name)
+                        except ProcessLookupError:
+                            pass
+                finally:
+                    os.close(fd)
+            now = time.monotonic()
+            if signalled:
+                quiet_since = None
+            elif quiet_since is None:
+                quiet_since = now
+            elif now - quiet_since >= 0.1:
+                return
+            if now >= deadline:
+                self.fail(f'test-owned processes survived fallback cleanup: {signalled}')
+            time.sleep(0.01)
+
+    def test_startup_fallback_cleans_unrecorded_descendant(self):
+        owner = str(Path(self.tmp.name, 'fallback-owner'))
+        script = (
+            'import os,signal,time\n'
+            'if os.fork() == 0:\n'
+            '    os.setsid()\n'
+            '    signal.signal(signal.SIGHUP, signal.SIG_IGN)\n'
+            'while True: time.sleep(1)\n'
+        )
+        process = subprocess.Popen(
+            [sys.executable, '-c', script],
+            env=dict(self.env, RMUX_TEST_PROCESS_OWNER=owner),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        child_fd = unrelated = None
+        try:
+            unrelated = subprocess.Popen(
+                [sys.executable, '-c', 'import time; time.sleep(30)'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+            children = Path(f'/proc/{process.pid}/task/{process.pid}/children')
+            self.wait_for(lambda: children.exists() and children.read_text().strip())
+            child_pid = int(children.read_text())
+            child_fd = os.pidfd_open(child_pid)
+            self.wait_for(lambda: int(Path(f'/proc/{child_pid}/stat').read_text()
+                                      .rsplit(') ', 1)[1].split()[3]) == child_pid)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                try:
+                    process.wait(timeout=0.01)
+                finally:
+                    self.cleanup_owned_processes(owner)
+            self.assertIsNotNone(process.wait(timeout=3))
+            self.assertTrue(select.select([child_fd], [], [], 3)[0])
+            self.assertIsNone(unrelated.poll(), 'fallback killed an unrelated process')
+        finally:
+            try:
+                self.cleanup_owned_processes(owner)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=3)
+                if unrelated is not None:
+                    if unrelated.poll() is None:
+                        unrelated.kill()
+                    unrelated.wait(timeout=3)
+                if child_fd is not None:
+                    os.close(child_fd)
+
+    def paused_bind_library(self):
         # A stopped orphaned process group receives SIGHUP when its creator exits;
-        # hold bind without stopping the server so the test exercises interruption.
+        # hold bind without stopping the server.
         source = Path(self.tmp.name, 'pause-bind.c')
         library = Path(self.tmp.name, 'pause-bind.so')
         source.write_text(r'''
 #define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
 #include <dlfcn.h>
 #include <stdio.h>
+#include <spawn.h>
+#include <sched.h>
 #include <stdlib.h>
+#include <stdarg.h>
+#include <string.h>
+#include <signal.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <unistd.h>
+extern char **environ;
+static int denied_stat(const char *path) {
+    if (getenv("RMUX_TEST_DENY_VFORK_PROBE") && strncmp(path, "/proc/", 6) == 0
+        && strstr(path, "/syscall")) {
+        errno = EACCES;
+        return 1;
+    }
+    const char *pid = getenv("RMUX_TEST_UNREADABLE_PID");
+    if (!pid) return 0;
+    char denied[128];
+    snprintf(denied, sizeof(denied), "/proc/%s/stat", pid);
+    if (strcmp(path, denied) != 0) return 0;
+    errno = EACCES;
+    return 1;
+}
+int open(const char *path, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list args;
+        va_start(args, flags);
+        mode = va_arg(args, mode_t);
+        va_end(args);
+    }
+    if (denied_stat(path)) return -1;
+    int (*real_open)(const char *, int, ...) = dlsym(RTLD_NEXT, "open");
+    return real_open(path, flags, mode);
+}
+int open64(const char *path, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list args;
+        va_start(args, flags);
+        mode = va_arg(args, mode_t);
+        va_end(args);
+    }
+    if (denied_stat(path)) return -1;
+    int (*real_open64)(const char *, int, ...) = dlsym(RTLD_NEXT, "open64");
+    return real_open64(path, flags, mode);
+}
+int access(const char *path, int mode) {
+    int (*real_access)(const char *, int) = dlsym(RTLD_NEXT, "access");
+    const char *marker_path = getenv("RMUX_TEST_VFORK_PTY_MARKER");
+    if (marker_path && strcmp(path, "/bin/sleep") == 0) {
+        int slave = -1;
+        char tty[128];
+        for (int fd = 3; fd < 256; fd++) {
+            if (ttyname_r(fd, tty, sizeof(tty)) == 0
+                && strncmp(tty, "/dev/pts/", 9) == 0
+                && strcmp(tty, "/dev/pts/ptmx") != 0) {
+                slave = fd;
+                break;
+            }
+        }
+        if (slave >= 0 && vfork() == 0) {
+            for (int fd = 0; fd <= 2; fd++) dup2(slave, fd);
+            if (getenv("RMUX_TEST_VFORK_PTY_SETSID")) syscall(SYS_setsid);
+            const char *release = getenv("RMUX_TEST_VFORK_PTY_RELEASE");
+            const char *extra = getenv("RMUX_TEST_VFORK_PTY_EXTRA_MARKER");
+            if (extra) {
+                pid_t sibling = syscall(SYS_clone, CLONE_PARENT | SIGCHLD, 0, 0, 0, 0);
+                if (sibling == 0) {
+                    syscall(SYS_setsid);
+                    FILE *sibling_marker = fopen(extra, "w");
+                    if (sibling_marker) {
+                        fprintf(sibling_marker, "%ld %ld\n", (long)getpid(), (long)getppid());
+                        fclose(sibling_marker);
+                    }
+                    while (real_access(release, F_OK) != 0) usleep(10000);
+                    _exit(0);
+                }
+            }
+            FILE *marker = fopen(marker_path, "w");
+            if (marker) { fprintf(marker, "%ld %ld\n", (long)getpid(), (long)getppid()); fclose(marker); }
+            while (real_access(release, F_OK) != 0) usleep(10000);
+            _exit(0);
+        }
+    }
+    return real_access(path, mode);
+}
+pid_t waitpid(pid_t pid, int *status, int options) {
+    pid_t (*real_waitpid)(pid_t, int *, int) = dlsym(RTLD_NEXT, "waitpid");
+    const char *arm = getenv("RMUX_TEST_WAIT_ARM");
+    const char *seen = getenv("RMUX_TEST_WAIT_SEEN");
+    if (arm && seen && (options & WNOHANG) && access(arm, F_OK) == 0) {
+        static struct timespec start;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (!start.tv_sec) {
+            start = now;
+            FILE *marker = fopen(seen, "w");
+            if (marker) fclose(marker);
+        }
+        double elapsed = (now.tv_sec - start.tv_sec) + (now.tv_nsec - start.tv_nsec) / 1e9;
+        if (elapsed < 0.3) return 0;
+    }
+    return real_waitpid(pid, status, options);
+}
+pid_t getsid(pid_t pid) {
+    pid_t (*real_getsid)(pid_t) = dlsym(RTLD_NEXT, "getsid");
+    const char *target_path = getenv("RMUX_TEST_SCAN_PID");
+    const char *marker_path = getenv("RMUX_TEST_SCAN_MARKER");
+    const char *release_path = getenv("RMUX_TEST_SCAN_RELEASE");
+    if (target_path && marker_path && release_path) {
+        FILE *target = fopen(target_path, "r");
+        long expected = -1;
+        if (target) { (void)fscanf(target, "%ld", &expected); fclose(target); }
+        if (expected == pid) {
+            FILE *marker = fopen(marker_path, "w");
+            if (marker) fclose(marker);
+            while (access(release_path, F_OK) != 0) usleep(1000);
+        }
+    }
+    return real_getsid(pid);
+}
+static int blocked_clone_child(void *arg) {
+    while (access(arg, F_OK) != 0) usleep(10000);
+    return 0;
+}
 int bind(int fd, const struct sockaddr *addr, socklen_t len) {
     FILE *marker = fopen(getenv("RMUX_TEST_BIND_MARKER"), "w");
     if (marker) { fprintf(marker, "%ld\n", (long)getpid()); fclose(marker); }
+    const char *extra = getenv("RMUX_TEST_EXTRA_CHILD");
+    if (extra && fork() == 0) {
+        signal(SIGHUP, SIG_IGN);
+        setsid();
+        close(STDIN_FILENO);
+        close(STDOUT_FILENO);
+        FILE *child_marker = fopen(extra, "w");
+        if (child_marker) { fprintf(child_marker, "%ld\n", (long)getpid()); fclose(child_marker); }
+        while (access(getenv("RMUX_TEST_EXTRA_DONE"), F_OK) != 0) usleep(10000);
+        _exit(0);
+    }
+    const char *spawn_fifo = getenv("RMUX_TEST_POSIX_SPAWN_FIFO");
+    if (spawn_fifo) {
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, spawn_fifo, O_RDONLY, 0);
+        char *argv[] = { "/bin/true", NULL };
+        pid_t child;
+        posix_spawn(&child, argv[0], &actions, NULL, argv, environ);
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    const char *clone_release = getenv("RMUX_TEST_CLONE_RELEASE");
+    if (clone_release) {
+        void *stack = malloc(65536);
+        if (stack) {
+            clone(blocked_clone_child, (char *)stack + 65536,
+                  CLONE_VM | CLONE_VFORK | SIGCHLD, (void *)clone_release);
+            free(stack);
+        }
+    }
+    const char *vfork_release = getenv("RMUX_TEST_VFORK_RELEASE");
+    if (vfork_release) {
+        pid_t child = vfork();
+        if (child == 0) {
+            while (access(vfork_release, F_OK) != 0) usleep(10000);
+            _exit(0);
+        }
+    }
     while (access(getenv("RMUX_TEST_BIND_RELEASE"), F_OK) != 0) usleep(10000);
+    if (getenv("RMUX_TEST_BIND_FAIL")) { errno = EADDRINUSE; return -1; }
     int (*real_bind)(int, const struct sockaddr *, socklen_t) = dlsym(RTLD_NEXT, "bind");
     return real_bind(fd, addr, len);
+}
+pid_t setsid(void) {
+    pid_t (*real_setsid)(void) = dlsym(RTLD_NEXT, "setsid");
+    const char *zombie_marker = getenv("RMUX_TEST_PTY_ZOMBIE_MARKER");
+    if (zombie_marker) {
+        pid_t leader = getpid(), server = getppid();
+        if (real_setsid() < 0) _exit(80);
+        signal(SIGHUP, SIG_IGN);
+        pid_t worker = fork();
+        if (worker == 0) {
+            FILE *marker = fopen(zombie_marker, "w");
+            if (getenv("RMUX_TEST_PTY_ZOMBIE_REDIRECT")) {
+                int null = open("/dev/null", O_RDWR);
+                for (int fd = 0; fd <= 2; fd++) dup2(null, fd);
+                if (null > 2) close(null);
+            }
+            if (marker) {
+                fprintf(marker, "%ld %ld %ld\n", (long)leader, (long)server, (long)getpid());
+                fclose(marker);
+            }
+            for (;;) pause();
+        }
+        _exit(worker < 0 ? 81 : 0);
+    }
+    const char *extra = getenv("RMUX_TEST_PTY_EXTRA_MARKER");
+    if (extra) {
+        pid_t sibling = syscall(SYS_clone, CLONE_PARENT | SIGCHLD, 0, 0, 0, 0);
+        if (sibling == 0) {
+            syscall(SYS_setsid);
+            FILE *marker = fopen(extra, "w");
+            if (marker) { fprintf(marker, "%ld %ld\n", (long)getpid(), (long)getppid()); fclose(marker); }
+            while (access(getenv("RMUX_TEST_PTY_SETSID_RELEASE"), F_OK) != 0) usleep(10000);
+            _exit(0);
+        }
+    }
+    if (getenv("RMUX_TEST_PTY_REDIRECT_STDIN")) {
+        int fd = open("/dev/null", O_RDONLY);
+        if (fd >= 0) { dup2(fd, STDIN_FILENO); if (fd != STDIN_FILENO) close(fd); }
+    }
+    int pause_after = getenv("RMUX_TEST_PTY_SETSID_AFTER") != NULL;
+    pid_t result = pause_after ? real_setsid() : 0;
+    const char *marker_path = getenv("RMUX_TEST_PTY_SETSID_MARKER");
+    if (marker_path) {
+        FILE *marker = fopen(marker_path, "w");
+        if (marker) { fprintf(marker, "%ld %ld\n", (long)getpid(), (long)getppid()); fclose(marker); }
+        while (access(getenv("RMUX_TEST_PTY_SETSID_RELEASE"), F_OK) != 0) usleep(10000);
+    }
+    return pause_after ? result : real_setsid();
 }
 ''')
         subprocess.run(['cc', '-shared', '-fPIC', '-o', str(library), str(source), '-ldl'],
                        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return library
+
+    def test_detached_interrupted_after_spawn_preserves_server(self):
+        library = self.paused_bind_library()
         marker = Path(self.tmp.name, 'server-pid')
         release = Path(self.tmp.name, 'release-bind')
+        owner = str(Path(self.tmp.name, 'interrupted-owner'))
         env = dict(self.env, LD_PRELOAD=str(library), RMUX_TEST_BIND_MARKER=str(marker),
-                   RMUX_TEST_BIND_RELEASE=str(release))
+                   RMUX_TEST_BIND_RELEASE=str(release), RMUX_TEST_PROCESS_OWNER=owner)
         process = subprocess.Popen(
             [str(RMUX), 'new', 'interrupted', '--detached', '--', '/bin/sleep', '30'],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -2543,7 +2857,8 @@ int bind(int fd, const struct sockaddr *addr, socklen_t len) {
             process.send_signal(signal.SIGINT)
             competitor = subprocess.Popen(
                 [str(RMUX), 'new', 'interrupted', '--detached', '--', '/bin/sleep', '30'],
-                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                env=dict(self.env, RMUX_TEST_PROCESS_OWNER=owner),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             lock_path = Path(self.tmp.name, 'rmux-v2', 'locks', 'interrupted')
 
             def competitor_waiting():
@@ -2572,18 +2887,24 @@ int bind(int fd, const struct sockaddr *addr, socklen_t len) {
             self.wait_for(lambda: 'interrupted' in self.run_rmux('ls').stdout.splitlines())
             self.assertEqual(self.run_rmux('ctl', 'interrupted', 'status').returncode, 0)
         finally:
-            release.touch()
-            if process.poll() is None:
-                process.kill()
-                process.communicate()
-            if competitor is not None and competitor.poll() is None:
-                competitor.kill()
-                competitor.communicate()
+            try:
+                self.cleanup_owned_processes(owner)
+            finally:
+                release.touch()
+                if process.poll() is None:
+                    process.kill()
+                process.communicate(timeout=3)
+                if competitor is not None:
+                    if competitor.poll() is None:
+                        competitor.kill()
+                    competitor.communicate(timeout=3)
 
         timeout_marker = Path(self.tmp.name, 'timeout-server-pid')
         timeout_release = Path(self.tmp.name, 'timeout-release-bind')
+        timeout_owner = str(Path(self.tmp.name, 'timeout-owner'))
         timeout_env = dict(env, RMUX_TEST_BIND_MARKER=str(timeout_marker),
-                           RMUX_TEST_BIND_RELEASE=str(timeout_release))
+                           RMUX_TEST_BIND_RELEASE=str(timeout_release),
+                           RMUX_TEST_PROCESS_OWNER=timeout_owner)
         timed = subprocess.Popen(
             [str(RMUX), 'new', 'timeout', '--detached', '--', '/bin/sleep', '30'],
             env=timeout_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -2601,10 +2922,978 @@ int bind(int fd, const struct sockaddr *addr, socklen_t len) {
             self.assertEqual(replacement.returncode, 0, replacement.stderr)
             self.assertEqual(self.run_rmux('ctl', 'timeout', 'status').returncode, 0)
         finally:
-            timeout_release.touch()
-            if timed.poll() is None:
-                timed.kill()
-                timed.communicate()
+            try:
+                self.cleanup_owned_processes(timeout_owner)
+            finally:
+                timeout_release.touch()
+                if timed.poll() is None:
+                    timed.kill()
+                timed.communicate(timeout=3)
+
+    def test_detached_timeout_terminates_initial_program(self):
+        self.assert_failed_start_cleans_process_tree(fail_bind=False)
+
+    def test_detached_bind_failure_terminates_initial_program(self):
+        self.assert_failed_start_cleans_process_tree(fail_bind=True)
+
+    def test_detached_timeout_cleans_session_after_program_exits(self):
+        self.assert_failed_start_cleans_process_tree(fail_bind=False, exit_parent=True)
+
+    def test_detached_timeout_with_sigchld_ignored_retains_zombie_anchor(self):
+        self.assert_failed_start_cleans_process_tree(
+            fail_bind=False, exit_parent=True, ignore_sigchld=True)
+
+    def test_detached_timeout_rechecks_anchor_before_signalling(self):
+        library = self.paused_bind_library()
+        server_marker = Path(self.tmp.name, 'anchor-server')
+        program_marker = Path(self.tmp.name, 'anchor-program')
+        scan_marker = Path(self.tmp.name, 'anchor-scan')
+        scan_release = Path(self.tmp.name, 'anchor-scan-release')
+        bind_release = Path(self.tmp.name, 'anchor-bind-release')
+        owner = str(Path(self.tmp.name, 'anchor-owner'))
+        script = ('import os,pathlib,signal,sys,time; '
+                  'signal.signal(signal.SIGHUP, signal.SIG_IGN); '
+                  'pathlib.Path(sys.argv[1]).write_text(str(os.getpid()) + "\\n"); '
+                  'time.sleep(30)')
+        env = dict(self.env, LD_PRELOAD=str(library),
+                   RMUX_TEST_BIND_MARKER=str(server_marker),
+                   RMUX_TEST_BIND_RELEASE=str(bind_release), RMUX_TEST_PROCESS_OWNER=owner,
+                   RMUX_TEST_SCAN_PID=str(program_marker), RMUX_TEST_SCAN_MARKER=str(scan_marker),
+                   RMUX_TEST_SCAN_RELEASE=str(scan_release))
+        timed = subprocess.Popen(
+            [str(RMUX), 'new', 'anchor-timeout', '--detached', '--',
+             sys.executable, '-c', script, str(program_marker)],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True)
+        server_fd = program_fd = unrelated = None
+        try:
+            unrelated = subprocess.Popen(
+                [sys.executable, '-c', 'import time; time.sleep(30)'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+            self.wait_for(lambda: server_marker.exists()
+                          and server_marker.read_text().endswith('\n')
+                          and program_marker.exists()
+                          and program_marker.read_text().endswith('\n'))
+            server_fd = os.pidfd_open(int(server_marker.read_text()))
+            program_fd = os.pidfd_open(int(program_marker.read_text()))
+            deadline = time.monotonic() + 8
+            while not scan_marker.exists() and timed.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(scan_marker.exists(), 'cleanup did not reach the session scan')
+            signal.pidfd_send_signal(server_fd, signal.SIGKILL)
+            self.assertTrue(select.select([server_fd], [], [], 2)[0])
+            scan_release.touch()
+            _, stderr = timed.communicate(timeout=5)
+            self.assertNotEqual(timed.returncode, 0)
+            self.assertIn('initial PTY process identity no longer matches', stderr)
+            self.assertFalse(select.select([program_fd], [], [], 0)[0],
+                             'cleanup signalled a process after losing its anchor')
+            self.assertIsNone(unrelated.poll(), 'cleanup killed an unrelated process')
+        finally:
+            scan_release.touch()
+            try:
+                self.cleanup_owned_processes(owner)
+            finally:
+                bind_release.touch()
+                if timed.poll() is None:
+                    timed.kill()
+                timed.communicate(timeout=3)
+                if unrelated is not None:
+                    if unrelated.poll() is None:
+                        unrelated.kill()
+                    unrelated.wait(timeout=3)
+                for fd in (server_fd, program_fd):
+                    if fd is not None:
+                        os.close(fd)
+
+    def test_detached_timeout_kills_zombie_leader_with_live_thread(self):
+        library = self.paused_bind_library()
+        server_marker = Path(self.tmp.name, 'thread-server')
+        program_marker = Path(self.tmp.name, 'thread-program')
+        thread_marker = Path(self.tmp.name, 'thread-ready')
+        release = Path(self.tmp.name, 'thread-release')
+        owner = str(Path(self.tmp.name, 'thread-owner'))
+        script = (
+            'import ctypes,os,pathlib,sys,threading,time\n'
+            'lib = ctypes.CDLL(None)\n'
+            'pathlib.Path(sys.argv[1]).write_text(str(os.getpid()) + "\\n")\n'
+            'def worker():\n'
+            '    pathlib.Path(sys.argv[2]).touch()\n'
+            '    lib.sleep(30)\n'
+            'threading.Thread(target=worker, daemon=True).start()\n'
+            'while not pathlib.Path(sys.argv[2]).exists(): time.sleep(0.01)\n'
+            'lib.pthread_exit(None)\n'
+        )
+        env = dict(self.env, LD_PRELOAD=str(library),
+                   RMUX_TEST_BIND_MARKER=str(server_marker),
+                   RMUX_TEST_BIND_RELEASE=str(release), RMUX_TEST_PROCESS_OWNER=owner)
+        timed = subprocess.Popen(
+            [str(RMUX), 'new', 'thread-timeout', '--detached', '--',
+             sys.executable, '-c', script, str(program_marker), str(thread_marker)],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True)
+        program_fd = unrelated = None
+        try:
+            unrelated = subprocess.Popen(
+                [sys.executable, '-c', 'import time; time.sleep(30)'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+            self.wait_for(lambda: program_marker.exists()
+                          and program_marker.read_text().endswith('\n'))
+            pid = int(program_marker.read_text())
+            program_fd = os.pidfd_open(pid)
+            self.wait_for(lambda: Path(f'/proc/{pid}/stat').read_text()
+                          .rsplit(') ', 1)[1].split()[0] == 'Z')
+            self.assertGreater(len(list(Path(f'/proc/{pid}/task').iterdir())), 1)
+            self.assertFalse(select.select([program_fd], [], [], 0)[0])
+            _, stderr = timed.communicate(timeout=9)
+            self.assertNotEqual(timed.returncode, 0)
+            self.assertIn('timed out waiting for session server', stderr)
+            self.assertNotIn('startup cleanup failed', stderr)
+            self.assertTrue(select.select([program_fd], [], [], 0)[0],
+                            'live thread survived its zombie leader')
+            self.assertIsNone(unrelated.poll(), 'cleanup killed an unrelated process')
+        finally:
+            try:
+                self.cleanup_owned_processes(owner)
+            finally:
+                release.touch()
+                if timed.poll() is None:
+                    timed.kill()
+                timed.communicate(timeout=3)
+                if unrelated is not None:
+                    if unrelated.poll() is None:
+                        unrelated.kill()
+                    unrelated.wait(timeout=3)
+                if program_fd is not None:
+                    os.close(program_fd)
+
+    def test_detached_timeout_skips_unreadable_unrelated_proc_entry(self):
+        library = self.paused_bind_library()
+        server_marker = Path(self.tmp.name, 'unreadable-server')
+        program_marker = Path(self.tmp.name, 'unreadable-program')
+        release = Path(self.tmp.name, 'unreadable-release')
+        owner = str(Path(self.tmp.name, 'unreadable-owner'))
+        unrelated = subprocess.Popen(
+            [sys.executable, '-c', 'import time; time.sleep(30)'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True)
+        timed = program_fd = None
+        try:
+            env = dict(self.env, LD_PRELOAD=str(library),
+                       RMUX_TEST_BIND_MARKER=str(server_marker),
+                       RMUX_TEST_BIND_RELEASE=str(release), RMUX_TEST_PROCESS_OWNER=owner,
+                       RMUX_TEST_UNREADABLE_PID=str(unrelated.pid))
+            probe = subprocess.run(['/usr/bin/cat', f'/proc/{unrelated.pid}/stat'], env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertNotEqual(probe.returncode, 0, 'procfs denial was not injected')
+            script = ('import os,pathlib,sys,time; '
+                      'pathlib.Path(sys.argv[1]).write_text(str(os.getpid()) + "\\n"); '
+                      'time.sleep(30)')
+            timed = subprocess.Popen(
+                [str(RMUX), 'new', 'unreadable-timeout', '--detached', '--',
+                 sys.executable, '-c', script, str(program_marker)],
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, start_new_session=True)
+            self.wait_for(lambda: program_marker.exists()
+                          and program_marker.read_text().endswith('\n'))
+            program_fd = os.pidfd_open(int(program_marker.read_text()))
+            _, stderr = timed.communicate(timeout=9)
+            self.assertNotEqual(timed.returncode, 0)
+            self.assertIn('timed out waiting for session server', stderr)
+            self.assertNotIn('startup cleanup failed', stderr)
+            self.assertTrue(select.select([program_fd], [], [], 0)[0],
+                            'initial program survived cleanup')
+            self.assertIsNone(unrelated.poll(), 'cleanup killed an unrelated process')
+        finally:
+            try:
+                self.cleanup_owned_processes(owner)
+            finally:
+                release.touch()
+                if timed is not None:
+                    if timed.poll() is None:
+                        timed.kill()
+                    timed.communicate(timeout=3)
+                if unrelated.poll() is None:
+                    unrelated.kill()
+                unrelated.wait(timeout=3)
+                if program_fd is not None:
+                    os.close(program_fd)
+
+    def test_failed_orphan_server_preserves_replacement_pid_record(self):
+        library = self.paused_bind_library()
+        server_marker = Path(self.tmp.name, 'orphan-server')
+        release = Path(self.tmp.name, 'orphan-release')
+        owner = str(Path(self.tmp.name, 'orphan-owner'))
+        pid_path = Path(self.tmp.name, 'rmux-v2', 'pids', 'orphan-race')
+        env = dict(self.env, LD_PRELOAD=str(library), RMUX_TEST_BIND_FAIL='1',
+                   RMUX_TEST_BIND_MARKER=str(server_marker),
+                   RMUX_TEST_BIND_RELEASE=str(release), RMUX_TEST_PROCESS_OWNER=owner)
+        creator = subprocess.Popen(
+            [str(RMUX), 'new', 'orphan-race', '--detached', '--', '/bin/sleep', '30'],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True)
+        old_server_fd = None
+        try:
+            self.wait_for(lambda: server_marker.exists()
+                          and server_marker.read_text().endswith('\n'))
+            old_server_fd = os.pidfd_open(int(server_marker.read_text()))
+            old_record = pid_path.read_text()
+            creator.kill()
+            creator.communicate(timeout=3)
+            replacement = self.run_headless(
+                'new', 'orphan-race', '--detached', '--', '/bin/sleep', '30')
+            self.assertEqual(replacement.returncode, 0, replacement.stderr)
+            new_record = pid_path.read_text()
+            self.assertNotEqual(new_record, old_record)
+            self.assertFalse(select.select([old_server_fd], [], [], 0)[0])
+            release.touch()
+            self.assertTrue(select.select([old_server_fd], [], [], 5)[0],
+                            'old server did not finish failed-start cleanup')
+            self.assertEqual(pid_path.read_text(), new_record)
+            self.assertEqual(self.run_rmux('ctl', 'orphan-race', 'status').returncode, 0)
+        finally:
+            try:
+                self.cleanup_owned_processes(owner)
+            finally:
+                release.touch()
+                if creator.poll() is None:
+                    creator.kill()
+                creator.communicate(timeout=3)
+                if old_server_fd is not None:
+                    os.close(old_server_fd)
+
+    def test_detached_bind_failure_preserves_foreign_socket(self):
+        self.assert_failed_start_cleans_process_tree(fail_bind=True, foreign_socket=True)
+
+    def test_detached_timeout_preserves_foreign_socket(self):
+        self.assert_failed_start_cleans_process_tree(fail_bind=False, foreign_socket=True)
+
+    def test_detached_timeout_preserves_other_server_child(self):
+        self.assert_failed_start_cleans_process_tree(fail_bind=False, other_server_child=True)
+
+    def test_detached_timeout_reaps_server_when_pidfd_open_is_denied(self):
+        source = Path(self.tmp.name, 'deny-pidfd.c')
+        launcher = Path(self.tmp.name, 'deny-pidfd')
+        source.write_text(r'''
+#include <errno.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_pidfd_open, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = { sizeof(filter) / sizeof(filter[0]), filter };
+    if (argc < 2 || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) < 0) {
+        perror("seccomp");
+        return 125;
+    }
+    execv(argv[1], &argv[1]);
+    perror("execv");
+    return 125;
+}
+''')
+        subprocess.run(['cc', '-o', str(launcher), str(source)], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        library = self.paused_bind_library()
+        marker = Path(self.tmp.name, 'denied-server')
+        release = Path(self.tmp.name, 'denied-release')
+        owner = str(Path(self.tmp.name, 'denied-owner'))
+        env = dict(self.env, LD_PRELOAD=str(library),
+                   RMUX_TEST_BIND_MARKER=str(marker), RMUX_TEST_BIND_RELEASE=str(release),
+                   RMUX_TEST_PROCESS_OWNER=owner)
+        timed = subprocess.Popen(
+            [str(launcher), str(RMUX), 'new', 'denied-pidfd', '--detached',
+             '--', '/bin/sleep', '30'],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True)
+        server_fd = unrelated = None
+        try:
+            unrelated = subprocess.Popen(
+                [sys.executable, '-c', 'import time; time.sleep(30)'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+            self.wait_for(lambda: marker.exists() and marker.read_text().endswith('\n'))
+            server_fd = os.pidfd_open(int(marker.read_text()))
+            _, stderr = timed.communicate(timeout=9)
+            self.assertNotEqual(timed.returncode, 0)
+            self.assertIn('cannot safely identify session server', stderr)
+            self.assertIn('session processes may remain', stderr)
+            self.assertTrue(select.select([server_fd], [], [], 0)[0],
+                            'owned server survived unavailable pidfds')
+            self.assertIsNone(unrelated.poll(), 'cleanup killed an unrelated process')
+        finally:
+            try:
+                self.cleanup_owned_processes(owner)
+            finally:
+                release.touch()
+                if timed.poll() is None:
+                    timed.kill()
+                timed.communicate(timeout=3)
+                if unrelated is not None:
+                    if unrelated.poll() is None:
+                        unrelated.kill()
+                    unrelated.wait(timeout=3)
+                if server_fd is not None:
+                    os.close(server_fd)
+
+    def test_detached_timeout_waits_to_reap_after_scan_deadline(self):
+        library = self.paused_bind_library()
+        server_marker = Path(self.tmp.name, 'deadline-server')
+        program_marker = Path(self.tmp.name, 'deadline-program')
+        scan_marker = Path(self.tmp.name, 'deadline-scan')
+        scan_release = Path(self.tmp.name, 'deadline-scan-release')
+        bind_release = Path(self.tmp.name, 'deadline-bind-release')
+        wait_seen = Path(self.tmp.name, 'deadline-wait-seen')
+        owner = str(Path(self.tmp.name, 'deadline-owner'))
+        script = ('import os,pathlib,sys,time; '
+                  'pathlib.Path(sys.argv[1]).write_text(str(os.getpid()) + "\\n"); '
+                  'time.sleep(30)')
+        env = dict(self.env, LD_PRELOAD=str(library),
+                   RMUX_TEST_BIND_MARKER=str(server_marker),
+                   RMUX_TEST_BIND_RELEASE=str(bind_release), RMUX_TEST_PROCESS_OWNER=owner,
+                   RMUX_TEST_SCAN_PID=str(program_marker), RMUX_TEST_SCAN_MARKER=str(scan_marker),
+                   RMUX_TEST_SCAN_RELEASE=str(scan_release), RMUX_TEST_WAIT_ARM=str(scan_marker),
+                   RMUX_TEST_WAIT_SEEN=str(wait_seen))
+        timed = subprocess.Popen(
+            [str(RMUX), 'new', 'deadline-timeout', '--detached', '--',
+             sys.executable, '-c', script, str(program_marker)],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True)
+        server_fd = None
+        try:
+            self.wait_for(lambda: server_marker.exists()
+                          and server_marker.read_text().endswith('\n')
+                          and program_marker.exists()
+                          and program_marker.read_text().endswith('\n'))
+            server_pid = int(server_marker.read_text())
+            server_fd = os.pidfd_open(server_pid)
+            limit = time.monotonic() + 8
+            while not scan_marker.exists() and timed.poll() is None and time.monotonic() < limit:
+                time.sleep(0.01)
+            self.assertTrue(scan_marker.exists(), 'cleanup did not reach the session scan')
+            time.sleep(2.2)
+            scan_release.touch()
+            self.wait_for(wait_seen.exists)
+            lock_path = Path(self.tmp.name, 'rmux-v2', 'locks', 'deadline-timeout')
+            with lock_path.open('r') as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _, stderr = timed.communicate(timeout=5)
+            self.assertNotEqual(timed.returncode, 0)
+            self.assertIn('timed out terminating PTY session', stderr)
+            self.assertNotIn('timed out terminating session server', stderr)
+            self.assertTrue(select.select([server_fd], [], [], 0)[0])
+            self.assertFalse(Path(f'/proc/{server_pid}').exists(),
+                             'server was not reaped before releasing the name lock')
+        finally:
+            scan_release.touch()
+            try:
+                self.cleanup_owned_processes(owner)
+            finally:
+                bind_release.touch()
+                if timed.poll() is None:
+                    timed.kill()
+                timed.communicate(timeout=3)
+                if server_fd is not None:
+                    os.close(server_fd)
+
+    def test_detached_timeout_before_pty_setsid_cleans_unreported_child(self):
+        self.assert_blocked_spawn_cleans_child(after_setsid=False)
+
+    def test_detached_timeout_after_pty_setsid_cleans_unreported_child(self):
+        self.assert_blocked_spawn_cleans_child(after_setsid=True)
+
+    def test_detached_timeout_cleans_unreported_zombie_leader_session(self):
+        self.assert_unreported_zombie_session_cleanup(redirect=False)
+
+    def test_detached_timeout_preserves_unidentified_zombie_session(self):
+        self.assert_unreported_zombie_session_cleanup(redirect=True)
+
+    def assert_unreported_zombie_session_cleanup(self, redirect):
+        library = self.paused_bind_library()
+        marker = Path(self.tmp.name, 'unreported-zombie')
+        owner = str(Path(self.tmp.name, 'unreported-zombie-owner'))
+        env = dict(self.env, LD_PRELOAD=str(library),
+                   RMUX_TEST_PTY_ZOMBIE_MARKER=str(marker),
+                   RMUX_TEST_PROCESS_OWNER=owner)
+        if redirect:
+            env['RMUX_TEST_PTY_ZOMBIE_REDIRECT'] = '1'
+        timed = subprocess.Popen(
+            [str(RMUX), 'new', 'unreported-zombie', '--detached', '--', '/bin/sleep', '30'],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True)
+        server_fd = worker_fd = unrelated = None
+        try:
+            unrelated = subprocess.Popen(
+                [sys.executable, '-c', 'import time; time.sleep(30)'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+            self.wait_for(lambda: marker.exists() and marker.read_text().endswith('\n'))
+            leader, server, worker = map(int, marker.read_text().split())
+            server_fd = os.pidfd_open(server)
+            worker_fd = os.pidfd_open(worker)
+            self.wait_for(lambda: Path(f'/proc/{leader}/stat').read_text()
+                          .rsplit(') ', 1)[1].split()[0] == 'Z')
+            self.assertEqual(os.getsid(worker), leader)
+            _, stderr = timed.communicate(timeout=9)
+            self.assertNotEqual(timed.returncode, 0)
+            self.assertIn('timed out waiting for session server', stderr)
+            if redirect:
+                self.assertIn('cannot identify PTY of exited initial process', stderr)
+                self.assertIn('session processes may remain', stderr)
+                self.assertFalse(select.select([worker_fd], [], [], 0)[0],
+                                 'cleanup signalled a session without PTY evidence')
+            else:
+                self.assertNotIn('startup cleanup failed', stderr)
+                self.assertTrue(select.select([worker_fd], [], [], 0)[0],
+                                'same-session worker survived its unreported zombie leader')
+            self.assertTrue(select.select([server_fd], [], [], 0)[0])
+            self.assertIsNone(unrelated.poll(), 'cleanup killed an unrelated process')
+        finally:
+            try:
+                self.cleanup_owned_processes(owner)
+            finally:
+                if timed.poll() is None:
+                    timed.kill()
+                timed.communicate(timeout=3)
+                if unrelated is not None:
+                    if unrelated.poll() is None:
+                        unrelated.kill()
+                    unrelated.wait(timeout=3)
+                for fd in (server_fd, worker_fd):
+                    if fd is not None:
+                        os.close(fd)
+
+
+    def test_detached_vfork_before_pty_setsid_cleans_unreported_child(self):
+        self.assert_blocked_spawn_cleans_child(after_setsid=False, vfork=True)
+
+    def test_detached_vfork_after_pty_setsid_cleans_unreported_child(self):
+        self.assert_blocked_spawn_cleans_child(after_setsid=True, vfork=True)
+
+    def assert_blocked_spawn_cleans_child(self, after_setsid, vfork=False):
+        library = self.paused_bind_library()
+        marker = Path(self.tmp.name, 'pre-exec-pids')
+        release = Path(self.tmp.name, 'release-pre-exec')
+        owner = str(Path(self.tmp.name, 'blocked-spawn-owner'))
+        env = dict(self.env, LD_PRELOAD=str(library),
+                   RMUX_TEST_BIND_MARKER=str(Path(self.tmp.name, 'unused-bind-marker')),
+                   RMUX_TEST_BIND_RELEASE=str(Path(self.tmp.name, 'unused-bind-release')),
+                   RMUX_TEST_PROCESS_OWNER=owner)
+        if vfork:
+            env['RMUX_TEST_VFORK_PTY_MARKER'] = str(marker)
+            env['RMUX_TEST_VFORK_PTY_RELEASE'] = str(release)
+            if after_setsid:
+                env['RMUX_TEST_VFORK_PTY_SETSID'] = '1'
+        else:
+            env['RMUX_TEST_PTY_SETSID_MARKER'] = str(marker)
+            env['RMUX_TEST_PTY_SETSID_RELEASE'] = str(release)
+            if after_setsid:
+                env['RMUX_TEST_PTY_SETSID_AFTER'] = '1'
+        timed = subprocess.Popen(
+            [str(RMUX), 'new', 'blocked-spawn', '--detached', '--', '/bin/sleep', '30'],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True)
+        program_fd = server_fd = watcher = unrelated = None
+        try:
+            unrelated = subprocess.Popen(
+                [sys.executable, '-c', 'import time; time.sleep(30)'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+            self.wait_for(lambda: marker.exists() and marker.read_text().endswith('\n'))
+            program_pid, server_pid = map(int, marker.read_text().split())
+            program_fd = os.pidfd_open(program_pid)
+            server_fd = os.pidfd_open(server_pid)
+            stat = Path(f'/proc/{program_pid}/stat').read_text().rsplit(') ', 1)[1].split()
+            self.assertEqual(int(stat[1]), server_pid)
+            self.assertEqual(int(stat[3]) == program_pid, after_setsid)
+            if vfork:
+                self.wait_for(lambda: Path(f'/proc/{server_pid}/stat').read_text()
+                              .rsplit(') ', 1)[1].split()[0] == 'D')
+            self.assertIsNone(timed.poll(), 'startup ended before the child was observed')
+            watcher_script = (
+                'import fcntl,select,sys\n'
+                'fds = [int(fd) for fd in sys.argv[2:]]\n'
+                'with open(sys.argv[1]) as lock:\n'
+                '    fcntl.flock(lock, fcntl.LOCK_EX)\n'
+                '    alive = [fd for fd in fds if not select.select([fd], [], [], 0)[0]]\n'
+                '    print("still running:", alive, flush=True)\n'
+                '    sys.exit(bool(alive))\n'
+            )
+            fds = (program_fd, server_fd)
+            lock_path = Path(self.tmp.name, 'rmux-v2', 'locks', 'blocked-spawn')
+            watcher = subprocess.Popen(
+                [sys.executable, '-c', watcher_script, str(lock_path), *map(str, fds)],
+                pass_fds=fds, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            _, stderr = timed.communicate(timeout=9)
+            self.assertNotEqual(timed.returncode, 0)
+            self.assertIn('timed out waiting for session server', stderr)
+            self.assertNotIn('startup cleanup failed', stderr)
+            self.assertIn('some processes may remain', stderr)
+            self.assertIn('may exist', stderr)
+            self.assertTrue(select.select([program_fd], [], [], 0)[0],
+                            'unreported PTY child survived startup cleanup')
+            self.assertTrue(select.select([server_fd], [], [], 0)[0],
+                            'server survived startup cleanup')
+            watcher_stdout, watcher_stderr = watcher.communicate(timeout=3)
+            self.assertEqual(watcher.returncode, 0, watcher_stdout + watcher_stderr)
+            self.assertIsNone(unrelated.poll(), 'cleanup killed an unrelated process')
+        finally:
+            try:
+                self.cleanup_owned_processes(owner)
+            finally:
+                release.touch()
+                if timed.poll() is None:
+                    timed.kill()
+                timed.communicate(timeout=3)
+                if watcher is not None:
+                    if watcher.poll() is None:
+                        watcher.kill()
+                    watcher.communicate(timeout=3)
+                if unrelated is not None:
+                    if unrelated.poll() is None:
+                        unrelated.kill()
+                    unrelated.wait(timeout=3)
+                for fd in (program_fd, server_fd):
+                    if fd is not None:
+                        os.close(fd)
+
+    def test_detached_timeout_with_ambiguous_children_preserves_both(self):
+        self.assert_ambiguous_children_preserved(vfork=False)
+
+    def test_detached_vfork_with_ambiguous_children_preserves_both(self):
+        self.assert_ambiguous_children_preserved(vfork=True)
+
+    def assert_ambiguous_children_preserved(self, vfork):
+        library = self.paused_bind_library()
+        marker = Path(self.tmp.name, 'pre-exec-pids')
+        extra_marker = Path(self.tmp.name, 'extra-child-pids')
+        release = Path(self.tmp.name, 'release-pre-exec')
+        owner = str(Path(self.tmp.name, 'ambiguous-owner'))
+        env = dict(self.env, LD_PRELOAD=str(library),
+                   RMUX_TEST_BIND_MARKER=str(Path(self.tmp.name, 'unused-bind-marker')),
+                   RMUX_TEST_BIND_RELEASE=str(Path(self.tmp.name, 'unused-bind-release')),
+                   RMUX_TEST_PROCESS_OWNER=owner)
+        if vfork:
+            env.update(RMUX_TEST_VFORK_PTY_MARKER=str(marker),
+                       RMUX_TEST_VFORK_PTY_EXTRA_MARKER=str(extra_marker),
+                       RMUX_TEST_VFORK_PTY_RELEASE=str(release))
+        else:
+            env.update(RMUX_TEST_PTY_SETSID_MARKER=str(marker),
+                       RMUX_TEST_PTY_EXTRA_MARKER=str(extra_marker),
+                       RMUX_TEST_PTY_SETSID_RELEASE=str(release))
+        timed = subprocess.Popen(
+            [str(RMUX), 'new', 'ambiguous-spawn', '--detached', '--', '/bin/sleep', '30'],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True)
+        child_fd = extra_fd = server_fd = None
+        try:
+            self.wait_for(lambda: marker.exists() and marker.read_text().endswith('\n')
+                          and extra_marker.exists() and extra_marker.read_text().endswith('\n'))
+            child_pid, server_pid = map(int, marker.read_text().split())
+            extra_pid, extra_parent = map(int, extra_marker.read_text().split())
+            self.assertEqual(extra_parent, server_pid)
+            child_fd = os.pidfd_open(child_pid)
+            extra_fd = os.pidfd_open(extra_pid)
+            server_fd = os.pidfd_open(server_pid)
+            if vfork:
+                self.wait_for(lambda: Path(f'/proc/{server_pid}/stat').read_text()
+                              .rsplit(') ', 1)[1].split()[0] == 'D')
+            _, stderr = timed.communicate(timeout=9)
+            self.assertNotEqual(timed.returncode, 0)
+            self.assertIn('startup cleanup failed', stderr)
+            self.assertIn('session processes may remain', stderr)
+            self.assertFalse(select.select([child_fd], [], [], 0)[0],
+                             'cleanup guessed which child was the PTY')
+            self.assertFalse(select.select([extra_fd], [], [], 0)[0],
+                             'cleanup killed a different direct child of the server')
+            self.assertTrue(select.select([server_fd], [], [], 0)[0])
+        finally:
+            try:
+                self.cleanup_owned_processes(owner)
+            finally:
+                release.touch()
+                if timed.poll() is None:
+                    timed.kill()
+                timed.communicate(timeout=3)
+                for fd in (child_fd, extra_fd, server_fd):
+                    if fd is not None:
+                        os.close(fd)
+
+    def test_detached_timeout_with_mismatched_pty_preserves_child(self):
+        library = self.paused_bind_library()
+        marker = Path(self.tmp.name, 'pre-exec-pids')
+        release = Path(self.tmp.name, 'release-pre-exec')
+        owner = str(Path(self.tmp.name, 'mismatched-owner'))
+        env = dict(self.env, LD_PRELOAD=str(library),
+                   RMUX_TEST_BIND_MARKER=str(Path(self.tmp.name, 'unused-bind-marker')),
+                   RMUX_TEST_BIND_RELEASE=str(Path(self.tmp.name, 'unused-bind-release')),
+                   RMUX_TEST_PTY_SETSID_MARKER=str(marker),
+                   RMUX_TEST_PTY_REDIRECT_STDIN='1',
+                   RMUX_TEST_PTY_SETSID_RELEASE=str(release), RMUX_TEST_PROCESS_OWNER=owner)
+        timed = subprocess.Popen(
+            [str(RMUX), 'new', 'mismatched-spawn', '--detached', '--', '/bin/sleep', '30'],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True)
+        child_fd = server_fd = None
+        try:
+            self.wait_for(lambda: marker.exists() and marker.read_text().endswith('\n'))
+            child_pid, server_pid = map(int, marker.read_text().split())
+            child_fd = os.pidfd_open(child_pid)
+            server_fd = os.pidfd_open(server_pid)
+            self.assertEqual(os.readlink(f'/proc/{child_pid}/fd/0'), '/dev/null')
+            _, stderr = timed.communicate(timeout=9)
+            self.assertNotEqual(timed.returncode, 0)
+            self.assertIn('initial PTY process identity does not match the PTY', stderr)
+            self.assertIn('session processes may remain', stderr)
+            self.assertFalse(select.select([child_fd], [], [], 0)[0],
+                             'cleanup signalled a child without a matching PTY')
+            self.assertTrue(select.select([server_fd], [], [], 0)[0])
+        finally:
+            try:
+                self.cleanup_owned_processes(owner)
+            finally:
+                release.touch()
+                if timed.poll() is None:
+                    timed.kill()
+                timed.communicate(timeout=3)
+                for fd in (child_fd, server_fd):
+                    if fd is not None:
+                        os.close(fd)
+
+    def test_detached_timeout_cleans_vfork_server_and_pty(self):
+        self.assert_vfork_server_cleans_pty(posix_spawn=False)
+
+    def test_detached_timeout_cleans_posix_spawn_server_and_pty(self):
+        self.assert_vfork_server_cleans_pty(posix_spawn=True)
+
+    def test_detached_timeout_cleans_clone_vfork_server_and_pty(self):
+        self.assert_vfork_server_cleans_pty(posix_spawn=False, clone_vfork=True)
+
+    def test_detached_vfork_unreadable_probe_fails_closed(self):
+        self.assert_vfork_server_cleans_pty(posix_spawn=True, deny_probe=True)
+
+    def assert_vfork_server_cleans_pty(self, posix_spawn, deny_probe=False, clone_vfork=False):
+        library = self.paused_bind_library()
+        server_marker = Path(self.tmp.name, 'vfork-server')
+        program_marker = Path(self.tmp.name, 'vfork-program')
+        extra_marker = Path(self.tmp.name, 'vfork-other-child')
+        release = Path(self.tmp.name, 'release-vfork')
+        fifo = Path(self.tmp.name, 'spawn-fifo')
+        owner = str(Path(self.tmp.name, 'vfork-owner'))
+        script = ('import os,pathlib,signal,sys,time; '
+                  'signal.signal(signal.SIGHUP, signal.SIG_IGN); '
+                  'pathlib.Path(sys.argv[1]).write_text(str(os.getpid()) + "\\n"); '
+                  'time.sleep(30)')
+        env = dict(self.env, LD_PRELOAD=str(library),
+                   RMUX_TEST_BIND_MARKER=str(server_marker),
+                   RMUX_TEST_BIND_RELEASE=str(release),
+                   RMUX_TEST_EXTRA_CHILD=str(extra_marker), RMUX_TEST_EXTRA_DONE=str(release),
+                   RMUX_TEST_PROCESS_OWNER=owner)
+        if posix_spawn:
+            os.mkfifo(fifo)
+            env['RMUX_TEST_POSIX_SPAWN_FIFO'] = str(fifo)
+        elif clone_vfork:
+            env['RMUX_TEST_CLONE_RELEASE'] = str(release)
+        else:
+            env['RMUX_TEST_VFORK_RELEASE'] = str(release)
+        if deny_probe:
+            env['RMUX_TEST_DENY_VFORK_PROBE'] = '1'
+        timed = subprocess.Popen(
+            [str(RMUX), 'new', 'vfork-timeout', '--detached', '--',
+             sys.executable, '-c', script, str(program_marker)],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True)
+        server_fd = program_fd = vfork_fd = extra_fd = watcher = unrelated = None
+        try:
+            unrelated = subprocess.Popen(
+                [sys.executable, '-c', 'import time; time.sleep(30)'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+            self.wait_for(lambda: server_marker.exists()
+                          and server_marker.read_text().endswith('\n')
+                          and program_marker.exists()
+                          and program_marker.read_text().endswith('\n')
+                          and extra_marker.exists()
+                          and extra_marker.read_text().endswith('\n'))
+            server_pid = int(server_marker.read_text())
+            program_pid = int(program_marker.read_text())
+            extra_pid = int(extra_marker.read_text())
+            server_fd = os.pidfd_open(server_pid)
+            program_fd = os.pidfd_open(program_pid)
+            extra_fd = os.pidfd_open(extra_pid)
+            children = Path(f'/proc/{server_pid}/task/{server_pid}/children')
+            self.wait_for(lambda: any(int(pid) not in (program_pid, extra_pid)
+                                      for pid in children.read_text().split()))
+            vfork_pid = next(int(pid) for pid in children.read_text().split()
+                             if int(pid) not in (program_pid, extra_pid))
+            vfork_fd = os.pidfd_open(vfork_pid)
+            self.wait_for(lambda: Path(f'/proc/{server_pid}/stat').read_text()
+                          .rsplit(') ', 1)[1].split()[0] == 'D')
+            self.assertFalse(select.select([vfork_fd], [], [], 0)[0])
+            self.assertIsNone(timed.poll(), 'startup ended before the vfork was observed')
+            watcher_script = (
+                'import fcntl,select,sys\n'
+                'fds = [int(fd) for fd in sys.argv[2:]]\n'
+                'with open(sys.argv[1]) as lock:\n'
+                '    fcntl.flock(lock, fcntl.LOCK_EX)\n'
+                '    alive = [fd for fd in fds if not select.select([fd], [], [], 0)[0]]\n'
+                '    print("still running:", alive, flush=True)\n'
+                '    sys.exit(bool(alive))\n'
+            )
+            fds = (program_fd, server_fd)
+            lock_path = Path(self.tmp.name, 'rmux-v2', 'locks', 'vfork-timeout')
+            watcher = subprocess.Popen(
+                [sys.executable, '-c', watcher_script, str(lock_path), *map(str, fds)],
+                pass_fds=fds, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            _, stderr = timed.communicate(timeout=9)
+            self.assertNotEqual(timed.returncode, 0)
+            if deny_probe:
+                self.assertFalse(select.select([program_fd], [], [], 0)[0],
+                                 'cleanup signalled the PTY without a verified server anchor')
+                self.assertIn('startup cleanup failed', stderr)
+                self.assertIn('session processes may remain', stderr)
+                watcher.communicate(timeout=3)
+                self.assertNotEqual(watcher.returncode, 0)
+            else:
+                self.assertTrue(select.select([program_fd], [], [], 0)[0],
+                                'initial PTY process survived startup cleanup')
+                self.assertTrue(select.select([server_fd], [], [], 0)[0],
+                                'vfork-blocked server survived startup cleanup')
+                self.assertIn('timed out waiting for session server', stderr)
+                self.assertNotIn('startup cleanup failed', stderr)
+                self.assertIn('some processes may remain', stderr)
+                watcher_stdout, watcher_stderr = watcher.communicate(timeout=3)
+                self.assertEqual(watcher.returncode, 0, watcher_stdout + watcher_stderr)
+            self.assertFalse(select.select([vfork_fd], [], [], 0)[0],
+                             'cleanup killed a child other than the initial PTY')
+            self.assertFalse(select.select([extra_fd], [], [], 0)[0],
+                             'cleanup killed another server child')
+            self.assertIsNone(unrelated.poll(), 'cleanup killed an unrelated process')
+        finally:
+            try:
+                self.cleanup_owned_processes(owner)
+                for fd in (program_fd, server_fd, vfork_fd, extra_fd):
+                    if fd is not None:
+                        self.assertTrue(select.select([fd], [], [], 3)[0],
+                                        'fallback left a test-owned process running')
+            finally:
+                release.touch()
+                if timed.poll() is None:
+                    timed.kill()
+                timed.communicate(timeout=3)
+                if watcher is not None:
+                    if watcher.poll() is None:
+                        watcher.kill()
+                    watcher.communicate(timeout=3)
+                if unrelated is not None:
+                    if unrelated.poll() is None:
+                        unrelated.kill()
+                    unrelated.wait(timeout=3)
+                for fd in (program_fd, server_fd, vfork_fd, extra_fd):
+                    if fd is not None:
+                        os.close(fd)
+
+    def assert_failed_start_cleans_process_tree(self, fail_bind, exit_parent=False,
+                                                foreign_socket=False, other_server_child=False,
+                                                ignore_sigchld=False):
+        library = self.paused_bind_library()
+        server_marker = Path(self.tmp.name, 'timeout-server-pid')
+        program_marker = Path(self.tmp.name, 'timeout-program-pid')
+        group_marker = Path(self.tmp.name, 'timeout-group-pid')
+        child_marker = Path(self.tmp.name, 'timeout-child-pid')
+        extra_marker = Path(self.tmp.name, 'other-server-child-pid')
+        arm = Path(self.tmp.name, 'timeout-arm')
+        armed = Path(self.tmp.name, 'timeout-armed')
+        finished = Path(self.tmp.name, 'timeout-test-finished')
+        release = Path(self.tmp.name, 'timeout-release-bind')
+        owner = str(Path(self.tmp.name, 'tree-owner'))
+        socket_path = Path(self.tmp.name, 'rmux-v2', 'sessions', 'timeout-cleanup.sock')
+        child_script = (
+            'import os,pathlib,signal,sys,time\n'
+            'signal.alarm(30)\n'
+            'signal.signal(signal.SIGHUP, signal.SIG_IGN)\n'
+            'getattr(os, sys.argv[2])()\n'
+            'pathlib.Path(sys.argv[1]).write_text(str(os.getpid()) + "\\n")\n'
+            'while not pathlib.Path(sys.argv[3]).exists(): time.sleep(0.01)\n'
+        )
+        script = (
+            'import os,pathlib,signal,subprocess,sys,time\n'
+            'signal.alarm(30)\n'
+            'pathlib.Path(sys.argv[1]).write_text(str(os.getpid()) + "\\n")\n'
+            'arm, finished = map(pathlib.Path, sys.argv[2:4])\n'
+            'while not arm.exists() and not finished.exists(): time.sleep(0.01)\n'
+            'if finished.exists(): sys.exit(0)\n'
+            'signal.signal(signal.SIGHUP, signal.SIG_IGN)\n'
+            'for marker, action in zip(sys.argv[6:8], ("setpgrp", "getpid")):\n'
+            '    subprocess.Popen([sys.executable, "-c", sys.argv[5], marker, action, sys.argv[3]])\n'
+            'while not all(pathlib.Path(p).exists() for p in sys.argv[6:8]): time.sleep(0.01)\n'
+            'pathlib.Path(sys.argv[4]).touch()\n'
+            'if os.environ.get("RMUX_TEST_PARENT_EXITS"): sys.exit(0)\n'
+            'while not finished.exists(): time.sleep(0.01)\n'
+        )
+        env = dict(self.env, LD_PRELOAD=str(library),
+                   RMUX_TEST_BIND_MARKER=str(server_marker),
+                   RMUX_TEST_BIND_RELEASE=str(release), RMUX_TEST_PROCESS_OWNER=owner)
+        if fail_bind and not foreign_socket:
+            env['RMUX_TEST_BIND_FAIL'] = '1'
+        if exit_parent:
+            env['RMUX_TEST_PARENT_EXITS'] = '1'
+        if other_server_child:
+            env['RMUX_TEST_EXTRA_CHILD'] = str(extra_marker)
+            env['RMUX_TEST_EXTRA_DONE'] = str(finished)
+
+        def recorded_pidfd(marker, argument):
+            try:
+                pid = int(marker.read_text())
+                fd = os.pidfd_open(pid)
+                try:
+                    command = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+                except FileNotFoundError:
+                    os.close(fd)
+                    return None
+                if os.fsencode(argument) not in command:
+                    os.close(fd)
+                    return None
+                return fd
+            except (FileNotFoundError, ProcessLookupError, ValueError):
+                return None
+
+        timed = subprocess.Popen(
+            [str(RMUX), 'new', 'timeout-cleanup', '--detached', '--',
+             sys.executable, '-c', script, str(program_marker), str(arm),
+             str(finished), str(armed), child_script, str(group_marker), str(child_marker)],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True,
+            preexec_fn=(lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN))
+            if ignore_sigchld else None)
+        server_fd = program_fd = extra_fd = None
+        child_fds = []
+        watcher = unrelated = foreign_listener = None
+        try:
+            unrelated = subprocess.Popen(
+                [sys.executable, '-c', 'import time; time.sleep(30)'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+            self.wait_for(lambda: server_marker.exists()
+                          and server_marker.read_text().endswith('\n'))
+            server_pid = int(server_marker.read_text())
+            server_fd = recorded_pidfd(server_marker, socket_path)
+            self.assertIsNotNone(server_fd, f'server {server_pid} exited before bind was released')
+            if other_server_child:
+                self.wait_for(lambda: extra_marker.exists()
+                              and extra_marker.read_text().endswith('\n'))
+                extra_pid = int(extra_marker.read_text())
+                extra_fd = os.pidfd_open(extra_pid)
+                stat = Path(f'/proc/{extra_pid}/stat').read_text().rsplit(') ', 1)[1].split()
+                self.assertEqual(int(stat[1]), server_pid)
+                self.assertEqual(int(stat[3]), extra_pid)
+
+            deadline = time.monotonic() + 8
+            while timed.poll() is None and time.monotonic() < deadline:
+                if program_marker.exists() and program_marker.read_text().endswith('\n'):
+                    program_fd = recorded_pidfd(program_marker, program_marker)
+                    if program_fd is not None and not select.select([program_fd], [], [], 0)[0]:
+                        arm.touch()
+                        self.wait_for(lambda: armed.exists()
+                                      or select.select([program_fd], [], [], 0)[0])
+                    break
+                time.sleep(0.01)
+            self.assertIsNotNone(program_fd, 'initial program did not start')
+            self.assertTrue(armed.exists(), 'initial process tree did not start')
+            for marker in (group_marker, child_marker):
+                fd = recorded_pidfd(marker, marker)
+                self.assertIsNotNone(fd, f'descendant from {marker.name} did not start')
+                self.assertFalse(select.select([fd], [], [], 0)[0])
+                child_fds.append(fd)
+
+            # Inspect the pidfds at the instant another process acquires the name lock.
+            watcher_script = (
+                'import fcntl,select,sys\n'
+                'fds = [int(fd) for fd in sys.argv[2:]]\n'
+                'with open(sys.argv[1]) as lock:\n'
+                '    fcntl.flock(lock, fcntl.LOCK_EX)\n'
+                '    alive = [fd for fd in fds if not select.select([fd], [], [], 0)[0]]\n'
+                '    print("still running:", alive, flush=True)\n'
+                '    sys.exit(bool(alive))\n'
+            )
+            fds = [program_fd, *child_fds]
+            lock_path = Path(self.tmp.name, 'rmux-v2', 'locks', 'timeout-cleanup')
+            watcher = subprocess.Popen(
+                [sys.executable, '-c', watcher_script, str(lock_path), *map(str, fds)],
+                pass_fds=fds, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertIsNone(timed.poll(), 'startup ended before the process tree was ready')
+            if foreign_socket:
+                foreign_listener = socket.socket(socket.AF_UNIX)
+                foreign_listener.bind(str(socket_path))
+                foreign_listener.listen()
+            if fail_bind:
+                release.touch()
+
+            _, stderr = timed.communicate(timeout=8)
+            self.assertNotEqual(timed.returncode, 0)
+            expected = ('before becoming ready' if fail_bind
+                        else 'timed out waiting for session server')
+            self.assertIn(expected, stderr)
+            self.assertTrue(select.select([server_fd], [], [], 0)[0],
+                            f'server {server_pid} survived the startup timeout')
+            if program_fd is None:
+                program_fd = recorded_pidfd(program_marker, program_marker)
+            if program_fd is not None:
+                self.assertTrue(select.select([program_fd], [], [], 2)[0],
+                                f'initial program {program_marker.read_text().strip()} '
+                                'survived the startup timeout')
+            watcher_stdout, watcher_stderr = watcher.communicate(timeout=5)
+            self.assertEqual(watcher.returncode, 0, watcher_stdout + watcher_stderr)
+            self.assertIsNone(unrelated.poll(), 'cleanup killed an unrelated session')
+            if extra_fd is not None:
+                self.assertFalse(select.select([extra_fd], [], [], 0)[0],
+                                 'cleanup killed a different direct child of the server')
+            self.assertEqual(socket_path.exists(), foreign_socket)
+            # A failed startup leaves its record rather than racing an orphan
+            # server publishing a different record at the same path.
+            pid_path = Path(self.tmp.name, 'rmux-v2', 'pids', 'timeout-cleanup')
+            self.assertEqual(int(pid_path.read_text().split()[0]), server_pid)
+            if not foreign_socket:
+                replacement = self.run_headless(
+                    'new', 'timeout-cleanup', '--detached', '--', '/bin/sleep', '30')
+                self.assertEqual(replacement.returncode, 0, replacement.stderr)
+                self.assertEqual(self.run_rmux('ctl', 'timeout-cleanup', 'status').returncode, 0)
+                self.assertEqual(self.run_rmux('kill', 'timeout-cleanup').returncode, 0)
+                self.assertFalse(pid_path.exists())
+        finally:
+            try:
+                self.cleanup_owned_processes(owner)
+            finally:
+                finished.touch()
+                release.touch()
+                if timed.poll() is None:
+                    timed.kill()
+                timed.communicate(timeout=3)
+                if watcher is not None:
+                    if watcher.poll() is None:
+                        watcher.kill()
+                    watcher.communicate(timeout=3)
+                if unrelated is not None:
+                    if unrelated.poll() is None:
+                        unrelated.kill()
+                    unrelated.wait(timeout=3)
+                if foreign_listener is not None:
+                    foreign_listener.close()
+                for fd in (program_fd, server_fd, extra_fd, *child_fds):
+                    if fd is not None:
+                        os.close(fd)
 
     def test_detached_headless_creation_and_existing_name(self):
         marker = Path(self.tmp.name, 'started')
