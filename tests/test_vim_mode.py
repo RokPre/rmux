@@ -411,6 +411,57 @@ class VimModeSessions(unittest.TestCase):
                       self.latest_state(buffer)['mode'] == 'insert',
                       'Esc did not return to Insert mode')
 
+    def test_fragmented_mouse_wheel_waits_without_forwarding_input(self):
+        ready = self.root / 'ready'
+        received = self.root / 'received'
+        script = (
+            'import os,tty; '
+            'print("\\n".join(str(i) for i in range(100)), flush=True); '
+            'tty.setraw(0); '
+            f'open({str(ready)!r},"w").close(); '
+            'data=os.read(0,100); '
+            f'open({str(received)!r},"wb").write(data)'
+        )
+        _, terminal, _ = self.start_shell_session(command='python3 -u -c ' + shlex.quote(script))
+        self.wait_for(ready.exists)
+        self.wait_for(lambda: self.latest_state() and self.latest_state()['history_len'] >= 20)
+        buffer = self.latest_state()['buffer']
+        os.write(terminal, b'\x1b[<64;')
+        time.sleep(0.2)
+        self.assertFalse(received.exists(), 'incomplete mouse report reached the application')
+        os.write(terminal, b'12;8M')
+        self.wait_for(lambda: self.latest_state(buffer)['scrollback'] == 1)
+        self.assertEqual(self.latest_state(buffer)['mode'], 'normal')
+        self.assertFalse(received.exists(), 'mouse report reached the application')
+
+    def test_mouse_wheel_cancels_pending_yank(self):
+        config = self.root / 'config' / 'rmux' / 'config.toml'
+        config.parent.mkdir()
+        config.write_text('[bindings]\nvim_yank_inner = "x"\n')
+        clipboard = self.root / 'clipboard'
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        xclip = bin_dir / 'xclip'
+        xclip.write_text('#!/usr/bin/python3\nimport sys\nopen(' +
+                         repr(str(clipboard)) + ', "wb").write(sys.stdin.buffer.read())\n')
+        xclip.chmod(0o755)
+        env = dict(self.env, PATH=f'{bin_dir}:{self.env.get("PATH", "")}')
+        _, terminal, _ = self.start_shell_session(
+            command="printf 'hello world\\033[H'; sleep 30", env=env)
+        self.wait_for(lambda: self.latest_state() is not None)
+        buffer = self.latest_state()['buffer']
+        self.send_keys(terminal, b'\x1b\x1b')
+        self.wait_for(lambda: self.latest_state(buffer)['mode'] == 'normal')
+        self.send_keys(terminal, b'y')
+        self.wait_for(lambda: self.latest_state(buffer).get('operator_pending') == 'y')
+        self.send_keys(terminal, b'\x1b[<64;12;8Mxw')
+        self.wait_for(lambda: self.latest_state(buffer).get('operator_pending') is None and
+                      self.latest_state(buffer)['cursor_col'] == 6)
+        self.assertFalse(clipboard.exists(), 'scrolling should cancel the pending yank')
+        self.send_keys(terminal, b'yxw')
+        self.wait_for(clipboard.exists, 'a new yank did not work after scrolling')
+        self.assertEqual(clipboard.read_bytes(), b'world')
+
     def test_mouse_wheel_scrolls_history(self):
         _, terminal, _ = self.start_shell_session(command="seq 1 100; sleep 30")
         self.wait_for(lambda: self.latest_state() and

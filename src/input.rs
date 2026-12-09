@@ -1001,6 +1001,8 @@ impl InputDecoder {
                     if matches!(byte, b'M' | b'm') {
                         if matches!(context, InputContext::Insert | InputContext::Normal | InputContext::Visual) {
                             if let Some(payload) = mouse_wheel_scroll(&self.pending) {
+                                self.clear_operator();
+                                self.set_pending_vim_prefix(false);
                                 flush_passthrough(&mut actions, &mut passthrough);
                                 self.push_command_action(&mut actions, &mut context, InputCommand {
                                     kind: VIM_KEY,
@@ -1298,9 +1300,12 @@ impl InputDecoder {
     pub fn remaining_timeout(&self, now: Instant) -> Option<Duration> {
         if self.in_bracketed_paste
             || (self.pending.len() > 1 && BRACKETED_PASTE_START.starts_with(&self.pending))
+            || self.pending.starts_with(b"\x1b[<")
         {
             return None;
         }
+        // A lone Esc may be a key press, so it still expires even if it is the
+        // first byte of a mouse report delayed before '['.
         self.last_input
             .map(|last_input| SEQUENCE_TIMEOUT.saturating_sub(now.duration_since(last_input)))
     }
@@ -1447,6 +1452,45 @@ mod tests {
             decoder.feed_with_context(b"\x19\x05", InputContext::Insert),
             vec![InputAction::Bytes(b"\x19\x05".to_vec())]
         );
+    }
+
+    #[test]
+    fn fragmented_mouse_report_waits_past_keyboard_timeout() {
+        let mut decoder = InputDecoder::default();
+        let now = Instant::now();
+        assert!(decoder.feed_at_context(b"\x1b[", now, InputContext::Insert).is_empty());
+        let delayed = now + SEQUENCE_TIMEOUT + Duration::from_secs(1);
+        assert_eq!(decoder.remaining_timeout(delayed), None);
+        assert_eq!(decoder.expire(delayed), None);
+        assert!(decoder.feed_at_context(b"<64;", delayed, InputContext::Insert).is_empty());
+        let later = delayed + Duration::from_secs(1);
+        assert_eq!(decoder.remaining_timeout(later), None);
+        assert_eq!(decoder.expire(later), None);
+        assert_eq!(
+            decoder.feed_at_context(b"12;8M", later, InputContext::Insert),
+            vec![InputAction::ModeCommand(
+                InputCommand { kind: VIM_KEY, payload: crate::vim::WHEEL_UP },
+                InputContext::Normal,
+            )]
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_cancels_pending_operator_in_same_read() {
+        let config: crate::config::Config =
+            toml::from_str("[bindings]\nvim_yank_inner = \"x\"\n").unwrap();
+        let mut decoder = InputDecoder::configured(&config);
+        let actions = decoder.feed_with_context(b"y\x1b[<64;12;8Mxw", InputContext::Normal);
+        assert_eq!(
+            actions,
+            vec![
+                InputAction::Bytes(b"y".to_vec()),
+                InputAction::Command(InputCommand { kind: VIM_KEY, payload: crate::vim::WHEEL_UP }),
+                InputAction::Bytes(b"xw".to_vec()),
+            ]
+        );
+        assert!(!decoder.operator_pending);
+        assert!(!decoder.operator_selector_pending);
     }
 
     #[test]

@@ -940,6 +940,9 @@ impl Vim {
 
     pub fn handle_key(&mut self, screen: &mut impl VimScreen, key: Key) -> Vec<Effect> {
         self.ensure_cursor(screen);
+        if matches!(key, Key::WheelUp(_) | Key::WheelDown(_)) {
+            self.cancel_pending_sequence();
+        }
         if self.mode == Mode::Insert {
             match key {
                 Key::Ctrl('f') => {
@@ -3028,6 +3031,25 @@ mod tests {
         assert!(vim.handle_key(&mut screen, Key::AltEscape).is_empty());
         assert_eq!(vim.mode(), Mode::Normal);
     }
+    #[test]
+    fn wheel_scroll_cancels_pending_yank_and_count() {
+        let mut screen = test_screen();
+        let mut vim = Vim::new();
+        normal(&mut vim, &mut screen);
+        for character in ['3', 'y', '2'] {
+            key(&mut vim, &mut screen, character);
+        }
+        assert_eq!(vim.pending, "y");
+        assert_eq!(vim.pending_count, 3);
+        assert_eq!(vim.count, 2);
+
+        vim.handle_key(&mut screen, Key::WheelUp(1));
+        assert!(vim.pending.is_empty());
+        assert_eq!(vim.pending_count, 0);
+        assert_eq!(vim.count, 0);
+        assert_eq!(vim.mode(), Mode::Normal);
+    }
+
     #[test]
     fn alt_scroll_enters_normal_from_insert() {
         for key in ['d', 'f'] {
