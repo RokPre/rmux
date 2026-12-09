@@ -230,6 +230,22 @@ pub struct CellRange {
     pub end: Position,
 }
 
+pub(crate) const WHEEL_UP: &[u8] = b"\0wheel_up";
+pub(crate) const WHEEL_DOWN: &[u8] = b"\0wheel_down";
+
+pub(crate) fn wheel_key(payload: &[u8]) -> Option<Key> {
+    let (up, rows) = if let Some(rows) = payload.strip_prefix(WHEEL_UP) {
+        (true, rows)
+    } else {
+        (false, payload.strip_prefix(WHEEL_DOWN)?)
+    };
+    let rows = u16::from_be_bytes(rows.try_into().ok()?);
+    if rows == 0 {
+        return None;
+    }
+    Some(if up { Key::WheelUp(rows) } else { Key::WheelDown(rows) })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Key {
     Char(char),
@@ -240,6 +256,8 @@ pub enum Key {
     Enter,
     Backspace,
     PageDown,
+    WheelUp(u16),
+    WheelDown(u16),
     Bytes(Vec<u8>),
 }
 
@@ -928,6 +946,17 @@ impl Vim {
                     self.sync_cursor(screen);
                     return self.open_search(Mode::Insert, Direction::Forward);
                 }
+                Key::WheelUp(rows) | Key::WheelDown(rows) => {
+                    self.sync_cursor(screen);
+                    self.mode = Mode::Normal;
+                    let delta = if matches!(key, Key::WheelUp(_)) {
+                        i32::from(rows)
+                    } else {
+                        -i32::from(rows)
+                    };
+                    self.scroll(screen, delta);
+                    return Vec::new();
+                }
                 Key::Alt('d') => {
                     self.sync_cursor(screen);
                     self.mode = Mode::Normal;
@@ -953,6 +982,14 @@ impl Vim {
         }
         match key {
             Key::Ctrl('f') => self.open_search(self.mode, Direction::Forward),
+            Key::WheelUp(rows) => {
+                self.scroll(screen, i32::from(rows));
+                Vec::new()
+            }
+            Key::WheelDown(rows) => {
+                self.scroll(screen, -i32::from(rows));
+                Vec::new()
+            }
             Key::Alt('d') => {
                 self.scroll(screen, 5);
                 Vec::new()
@@ -1867,6 +1904,7 @@ fn forward(key: Key) -> Vec<Effect> {
         Key::Enter => vec![b'\r'],
         Key::Backspace => vec![0x7f],
         Key::PageDown => b"\x1b[6~".to_vec(),
+        Key::WheelUp(_) | Key::WheelDown(_) => return Vec::new(),
         Key::Bytes(bytes) => bytes,
     };
     vec![Effect::Forward(bytes)]

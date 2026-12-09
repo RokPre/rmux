@@ -19,6 +19,29 @@ fn insert_alt_scroll_exact(bytes: &[u8]) -> bool {
     bytes == INSERT_ALT_SCROLL_DOWN || bytes == INSERT_ALT_SCROLL_UP
 }
 
+fn mouse_wheel_scroll(report: &[u8]) -> Option<&'static [u8]> {
+    let fields = report.strip_prefix(b"\x1b[<")?.strip_suffix(b"M")?;
+    let mut fields = fields.split(|&byte| byte == b';');
+    let button = std::str::from_utf8(fields.next()?).ok()?.parse::<u16>().ok()?;
+
+    for _ in 0..2 {
+        let coordinate = fields.next()?;
+        if coordinate.is_empty() || !coordinate.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+    }
+    if fields.next().is_some() {
+        return None;
+    }
+
+    const MODIFIER_BITS: u16 = 4 | 8 | 16;
+    match button & !MODIFIER_BITS {
+        64 => Some(crate::vim::WHEEL_UP),
+        65 => Some(crate::vim::WHEEL_DOWN),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InputCommand {
     pub kind: u8,
@@ -974,6 +997,28 @@ impl InputDecoder {
                     self.in_bracketed_paste = true;
                     break;
                 }
+                if self.pending.starts_with(b"\x1b[<") {
+                    if matches!(byte, b'M' | b'm') {
+                        if matches!(context, InputContext::Insert | InputContext::Normal | InputContext::Visual) {
+                            if let Some(payload) = mouse_wheel_scroll(&self.pending) {
+                                flush_passthrough(&mut actions, &mut passthrough);
+                                self.push_command_action(&mut actions, &mut context, InputCommand {
+                                    kind: VIM_KEY,
+                                    payload,
+                                });
+                            }
+                        }
+                        self.pending.clear();
+                        self.last_input = None;
+                        break;
+                    }
+                    if self.pending.len() <= 64
+                        && (byte.is_ascii_digit() || byte == b';' || byte == b'<')
+                    {
+                        break;
+                    }
+                }
+
 
                 let exact = matching_binding(&self.bindings, &self.pending, self.pending_context);
                 let raw_alt_scroll = self.pending_context == InputContext::Insert
@@ -1324,7 +1369,8 @@ fn context_after_command(context: InputContext, command: InputCommand) -> InputC
             InputContext::Visual => InputContext::Normal,
             _ => context,
         },
-        b"\x1bd" | b"\x1bf" if context == InputContext::Insert => InputContext::Normal,
+        b"\x1bd" | b"\x1bf" | crate::vim::WHEEL_UP | crate::vim::WHEEL_DOWN
+            if context == InputContext::Insert => InputContext::Normal,
         b"i" => InputContext::Insert,
         b"v" | b"V" | b"\x16" => InputContext::Visual,
         b"/" | b"?" | b"\x06" => InputContext::Search,
@@ -1371,6 +1417,48 @@ mod tests {
                 vec![InputAction::Command(InputCommand { kind, payload })],
                 "sequence {sequence:?}"
             );
+        }
+    }
+
+    #[test]
+    fn mouse_wheel_uses_vim_scroll_actions() {
+        for (report, payload) in [
+            (b"\x1b[<64;12;8M".as_slice(), crate::vim::WHEEL_UP),
+            (b"\x1b[<65;12;8M".as_slice(), crate::vim::WHEEL_DOWN),
+        ] {
+            for context in [InputContext::Insert, InputContext::Normal, InputContext::Visual] {
+                let mut decoder = InputDecoder::default();
+                let mut actions = Vec::new();
+                for byte in report {
+                    actions.extend(decoder.feed_with_context(&[*byte], context));
+                }
+                let command = InputCommand { kind: VIM_KEY, payload };
+                let expected = if context == InputContext::Insert {
+                    InputAction::ModeCommand(command, InputContext::Normal)
+                } else {
+                    InputAction::Command(command)
+                };
+                assert_eq!(actions, vec![expected]);
+            }
+        }
+        let mut decoder = InputDecoder::default();
+        assert!(decoder.feed_with_context(b"\x1b[<0;2;3M", InputContext::Insert).is_empty());
+        assert_eq!(
+            decoder.feed_with_context(b"\x19\x05", InputContext::Insert),
+            vec![InputAction::Bytes(b"\x19\x05".to_vec())]
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_reports_validate_fields_and_modifiers() {
+        assert_eq!(mouse_wheel_scroll(b"\x1b[<84;12;8M"), Some(crate::vim::WHEEL_UP));
+        for report in [
+            b"\x1b[<64;12;8m".as_slice(),
+            b"\x1b[<0;12;8M",
+            b"\x1b[<64;;8M",
+            b"\x1b[<64;12;8;1M",
+        ] {
+            assert_eq!(mouse_wheel_scroll(report), None);
         }
     }
 

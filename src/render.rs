@@ -490,6 +490,10 @@ impl Default for Renderer {
 }
 
 impl Renderer {
+    pub(crate) fn mouse_scroll_rows(&self) -> u16 {
+        self.config.mouse.scroll_rows
+    }
+
     pub(crate) fn with_config(config: crate::config::Config) -> Self {
         Self {
             snapshot: None,
@@ -1414,6 +1418,8 @@ impl Renderer {
                 }
                 let effects = if prediction.flush {
                     continuation.flush_pending_on(&mut screen)
+                } else if let Some(key) = crate::vim::wheel_key(&prediction.bytes) {
+                    continuation.handle_decoded_key_on(&mut screen, key)
                 } else {
                     continuation.handle_bytes_on(&mut screen, &prediction.bytes)
                 };

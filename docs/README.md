@@ -151,6 +151,10 @@ Rmux consumes its shortcuts before forwarding other input to the application. Th
 
 Vim mode is enabled by default for every buffer. Input starts in Insert mode: ordinary keys and bracketed paste go to the program running in the buffer. `Alt-Escape` enters Normal mode; `Escape` or `i` returns to Insert mode. `Alt-d` / `Alt-f` scroll up / down five rows per press in Insert, Normal or Visual mode; from Insert, they also enter Normal mode. `Ctrl-f` opens forward search from Insert, Normal or Visual mode.
 
+The mouse wheel scrolls the focused buffer by one row per wheel event by default in Insert, Normal, or Visual mode. Set `[mouse] scroll_rows` to change this distance for each attached client. Scrolling from Insert enters Normal mode; scrolling in Visual mode preserves the selection. Press `i` or `Escape` from Normal mode to return to Insert. The terminal must support xterm mouse button reporting with SGR encoding; a phone terminal's scroll gesture works only if it sends those mouse reports. A gesture that sends arrow keys instead does not scroll rmux history this way.
+
+While attached, rmux requests mouse reporting from the terminal. Mouse clicks and wheel events are not forwarded to programs in buffers, and the wheel does not select or focus the rmux window under the pointer. Terminals may provide their own modifier to bypass mouse reporting.
+
 In Normal mode, `h`, `j`, `k`, `l` move the cursor; `w`, `b`, `e` and `W`, `B`, `E` move by small-word / whitespace-delimited-word motions. `0`, `^`, `$`, `gg`, and `G` move to line start, first nonblank, line end, oldest retained row, and newest row. Counts are supported for motions, for example `5j`. `H`, `M`, `L` move to the top, middle, and bottom visible row; `K` / `J` scroll up / down. `Ctrl-d` / `Ctrl-u` scroll half a page, and `Ctrl-b` scrolls back a page. `/` searches forward and `?` searches backward. Enter accepts a search and Escape cancels it. Search updates while typing; `,` and `;` move forward and backward through matches.
 Search matches have a blue background; the current match is orange. Escape clears the search and its highlighting.
 
@@ -260,9 +264,14 @@ foreground = "dark_grey"
 background = "reset"
 fill = "."
 
+[mouse]
+scroll_rows = 1
+
 [resize]
 step_percent = 5
 ```
+
+`mouse.scroll_rows` sets the number of rows per wheel event, from 1 to 65535. It defaults to 1 and is read separately by each attached client.
 
 Each buffer state has independent `*_prefix` and `*_suffix` strings. They default to the current brackets around the focused buffer and no markers on shown or hidden buffers. Marker strings may contain Unicode glyphs and are clipped by terminal cell width; control characters are rejected. For each state and side, optional `*_prefix_foreground`, `*_prefix_background`, `*_suffix_foreground`, and `*_suffix_background` values independently set marker colors; for example, `focused_prefix_foreground` or `shown_suffix_background`. Omit an individual color to use the existing fallback: with `marker_color = false` the marker uses that state's buffer foreground and background; with `marker_color = true` it uses the buffer-line background as foreground and that state's buffer background. `marker_color` defaults to `false`. Optional colors use the same accepted color names and `#rrggbb` syntax and invalid values stop startup.
 

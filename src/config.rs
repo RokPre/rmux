@@ -11,6 +11,7 @@ pub(crate) struct Config {
     pub buffer_line: BufferLine,
     pub divider: DividerStyle,
     pub margin: MarginStyle,
+    pub mouse: Mouse,
     pub resize: Resize,
     pub vim_colors: VimColors,
 }
@@ -80,6 +81,11 @@ pub(crate) struct MarginStyle {
 pub(crate) struct Resize {
     pub step_percent: u8,
 }
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Mouse {
+    pub scroll_rows: u16,
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -117,6 +123,7 @@ impl Default for Config {
             buffer_line: BufferLine::default(),
             divider: DividerStyle::default(),
             margin: MarginStyle::default(),
+            mouse: Mouse::default(),
             resize: Resize::default(),
             vim_colors: VimColors::default(),
         }
@@ -197,6 +204,12 @@ impl Default for Resize {
     }
 }
 
+impl Default for Mouse {
+    fn default() -> Self {
+        Self { scroll_rows: 1 }
+    }
+}
+
 impl Config {
     pub(crate) fn load() -> Result<Self, String> {
         let path = config_path()?;
@@ -215,6 +228,9 @@ impl Config {
 
     fn validate(&self, path: &PathBuf) -> Result<(), String> {
         let invalid = |message: String| format!("invalid config {}: {message}", path.display());
+        if self.mouse.scroll_rows == 0 {
+            return Err(invalid("mouse.scroll_rows must be at least 1".into()));
+        }
         if !(1..=50).contains(&self.resize.step_percent) {
             return Err(invalid(
                 "resize.step_percent must be between 1 and 50".into(),
@@ -670,6 +686,17 @@ fn config_path() -> Result<PathBuf, String> {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn mouse_scroll_rows_default_and_validation() {
+        let default: Config = toml::from_str("").unwrap();
+        assert_eq!(default.mouse.scroll_rows, 1);
+        let configured: Config = toml::from_str("[mouse]\nscroll_rows = 3\n").unwrap();
+        assert_eq!(configured.mouse.scroll_rows, 3);
+        configured.validate(&PathBuf::from("test.toml")).unwrap();
+        let invalid: Config = toml::from_str("[mouse]\nscroll_rows = 0\n").unwrap();
+        assert!(invalid.validate(&PathBuf::from("test.toml")).unwrap_err().contains("mouse.scroll_rows"));
+    }
     #[test]
     fn partial_toml_keeps_omitted_defaults() {
         let config: Config = toml::from_str("[resize]\nstep_percent = 12\n").unwrap();

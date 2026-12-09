@@ -411,6 +411,47 @@ class VimModeSessions(unittest.TestCase):
                       self.latest_state(buffer)['mode'] == 'insert',
                       'Esc did not return to Insert mode')
 
+    def test_mouse_wheel_scrolls_history(self):
+        _, terminal, _ = self.start_shell_session(command="seq 1 100; sleep 30")
+        self.wait_for(lambda: self.latest_state() and
+                      self.latest_state()['history_len'] >= 20)
+        buffer = self.latest_state()['buffer']
+        for report, expected in [(b'\x1b[<64;12;8M', 1),
+                                 (b'\x1b[<64;12;8M', 2),
+                                 (b'\x1b[<65;12;8M', 1)]:
+            self.send_keys(terminal, report)
+            self.wait_for(lambda: self.latest_state(buffer)['scrollback'] == expected,
+                          f'mouse scroll did not reach {expected} rows')
+            self.assertEqual(self.latest_state(buffer)['mode'], 'normal')
+
+        self.send_keys(terminal, b'v')
+        self.wait_for(lambda: self.latest_state(buffer)['mode'] == 'visual')
+        self.send_keys(terminal, b'\x1b[<64;12;8M')
+        self.wait_for(lambda: self.latest_state(buffer)['scrollback'] == 2)
+        self.assertEqual(self.latest_state(buffer)['mode'], 'visual')
+        self.assertIsNotNone(self.latest_state(buffer)['selection'])
+
+    def test_configured_mouse_wheel_scroll_rows(self):
+        config = self.root / 'config' / 'rmux' / 'config.toml'
+        config.parent.mkdir()
+        config.write_text('[mouse]\nscroll_rows = 3\n')
+        _, terminal, _ = self.start_shell_session(command="seq 1 100; sleep 30")
+        self.wait_for(lambda: self.latest_state() and
+                      self.latest_state()['history_len'] >= 20)
+        buffer = self.latest_state()['buffer']
+        for report, expected in [(b'\x1b[<64;12;8M', 3),
+                                 (b'\x1b[<64;12;8M', 6),
+                                 (b'\x1b[<65;12;8M', 3)]:
+            self.send_keys(terminal, report)
+            self.wait_for(lambda: self.latest_state(buffer)['scrollback'] == expected,
+                          f'configured mouse scroll did not reach {expected} rows')
+        self.send_keys(terminal, b'v')
+        self.wait_for(lambda: self.latest_state(buffer)['mode'] == 'visual')
+        self.send_keys(terminal, b'\x1b[<64;12;8M')
+        self.wait_for(lambda: self.latest_state(buffer)['scrollback'] == 6)
+        self.assertEqual(self.latest_state(buffer)['mode'], 'visual')
+        self.assertIsNotNone(self.latest_state(buffer)['selection'])
+
     def test_alt_scroll_repeats_in_normal_and_visual_modes(self):
         _, terminal, _ = self.start_shell_session(command="seq 1 100; sleep 30")
         self.wait_for(lambda: self.latest_state() and

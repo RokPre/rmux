@@ -2881,9 +2881,15 @@ fn attach_client(
                             }
                         } else {
                             let was_insert = buffer.vim.mode() == crate::vim::Mode::Insert;
-                            let effects = buffer
-                                .vim
-                                .handle_bytes(buffer.parser.screen_mut(), &payload);
+                            let effects = if kind == VIM_KEY {
+                                if let Some(key) = crate::vim::wheel_key(&payload) {
+                                    buffer.vim.handle_decoded_key(buffer.parser.screen_mut(), key)
+                                } else {
+                                    buffer.vim.handle_bytes(buffer.parser.screen_mut(), &payload)
+                                }
+                            } else {
+                                buffer.vim.handle_bytes(buffer.parser.screen_mut(), &payload)
+                            };
                             buffer.yank_flash_deadline = buffer
                                 .vim
                                 .yank_flash()

@@ -196,6 +196,7 @@ impl TerminalScreen {
         crossterm::execute!(
             io::stdout(),
             crossterm::terminal::EnterAlternateScreen,
+            crossterm::style::Print("\x1b[?1000h\x1b[?1006h"),
             crossterm::cursor::Hide
         )?;
         Ok(Self)
@@ -206,6 +207,7 @@ impl Drop for TerminalScreen {
     fn drop(&mut self) {
         let _ = crossterm::execute!(
             io::stdout(),
+            crossterm::style::Print("\x1b[?1000l\x1b[?1006l"),
             crossterm::event::DisableBracketedPaste,
             crossterm::style::SetAttribute(crossterm::style::Attribute::Reset),
             crossterm::cursor::Show,
@@ -1878,6 +1880,12 @@ fn send_vim_key(
     size: (u16, u16),
     bytes: &[u8],
 )-> io::Result<u64> {
+    let wheel_payload = if matches!(bytes, crate::vim::WHEEL_UP | crate::vim::WHEEL_DOWN) {
+        Some([bytes, &renderer.mouse_scroll_rows().to_be_bytes()].concat())
+    } else {
+        None
+    };
+    let bytes = wheel_payload.as_deref().unwrap_or(bytes);
     let sequence = input_sequence.send(server, VIM_KEY_SYNC, bytes)?;
     predict_cursor_input(server, renderer, output, size, bytes, sequence)?;
     Ok(sequence)
