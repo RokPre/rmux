@@ -1,6 +1,8 @@
 # TODOs
 
 - [ ] TODO: Add configurable per-window borders and gaps [window_borders](#window_borders)
+- [ ] TODO: Polish for 1.0.0 release [polish_1_0](#polish_1_0)
+  - [ ] TODO: Improve current mode indicator [mode_indicator](#mode_indicator)
 
 ## window_borders
 
@@ -8,6 +10,16 @@
 - Dependency: configuration
 
 Add optional individual borders around rmux windows, with configurable characters and distinct focused and unfocused colors, plus configurable gaps between adjacent borders or dividers. Preserve the existing single-divider layout as the default. Ensure borders and gaps are reflected consistently in rendering and shared buffer sizing, including small windows and multiple differently sized clients. Revisit and update border configuration when the implementation is designed.
+
+## polish_1_0
+
+- Children: mode_indicator
+
+Polish rmux in preparation for the 1.0.0 release.
+
+## mode_indicator
+
+Make the current mode easier to identify, possibly by changing the color of the buffer line.
 
 # DONEs
 
@@ -508,6 +520,7 @@ Add optional individual borders around rmux windows, with configurable character
     - [x] DONE: Document detached creation [detached_docs_molecule](#detached_docs_molecule)
       - [x] DONE: Document detached creation in the OMP tool [detached_tool](#detached_tool)
       - [x] DONE: Document detached session creation and failure semantics [detached_docs](#detached_docs)
+
 ## rmux
 
 - Role: material
@@ -3858,26 +3871,21 @@ Implement local detached creation and its CLI, with focused parsing, lifecycle, 
 
 - Role: atomic
 
-
 ## detached_local
 
 - Role: atomic
-
 
 ## detached_cli_tests
 
 - Role: atomic
 
-
 ## detached_local_tests
 
 - Role: atomic
 
-
 ## detached_resize_tests
 
 - Role: atomic
-
 
 ## detached_remote_molecule
 
@@ -3894,11 +3902,9 @@ Reuse remote session preparation without forwarding or attaching; verify remote 
 
 - Role: atomic
 
-
 ## detached_remote_tests
 
 - Role: atomic
-
 
 ## creation_safety_molecule
 
@@ -3915,16 +3921,13 @@ Check terminal availability before interactive creation and report when subseque
 
 - Role: atomic
 
-
 ## creation_uncertainty
 
 - Role: atomic
 
-
 ## interactive_failure_tests
 
 - Role: atomic
-
 
 ## detached_docs_molecule
 
@@ -3941,9 +3944,6 @@ Update the rmux guide, skill, and OMP tool guidance to match verified local and 
 
 - Role: atomic
 
-
 ## detached_docs
 
 - Role: atomic
-
-
