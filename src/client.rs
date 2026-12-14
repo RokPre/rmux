@@ -196,6 +196,7 @@ impl TerminalScreen {
         crossterm::execute!(
             io::stdout(),
             crossterm::terminal::EnterAlternateScreen,
+            crossterm::style::Print("\x1b_st-vim;0\x1b\\"),
             crossterm::style::Print("\x1b[?1000h\x1b[?1006h"),
             crossterm::cursor::Hide
         )?;
@@ -207,6 +208,7 @@ impl Drop for TerminalScreen {
     fn drop(&mut self) {
         let _ = crossterm::execute!(
             io::stdout(),
+            crossterm::style::Print("\x1b_st-vim;1\x1b\\"),
             crossterm::style::Print("\x1b[?1000l\x1b[?1006l"),
             crossterm::event::DisableBracketedPaste,
             crossterm::style::SetAttribute(crossterm::style::Attribute::Reset),

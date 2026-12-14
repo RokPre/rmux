@@ -166,6 +166,51 @@ class Sessions(unittest.TestCase):
         self.assertIn('resize.step_percent', result.stderr)
         self.assertEqual(self.run_rmux('ls').stdout, '')
 
+    def test_terminal_vim_toggle_on_attach_and_detach_only(self):
+        disable = b'\x1b_st-vim;0\x1b\\'
+        enable = b'\x1b_st-vim;1\x1b\\'
+        detached = self.run_headless('new', 'vim-toggle', '--detached',
+                                    '--', '/bin/sleep', '30')
+        self.assertEqual(detached.returncode, 0, detached.stderr)
+        self.assertNotIn(disable.decode(), detached.stdout + detached.stderr)
+        self.assertNotIn(enable.decode(), detached.stdout + detached.stderr)
+
+        master, slave = pty.openpty()
+        try:
+            listing = subprocess.run([str(RMUX), 'ls'], env=self.env, stdin=slave,
+                                     stdout=slave, stderr=slave, timeout=5)
+            self.assertEqual(listing.returncode, 0)
+            output = os.read(master, 65536)
+            self.assertNotIn(disable, output)
+            self.assertNotIn(enable, output)
+            process = subprocess.Popen([str(RMUX), 'attach', 'vim-toggle'], env=self.env,
+                                       stdin=slave, stdout=slave, stderr=slave,
+                                       start_new_session=True)
+            self.clients.append((process, master))
+        finally:
+            os.close(slave)
+
+        output = bytearray()
+        deadline = time.monotonic() + 5
+        while disable not in output and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                output.extend(os.read(master, 65536))
+        self.assertIn(disable, output)
+        self.assertNotIn(enable, output)
+        process.send_signal(signal.SIGINT)
+        deadline = time.monotonic() + 5
+        while enable not in output and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                try:
+                    output.extend(os.read(master, 65536))
+                except OSError:
+                    break
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertEqual(output.count(disable), 1)
+        self.assertEqual(output.count(enable), 1)
+        self.assertLess(output.index(disable), output.index(enable))
+        self.assertEqual(self.run_rmux('ls').stdout, 'vim-toggle\n')
+
     def test_custom_binding_works_when_attaching_to_new_session(self):
         config = self.config_dir / 'rmux' / 'config.toml'
         config.parent.mkdir()
