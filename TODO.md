@@ -3,6 +3,15 @@
 - [ ] TODO: Add configurable per-window borders and gaps [window_borders](#window_borders)
 - [ ] TODO: Polish for 1.0.0 release [polish_1_0](#polish_1_0)
   - [ ] TODO: Improve current mode indicator [mode_indicator](#mode_indicator)
+  - [ ] TODO: Return to insert mode when scrolling to the bottom [scroll_bottom_insert](#scroll_bottom_insert)
+    - [ ] TODO: Deliver scrolling-to-Insert behavior [bottom_change](#bottom_change)
+      - [ ] TODO: Implement and verify scrolling-to-Insert behavior [bottom_work](#bottom_work)
+        - [ ] TODO: Switch Normal mode to Insert after scrolling down to the live bottom [bottom_transition](#bottom_transition)
+        - [ ] TODO: Keep immediate input synchronized across the bottom transition [bottom_input_sync](#bottom_input_sync)
+        - [ ] TODO: Add tests for wheel and keyboard bottom transitions and mode preservation [bottom_mode_tests](#bottom_mode_tests)
+        - [ ] TODO: Add tests for immediate typing and client-server synchronization at the bottom [bottom_sync_tests](#bottom_sync_tests)
+        - [ ] TODO: Update user-facing scrolling behavior documentation [bottom_docs](#bottom_docs)
+        - [ ] TODO: Update the package version for the scrolling behavior change [bottom_version](#bottom_version)
 
 ## window_borders
 
@@ -13,13 +22,76 @@ Add optional individual borders around rmux windows, with configurable character
 
 ## polish_1_0
 
-- Children: mode_indicator
+- Children: mode_indicator & scroll_bottom_insert
 
 Polish rmux in preparation for the 1.0.0 release.
 
 ## mode_indicator
 
 Make the current mode easier to identify, possibly by changing the color of the buffer line.
+
+## scroll_bottom_insert
+
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Role: material
+- Children: bottom_change
+
+When a mouse-wheel or keyboard downward scroll in Normal mode reaches the live bottom, switch to Insert so subsequent typing reaches the application. Remain in Normal above the bottom, preserve Visual selections and Search behavior, and keep client prediction and authoritative server state consistent. Scope spans shared Vim state, client input handling, tests, and affected user documentation. Difficulty reflects the timing-sensitive client/server input path. No new task dependencies.
+
+## bottom_change
+
+- Role: composite
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Children: bottom_work
+
+One coherent commit containing the behavior, new regression tests, documentation, and version update.
+
+## bottom_work
+
+- Role: molecule
+- Scope: coordinated
+- Difficulty: 5 kyu
+- Children: bottom_transition & bottom_input_sync & bottom_mode_tests & bottom_sync_tests & bottom_docs & bottom_version
+
+Implement the shared Normal-to-Insert transition and synchronized input, add new regression tests, and update documentation and version together for review.
+
+## bottom_transition
+
+- Role: atomic
+
+After a downward mouse-wheel or keyboard scroll in Normal mode reaches the live bottom, switch the buffer to Insert mode. Stay in Normal while history remains above the live view; do not make Visual or Search switch to Insert. Preserve existing behavior when scrolling up.
+
+## bottom_input_sync
+
+- Role: atomic
+
+Ensure the client input decoder, local prediction, and authoritative server handle the bottom-to-Insert transition consistently, including typing immediately after the scroll before server acknowledgement. Use the existing sequencing and reconciliation mechanisms.
+
+## bottom_mode_tests
+
+- Role: atomic
+
+Add regression tests for mouse-wheel and keyboard scrolling: reaching and overshooting the live bottom from Normal enters Insert; stopping above it remains Normal; Visual selection and Search behavior are preserved; scrolling up retains its existing behavior.
+
+## bottom_sync_tests
+
+- Role: atomic
+
+Add regression tests that scroll to the bottom and immediately type, verifying the input reaches the application and client prediction and server state converge. Cover the relevant prediction and acknowledgement timing paths.
+
+## bottom_docs
+
+- Role: atomic
+
+Update the user-facing Vim navigation documentation to explain that downward mouse-wheel and keyboard scrolling from Normal returns to Insert at the live bottom, while Visual and Search do not automatically switch modes.
+
+## bottom_version
+
+- Role: atomic
+
+Update the rmux package version in Cargo.toml according to the repository Semantic Versioning policy for the delivered backward-compatible behavior change, and update any affected version artifacts.
 
 # DONEs
 
