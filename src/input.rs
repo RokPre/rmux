@@ -144,6 +144,17 @@ fn configured_bindings(config: &crate::config::Config) -> Vec<Binding> {
             vim_action: None,
         })
         .collect();
+    if !config.bindings.contains_key("vim_scroll_page_down") {
+        bindings.push(Binding {
+            sequence: b"\x1b[6~".to_vec(),
+            command: InputCommand {
+                kind: VIM_KEY,
+                payload: b"\x1b[6~",
+            },
+            vim_contexts: Some(action_contexts("vim_scroll_page_down")),
+            vim_action: Some("vim_scroll_page_down".into()),
+        });
+    }
     for action in config
         .bindings
         .keys()

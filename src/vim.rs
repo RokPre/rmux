@@ -951,25 +951,25 @@ impl Vim {
                 }
                 Key::WheelUp(rows) | Key::WheelDown(rows) => {
                     self.sync_cursor(screen);
-                    self.mode = Mode::Normal;
                     let delta = if matches!(key, Key::WheelUp(_)) {
                         i32::from(rows)
                     } else {
                         -i32::from(rows)
                     };
                     self.scroll(screen, delta);
+                    self.mode = Mode::Normal;
                     return Vec::new();
                 }
                 Key::Alt('d') => {
                     self.sync_cursor(screen);
-                    self.mode = Mode::Normal;
                     self.scroll(screen, 5);
+                    self.mode = Mode::Normal;
                     return Vec::new();
                 }
                 Key::Alt('f') => {
                     self.sync_cursor(screen);
-                    self.mode = Mode::Normal;
                     self.scroll(screen, -5);
+                    self.mode = Mode::Normal;
                     return Vec::new();
                 }
                 Key::AltEscape => {
@@ -1712,6 +1712,9 @@ impl Vim {
             self.clamp_cursor(screen);
         }
         self.clamp_anchor(screen);
+        if delta < 0 && next_top == history_len && self.mode == Mode::Normal {
+            self.mode = Mode::Insert;
+        }
     }
 
     fn clamp_anchor(&mut self, screen: &impl VimScreen) {
@@ -3371,6 +3374,9 @@ mod tests {
         assert!(scrolled_up <= before);
         vim.handle_key(&mut screen, Key::Ctrl('d'));
         assert!(top_visible_row(&screen) >= scrolled_up);
+        if vim.mode() == Mode::Insert {
+            normal(&mut vim, &mut screen);
+        }
         key(&mut vim, &mut screen, '2');
         let old_offset = screen.scrollback();
         let old_screen_row = vim.cursor(&mut screen).row - top_visible_row(&screen);
@@ -3385,6 +3391,51 @@ mod tests {
         vim.handle_key(&mut screen, Key::Ctrl('d'));
         assert!(screen.scrollback() < before_scroll_down);
     }
+    #[test]
+    fn downward_scroll_returns_normal_to_insert_at_live_bottom() {
+        for down in [
+            Key::WheelDown(1),
+            Key::Char('J'),
+            Key::Ctrl('d'),
+            Key::PageDown,
+            Key::Alt('f'),
+        ] {
+            for offset in [1, 2] {
+                let mut parser =
+                    vt100::Parser::new(NonZeroU16::new(3).unwrap(), NonZeroU16::new(8).unwrap(), 20);
+                parser.process(b"zero\r\none\r\ntwo\r\nthree\r\nfour\r\nfive");
+                let mut screen = parser.screen().clone();
+                let mut vim = Vim::new();
+                normal(&mut vim, &mut screen);
+                screen.set_scrollback(offset);
+                vim.handle_key(&mut screen, down.clone());
+                if screen.scrollback() == 0 {
+                    assert_eq!(vim.mode(), Mode::Insert, "{down:?}");
+                } else {
+                    assert_eq!(vim.mode(), Mode::Normal, "{down:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn downward_scroll_preserves_visual_and_search() {
+        let mut parser =
+            vt100::Parser::new(NonZeroU16::new(3).unwrap(), NonZeroU16::new(8).unwrap(), 20);
+        parser.process(b"zero\r\none\r\ntwo\r\nthree\r\nfour\r\nfive");
+        let mut screen = parser.screen().clone();
+        let mut vim = Vim::new();
+        normal(&mut vim, &mut screen);
+        screen.set_scrollback(1);
+        vim.handle_key(&mut screen, Key::Char('v'));
+        vim.handle_key(&mut screen, Key::WheelDown(5));
+        assert_eq!(vim.mode(), Mode::Visual(VisualKind::Character));
+        assert!(vim.selection(&mut screen).is_some());
+        vim.handle_key(&mut screen, Key::Ctrl('f'));
+        vim.handle_key(&mut screen, Key::WheelDown(5));
+        assert_eq!(vim.mode(), Mode::Search);
+    }
+
     #[test]
     fn exiting_navigation_restores_live_view() {
         for exit in [Key::Escape, Key::Char('i'), Key::Char('y')] {

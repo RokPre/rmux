@@ -1,1 +1,2 @@
-/scripts/
+/scripts/*
+!/scripts/relay_core.py

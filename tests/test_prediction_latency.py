@@ -926,6 +926,25 @@ class PredictionLatency(unittest.TestCase):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
         self.tmp.cleanup()
 
+    def test_bottom_scroll_queues_typing_until_gated_state_is_installed(self):
+        self.output_trigger.touch()
+        self.wait_for(lambda: self.latest_state().get("history_len", 0) > 10,
+                      "history was not produced")
+        self.target_input(b"K")
+        self.wait_for(lambda: self.latest_state().get("scrollback") == 1,
+                      "scroll up did not reach history")
+        self.wait_for(lambda: self.terminal.column() is not None,
+                      "client did not render history")
+        self.set_gate(False)
+        self.target_input(b"Jiy")
+        self.wait_for(lambda: self.latest_state().get("mode") == "insert",
+                      "server did not reach Insert")
+        self.assertFalse(self.capture.exists(), "input crossed an unacknowledged scroll")
+        self.set_gate(True)
+        self.wait_for(lambda: self.capture.exists() and self.capture.read_bytes() == b"iy",
+                      "queued input did not reach the application after acknowledgement")
+        self.assertEqual(self.latest_state().get("scrollback"), 0)
+
     def test_prediction_and_reconciliation_over_gated_real_attach(self):
         # Prediction is enabled on attach: the local cursor moves before the
         # gated authoritative reply arrives.

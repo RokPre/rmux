@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -230,6 +230,7 @@ struct RenamePrompt {
 #[derive(Default)]
 struct InputSequence {
     sent: u64,
+    scroll_fence: Option<u64>,
     acknowledged: u64,
     acknowledged_revision: Option<u64>,
     causal: bool,
@@ -751,6 +752,7 @@ pub(crate) fn attach_socket_cancellable(
     let mut last_size = (cols, rows);
     let mut last_resize_check = Instant::now();
     let mut input_buffer = [0u8; 16 * 1024];
+    let mut queued_input = VecDeque::new();
     let mut renderer = Renderer::with_config(config.clone());
     renderer.set_checkpoint_request_ids_supported(checkpoint_request_ids_negotiated);
     configure_vim_continuation(&mut renderer, vim_continuation_negotiated);
@@ -771,6 +773,50 @@ pub(crate) fn attach_socket_cancellable(
     let mut resize_fallback_after_checkpoint = false;
 
     loop {
+        if input_sequence.scroll_fence.is_some() && input_sequence.settled() {
+            input_sequence.scroll_fence = None;
+        }
+        while input_sequence.scroll_fence.is_none() && !queued_input.is_empty() {
+            let context = input_decoder.context_for_scope(
+                renderer.input_context(),
+                renderer.input_context_scope(),
+            );
+            let count = if matches!(
+                context,
+                crate::input::InputContext::Insert | crate::input::InputContext::AppDisabled
+            ) && input_decoder.is_idle()
+                && queued_input.front() != Some(&0x1b)
+            {
+                queued_input
+                    .iter()
+                    .position(|byte| *byte == 0x1b)
+                    .unwrap_or(queued_input.len())
+            } else if input_decoder.is_idle() {
+                let first = queued_input[0];
+                let width = match first {
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf4 => 4,
+                    _ => 1,
+                };
+                width.min(queued_input.len())
+            } else {
+                1
+            };
+            let bytes: Vec<u8> = queued_input.drain(..count).collect();
+            send_input(
+                &mut writer,
+                &mut input_decoder,
+                &mut renderer,
+                &mut rename_prompt,
+                &mut output,
+                last_size,
+                &mut input_sequence,
+                &bytes,
+            )?;
+            vim_escape_started = ends_with_unpaired_escape(&bytes, vim_escape_started.is_some())
+                .then(Instant::now);
+        }
         if cancellation.is_interrupted() {
             crate::debug_log(format_args!("client interrupted session={name}"));
             let _ = write_frame(&mut writer, 3, &[]);
@@ -864,19 +910,7 @@ pub(crate) fn attach_socket_cancellable(
                 let _ = write_frame(&mut writer, 3, &[]);
                 break;
             }
-            send_input(
-                &mut writer,
-                &mut input_decoder,
-                &mut renderer,
-                &mut rename_prompt,
-                &mut output,
-                last_size,
-                &mut input_sequence,
-                &input_buffer[..length],
-            )?;
-            let raw_input = &input_buffer[..length];
-            vim_escape_started = ends_with_unpaired_escape(raw_input, vim_escape_started.is_some())
-                .then(Instant::now);
+            queued_input.extend(&input_buffer[..length]);
         }
         let server_revents = descriptors[1].revents;
         if server_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
@@ -1853,6 +1887,9 @@ fn send_input(
             let sequence = input_sequence.send(server, INPUT_SYNC, bytes)?;
             decoder.observe_passthrough_context(context, bytes);
             decoder.bind_context_sequence(sequence, renderer.input_context_scope());
+            if context == crate::input::InputContext::Normal && is_downward_scroll(bytes) {
+                input_sequence.scroll_fence = Some(sequence);
+            }
             predict_cursor_input(server, renderer, output, size, bytes, sequence)
         } else {
             write_frame(server, INPUT, bytes)
@@ -1891,6 +1928,11 @@ fn send_vim_key(
     let sequence = input_sequence.send(server, VIM_KEY_SYNC, bytes)?;
     predict_cursor_input(server, renderer, output, size, bytes, sequence)?;
     Ok(sequence)
+}
+
+fn is_downward_scroll(bytes: &[u8]) -> bool {
+    matches!(bytes, b"J" | b"\x04" | b"\x1b[6~" | b"\x1bf")
+        || bytes.starts_with(crate::vim::WHEEL_DOWN)
 }
 
 fn command_changes_cursor_context(kind: u8) -> bool {
@@ -1962,7 +2004,19 @@ fn handle_input_action(
             InputAction::Command(_) | InputAction::ModeCommand(_, _) => Ok(()),
         };
     }
-    match action {
+    let normal = decoder.context_for_scope(
+        renderer.input_context(),
+        renderer.input_context_scope(),
+    ) == crate::input::InputContext::Normal;
+    let downward = normal
+        && match &action {
+            InputAction::Bytes(bytes) | InputAction::ModeBytes(bytes, _) => is_downward_scroll(bytes),
+            InputAction::Command(command) | InputAction::ModeCommand(command, _) => {
+                command.kind == VIM_KEY && is_downward_scroll(command.payload)
+            }
+        };
+    let previous_sequence = input_sequence.sent;
+    let result = match action {
         InputAction::ModeBytes(bytes, context) => {
             let sequence = input_sequence.send(server, INPUT_SYNC, &bytes)?;
             decoder.record_context_transition(context);
@@ -2055,7 +2109,11 @@ fn handle_input_action(
             }
             Ok(())
         }
+    };
+    if downward && input_sequence.sent > previous_sequence {
+        input_sequence.scroll_fence = Some(input_sequence.sent);
     }
+    result
 }
 #[cfg(test)]
 mod handshake_tests {

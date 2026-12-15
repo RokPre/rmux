@@ -462,6 +462,67 @@ class VimModeSessions(unittest.TestCase):
         self.wait_for(clipboard.exists, 'a new yank did not work after scrolling')
         self.assertEqual(clipboard.read_bytes(), b'world')
 
+    def test_scroll_to_bottom_and_immediate_typing(self):
+        for down, prediction_off in (
+            (b'\x1b[<65;12;8M', False), (b'J', True), (b'\x1bf', False),
+            (b'\x04', True), (b'\x1b[6~', False),
+        ):
+            with self.subTest(down=down, prediction_off=prediction_off):
+                ready = self.root / 'ready'
+                received = self.root / 'received'
+                ready.unlink(missing_ok=True)
+                received.unlink(missing_ok=True)
+                script = (
+                    'import os,tty; '
+                    'print("\\n".join(str(i) for i in range(100)), flush=True); '
+                    'tty.setraw(0); '
+                    f'open({str(ready)!r},"w").close(); '
+                    'data=os.read(0,100); '
+                    f'open({str(received)!r},"wb").write(data); '
+                    'import time; time.sleep(30)'
+                )
+                _, terminal, _ = self.start_shell_session(
+                    command='python3 -u -c ' + shlex.quote(script))
+                self.wait_for(ready.exists)
+                self.wait_for(lambda: self.latest_state() and
+                              self.latest_state()['history_len'] >= 20)
+                buffer = self.latest_state()['buffer']
+                self.send_keys(terminal, b'\x1b[<64;12;8M')
+                self.wait_for(lambda: self.latest_state(buffer)['scrollback'] == 1)
+                if prediction_off:
+                    self.send_keys(terminal, b'\x1bp')
+                os.write(terminal, down + b'iy')
+                self.wait_for(received.exists, 'typing after bottom scroll did not reach app')
+                self.assertEqual(received.read_bytes(), b'iy')
+                self.wait_for(lambda: self.latest_state(buffer)['mode'] == 'insert')
+                self.assertEqual(self.latest_state(buffer)['scrollback'], 0)
+                self.run_rmux('kill', 'vim')
+                self.vim_states.clear()
+
+    def test_inflight_scroll_up_down_then_typing(self):
+        ready = self.root / 'ready'
+        received = self.root / 'received'
+        script = (
+            'import os,tty; '
+            'print("\\n".join(str(i) for i in range(100)), flush=True); '
+            'tty.setraw(0); '
+            f'open({str(ready)!r},"w").close(); '
+            'data=os.read(0,100); '
+            f'open({str(received)!r},"wb").write(data); '
+            'import time; time.sleep(30)'
+        )
+        _, terminal, _ = self.start_shell_session(
+            command='python3 -u -c ' + shlex.quote(script))
+        self.wait_for(ready.exists)
+        self.wait_for(lambda: self.latest_state() and
+                      self.latest_state()['history_len'] >= 20)
+        buffer = self.latest_state()['buffer']
+        os.write(terminal, b'\x1b[<64;12;8M\x1b[<65;12;8Miy')
+        self.wait_for(received.exists, 'typing after in-flight scrolls did not reach app')
+        self.assertEqual(received.read_bytes(), b'iy')
+        self.wait_for(lambda: self.latest_state(buffer)['mode'] == 'insert')
+        self.assertEqual(self.latest_state(buffer)['scrollback'], 0)
+
     def test_mouse_wheel_scrolls_history(self):
         _, terminal, _ = self.start_shell_session(command="seq 1 100; sleep 30")
         self.wait_for(lambda: self.latest_state() and
